@@ -6,6 +6,7 @@ unknown
 ## Affected CVEs:
 - CVE-2026-1229
 - CVE-2025-8556
+- GHSA-9763-4f94-gfch
 
 ## How to Apply:
 1. Clone or download the source code for github.com/cloudflare/circl
