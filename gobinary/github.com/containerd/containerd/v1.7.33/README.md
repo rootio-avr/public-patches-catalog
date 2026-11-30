@@ -6,6 +6,7 @@ unknown
 ## Affected CVEs:
 - CVE-2026-50195
 - CVE-2026-53492
+- CVE-2026-95837
 
 ## How to Apply:
 1. Clone or download the source code for github.com/containerd/containerd
