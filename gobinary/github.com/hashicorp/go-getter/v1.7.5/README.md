@@ -6,6 +6,7 @@ unknown
 ## Affected CVEs:
 - CVE-2026-4660
 - CVE-2025-8959
+- CVE-2024-6257
 
 ## How to Apply:
 1. Clone or download the source code for github.com/hashicorp/go-getter
