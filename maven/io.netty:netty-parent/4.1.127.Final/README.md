@@ -4,6 +4,7 @@ This patch is based on io.netty:netty-parent version 4.1.127.Final, which is ava
 unknown
 
 ## Affected CVEs:
+- CVE-2025-59419
 - CVE-2026-44890
 - CVE-2026-33870
 - CVE-2026-42584
