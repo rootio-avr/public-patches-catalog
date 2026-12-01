@@ -11,6 +11,7 @@ unknown
 - CVE-2025-64458
 - CVE-2022-36359
 - CVE-2026-15307
+- CVE-2026-53878
 
 ## How to Apply:
 1. Clone or download the source code for django
