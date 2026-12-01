@@ -1,6 +1,6 @@
-# krb5 : 1.21.3-5+deb13u2.aikido.6
+# krb5 : 1.21.3-5+deb13u2.aikido.7
 
-This patch is based on krb5 version 1.21.3-5+deb13u2.aikido.6, which is available at:
+This patch is based on krb5 version 1.21.3-5+deb13u2.aikido.7, which is available at:
 https://sources.debian.org/src/krb5/1.21.3-5+deb13u2/
 
 ## Affected CVEs:
