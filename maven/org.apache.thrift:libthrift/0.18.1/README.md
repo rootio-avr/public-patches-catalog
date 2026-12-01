@@ -6,6 +6,14 @@ unknown
 ## Affected CVEs:
 - CVE-2026-43871
 - CVE-2026-43869
+- CVE-2026-41603
+- CVE-2026-66055
+- CVE-2026-120135
+- CVE-2026-61374
+- CVE-2026-94639
+- CVE-2026-61373
+- CVE-2026-82458
+- CVE-2026-94651
 
 ## How to Apply:
 1. Clone or download the source code for org.apache.thrift:libthrift
