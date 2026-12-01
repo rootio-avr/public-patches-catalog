@@ -1,0 +1,1294 @@
+--- a/java/org/apache/tomcat/websocket/PerMessageDeflate.java
++++ b/java/org/apache/tomcat/websocket/PerMessageDeflate.java
+@@ -63,6 +63,14 @@
+ 
+     private volatile Transformation next;
+     private volatile boolean skipDecompression = false;
++    /*
++     * Offset and length, within readBuffer's backing array, of the compressed bytes most recently passed to
++     * inflater.setInput(). Used to work out where the unconsumed tail starts if inflater.finished() becomes true before
++     * all of those bytes have been consumed (see getMoreData()). After a recovery, the next input segment starts
++     * wherever the previous one left off, not at the start of readBuffer's backing array.
++     */
++    private volatile int lastInputOffset;
++    private volatile int lastInputLength;
+     private volatile ByteBuffer writeBuffer = ByteBuffer.allocate(Constants.DEFAULT_BUFFER_SIZE);
+     private volatile boolean firstCompressedFrameWritten = false;
+     // Flag to track if a message is completely empty
+@@ -210,6 +218,8 @@
+             if (inflater.needsInput() && !usedEomBytes) {
+                 readBuffer.clear();
+                 TransformationResult nextResult = next.getMoreData(opCode, fin, (rsv ^ RSV_BITMASK), readBuffer);
++                lastInputOffset = readBuffer.arrayOffset();
++                lastInputLength = readBuffer.position();
+                 inflater.setInput(readBuffer.array(), readBuffer.arrayOffset(), readBuffer.position());
+                 if (dest.hasRemaining()) {
+                     if (TransformationResult.UNDERFLOW.equals(nextResult)) {
+@@ -229,18 +239,68 @@
+                     usedEomBytes = true;
+                 }
+             } else if (written == 0) {
+-                if (fin && (isServer && !clientContextTakeover || !isServer && !serverContextTakeover)) {
++                if (!usedEomBytes && inflater.finished() && inflater.getRemaining() > 0) {
++                    /*
++                     * RFC 7692 section 7.2.1 permits an endpoint to compress a single message using multiple DEFLATE
++                     * blocks with any mix of BFINAL values, including a block with BFINAL=1 that is not the last block
++                     * of the message.
++                     *
++                     * If inflater is finished without EOM bytes being used and with data still to process this
++                     * indicates there is at least one more block to process. Inflater has no API to continue once it
++                     * has finished. From this point on, it silently ignores any further input. The only way to process
++                     * the remaining, still-unconsumed bytes belonging to this same message is to reset() the Inflater
++                     * (clearing the finished state) and feed it just the unconsumed tail.
++                     */
++                    int remaining = inflater.getRemaining();
++                    /*
++                     * The unconsumed tail starts wherever the *current* input segment started, not necessarily at
++                     * readBuffer.arrayOffset(): if this is the second (or later) recovery for the same message, the
++                     * current segment already starts partway into readBuffer.
++                     */
++                    int newOffset = lastInputOffset + lastInputLength - remaining;
+                     try {
+                         inflater.reset();
+                     } catch (NullPointerException e) {
+                         throw new IOException(sm.getString("perMessageDeflate.alreadyClosed"), e);
+                     }
++                    inflater.setInput(readBuffer.array(), newOffset, remaining);
++                    lastInputOffset = newOffset;
++                    lastInputLength = remaining;
++                    // Continue decompression loop
++                } else {
++                    return endFrame(fin);
+                 }
+-                return TransformationResult.END_OF_FRAME;
+             }
+         }
+ 
+         return TransformationResult.OVERFLOW;
++    }
++
++
++    private TransformationResult endFrame(boolean fin) throws IOException {
++        if (fin) {
++            boolean contextTakeover = isServer ? clientContextTakeover : serverContextTakeover;
++            /*
++             * If the message's final block was itself an independently BFINAL=1 terminated block (see the recovery in
++             * getMoreData()), the EOM_BYTES appended to complete the message per RFC 7692 section 7.2.2 were fed to an
++             * already-finished Inflater and were never consumed: inflater.finished() stays true with those 4 bytes
++             * still reported by getRemaining(). Left in that state, the next message would compute its first recovery
++             * offset from this stale, unrelated leftover count, which can go negative. There is no way to continue
++             * decompressing past a finished Inflater in place, so it has to be reset here too - even though context
++             * takeover is enabled - at the cost of losing the window for the *next* message in this, otherwise rare,
++             * case.
++             */
++            if (!contextTakeover || inflater.finished()) {
++                try {
++                    inflater.reset();
++                } catch (NullPointerException e) {
++                    throw new IOException(sm.getString("perMessageDeflate.alreadyClosed"), e);
++                }
++                lastInputOffset = 0;
++                lastInputLength = 0;
++            }
++        }
++        return TransformationResult.END_OF_FRAME;
+     }
+ 
+ 
+--- a/test/org/apache/tomcat/websocket/TestPerMessageDeflate.java
++++ b/test/org/apache/tomcat/websocket/TestPerMessageDeflate.java
+@@ -16,12 +16,14 @@
+  */
+ package org.apache.tomcat.websocket;
+ 
++import java.io.ByteArrayOutputStream;
+ import java.io.IOException;
+ import java.nio.ByteBuffer;
+ import java.nio.charset.StandardCharsets;
+ import java.util.ArrayList;
+ import java.util.Collections;
+ import java.util.List;
++import java.util.zip.Deflater;
+ 
+ import jakarta.websocket.Extension;
+ import jakarta.websocket.Extension.Parameter;
+@@ -151,6 +153,123 @@
+     }
+ 
+     /*
++     * RFC 7692 section 7.2.1 explicitly permits an endpoint to compress a single message using multiple DEFLATE blocks
++     * with any mix of BFINAL values - including multiple, independently terminated (BFINAL=1) DEFLATE streams
++     * concatenated together. A compliant receiver must recover the full, correctly ordered, decompressed content.
++     */
++    @Test
++    public void testMultipleFinalDeflateBlocksInOneMessage() throws IOException {
++        byte[] part1 = "Hello, this is the FIRST part of the message.".getBytes(StandardCharsets.UTF_8);
++        byte[] part2 = "And this is the SECOND, independently terminated part.".getBytes(StandardCharsets.UTF_8);
++
++        byte[] compressedPayload = concat(rawDeflateFinished(part1), rawDeflateFinished(part2));
++
++        byte[] result = receive(ByteBuffer.wrap(compressedPayload));
++
++        Assert.assertArrayEquals(concat(part1, part2), result);
++    }
++
++
++    /*
++     * As above but with three blocks, requiring two back to back recoveries.
++     */
++    @Test
++    public void testThreeFinalDeflateBlocksInOneMessage() throws IOException {
++        byte[] part1 = "First part.".getBytes(StandardCharsets.UTF_8);
++        byte[] part2 = "Second, somewhat longer part.".getBytes(StandardCharsets.UTF_8);
++        byte[] part3 = "Third and final part.".getBytes(StandardCharsets.UTF_8);
++
++        byte[] compressedPayload =
++                concat(concat(rawDeflateFinished(part1), rawDeflateFinished(part2)), rawDeflateFinished(part3));
++
++        byte[] result = receive(ByteBuffer.wrap(compressedPayload));
++
++        Assert.assertArrayEquals(concat(concat(part1, part2), part3), result);
++    }
++
++
++    /*
++     * A message ending in a clean BFINAL=1 block must not leave the shared Inflater in a finished state that poisons
++     * the next message when context takeover is enabled.
++     */
++    @Test
++    public void testMessageEndingInCleanBfinalBlockDoesNotPoisonNextMessage() throws IOException {
++        byte[] message1 = "First message, a single clean BFINAL block.".getBytes(StandardCharsets.UTF_8);
++        byte[] message2 = "Second message on the same connection.".getBytes(StandardCharsets.UTF_8);
++
++        List<Parameter> parameters = Collections.emptyList();
++        List<List<Parameter>> preferences = new ArrayList<>();
++        preferences.add(parameters);
++
++        PerMessageDeflate perMessageDeflateRx = PerMessageDeflate.build(preferences, true);
++        MutableTesterTransformation source =
++                new MutableTesterTransformation(ByteBuffer.wrap(rawDeflateFinished(message1)));
++        perMessageDeflateRx.setNext(source);
++
++        Assert.assertArrayEquals(message1, receive(perMessageDeflateRx));
++
++        source.data = ByteBuffer.wrap(rawDeflateFinished(message2));
++        source.delivered = false;
++
++        Assert.assertArrayEquals(message2, receive(perMessageDeflateRx));
++    }
++
++
++    private static byte[] receive(ByteBuffer compressedPayload) throws IOException {
++        List<Parameter> parameters = Collections.emptyList();
++        List<List<Parameter>> preferences = new ArrayList<>();
++        preferences.add(parameters);
++
++        PerMessageDeflate perMessageDeflateRx = PerMessageDeflate.build(preferences, true);
++        perMessageDeflateRx.setNext(new TesterTransformation(compressedPayload));
++        return receive(perMessageDeflateRx);
++    }
++
++
++    private static byte[] receive(PerMessageDeflate perMessageDeflateRx) throws IOException {
++        // RSV1 (the permessage-deflate compression bit) set, RSV2/RSV3 clear.
++        int rsv = 0b100;
++        ByteArrayOutputStream received = new ByteArrayOutputStream();
++        ByteBuffer buf = ByteBuffer.allocate(8192);
++        TransformationResult tr;
++        do {
++            buf.clear();
++            tr = perMessageDeflateRx.getMoreData(Constants.OPCODE_BINARY, true, rsv, buf);
++            received.write(buf.array(), 0, buf.position());
++        } while (tr == TransformationResult.OVERFLOW);
++        Assert.assertEquals(TransformationResult.END_OF_FRAME, tr);
++        return received.toByteArray();
++    }
++
++
++    private static byte[] rawDeflateFinished(byte[] data) {
++        @SuppressWarnings("resource") // False positive
++        Deflater deflater = new Deflater(Deflater.DEFAULT_COMPRESSION, true);
++        try {
++            deflater.setInput(data);
++            deflater.finish();
++            ByteArrayOutputStream baos = new ByteArrayOutputStream();
++            byte[] buf = new byte[4096];
++            while (!deflater.finished()) {
++                int n = deflater.deflate(buf);
++                baos.write(buf, 0, n);
++            }
++            return baos.toByteArray();
++        } finally {
++            deflater.end();
++        }
++    }
++
++
++    private static byte[] concat(byte[] a, byte[] b) {
++        byte[] result = new byte[a.length + b.length];
++        System.arraycopy(a, 0, result, 0, a.length);
++        System.arraycopy(b, 0, result, a.length, b.length);
++        return result;
++    }
++
++
++    /*
+      * Minimal implementation to enable other transformations to be tested. It is NOT robust.
+      */
+     private static class TesterTransformation implements Transformation {
+@@ -190,6 +309,59 @@
+                 return TransformationResult.UNDERFLOW;
+             }
+             dest.put(data);
++            return TransformationResult.END_OF_FRAME;
++        }
++
++        @Override
++        public Extension getExtensionResponse() {
++            return null;
++        }
++
++        @Override
++        public void close() {
++        }
++    }
++
++
++    /*
++     * Like TesterTransformation, but the source ByteBuffer can be swapped out between messages, to exercise reuse of a
++     * single PerMessageDeflate instance (and therefore its Inflater) across multiple messages.
++     */
++    private static class MutableTesterTransformation implements Transformation {
++
++        ByteBuffer data;
++        boolean delivered;
++
++        MutableTesterTransformation(ByteBuffer data) {
++            this.data = data;
++        }
++
++        @Override
++        public boolean validateRsvBits(int i) {
++            return false;
++        }
++
++        @Override
++        public boolean validateRsv(int rsv, byte opCode) {
++            return false;
++        }
++
++        @Override
++        public void setNext(Transformation t) {
++        }
++
++        @Override
++        public List<MessagePart> sendMessagePart(List<MessagePart> messageParts) {
++            return messageParts;
++        }
++
++        @Override
++        public TransformationResult getMoreData(byte opCode, boolean fin, int rsv, ByteBuffer dest) {
++            if (delivered) {
++                return TransformationResult.END_OF_FRAME;
++            }
++            dest.put(data);
++            delivered = true;
+             return TransformationResult.END_OF_FRAME;
+         }
+ 
+
+--- a/java/org/apache/tomcat/websocket/server/WsRemoteEndpointImplServer.java
++++ b/java/org/apache/tomcat/websocket/server/WsRemoteEndpointImplServer.java
+@@ -53,6 +53,7 @@
+     private final UpgradeInfo upgradeInfo;
+     private final WebConnection connection;
+     private final WsWriteTimeout wsWriteTimeout;
++    private final ReentrantLock writeCompletionLock = new ReentrantLock();
+     private volatile SendHandler handler = null;
+     private volatile ByteBuffer[] buffers = null;
+ 
+@@ -156,12 +157,17 @@
+                     return;
+                 }
+             } else {
+-                this.handler = handler;
+-                timeout = getSendTimeout();
+-                if (timeout > 0) {
+-                    // Register with timeout thread
+-                    timeoutExpiry = timeout + System.currentTimeMillis();
+-                    wsWriteTimeout.register(this);
++                writeCompletionLock.lock();
++                try {
++                    this.handler = handler;
++                    timeout = getSendTimeout();
++                    if (timeout > 0) {
++                        // Register with timeout thread
++                        timeoutExpiry = timeout + System.currentTimeMillis();
++                        wsWriteTimeout.register(this);
++                    }
++                } finally {
++                    writeCompletionLock.unlock();
+                 }
+             }
+             socketWrapper.write(block ? BlockingMode.BLOCK : BlockingMode.SEMI_BLOCK, timeout, TimeUnit.MILLISECONDS,
+@@ -176,7 +182,6 @@
+                                     handler.onResult(new SendResult(getSession()));
+                                 }
+                             } else {
+-                                wsWriteTimeout.unregister(WsRemoteEndpointImplServer.this);
+                                 clearHandler(null, true);
+                             }
+                         }
+@@ -187,7 +192,6 @@
+                                 SendResult sr = new SendResult(getSession(), exc);
+                                 handler.onResult(sr);
+                             } else {
+-                                wsWriteTimeout.unregister(WsRemoteEndpointImplServer.this);
+                                 clearHandler(exc, true);
+                                 close();
+                             }
+@@ -195,8 +199,13 @@
+                     }, buffers);
+         } else {
+             if (blockingWriteTimeoutExpiry == -1) {
+-                this.handler = handler;
+-                this.buffers = buffers;
++                writeCompletionLock.lock();
++                try {
++                    this.handler = handler;
++                    this.buffers = buffers;
++                } finally {
++                    writeCompletionLock.unlock();
++                }
+                 // This is definitely the same thread that triggered the write so a
+                 // dispatch will be required.
+                 onWritePossible(true);
+@@ -263,25 +272,29 @@
+                     socketWrapper.flush(false);
+                     complete = socketWrapper.isReadyForWrite();
+                     if (complete) {
+-                        wsWriteTimeout.unregister(this);
+                         clearHandler(null, useDispatch);
+                     }
+                     break;
+                 }
+             }
+         } catch (IOException | IllegalStateException e) {
+-            wsWriteTimeout.unregister(this);
+             clearHandler(e, useDispatch);
+             close();
+         }
+ 
+         if (!complete) {
+-            // Async write is in progress
+-            long timeout = getSendTimeout();
+-            if (timeout > 0) {
+-                // Register with timeout thread
+-                timeoutExpiry = timeout + System.currentTimeMillis();
+-                wsWriteTimeout.register(this);
++            writeCompletionLock.lock();
++            try {
++                // The write may have completed or timed out while obtaining the lock
++                if (handler != null) {
++                    long timeout = getSendTimeout();
++                    if (timeout > 0) {
++                        timeoutExpiry = timeout + System.currentTimeMillis();
++                        wsWriteTimeout.register(this);
++                    }
++                }
++            } finally {
++                writeCompletionLock.unlock();
+             }
+         }
+     }
+@@ -317,11 +330,18 @@
+      * false but the method parameter was added in case other callers started to use this method to make sure that those
+      * callers think through what the correct value of useDispatch is for them.
+      */
+-    protected void onTimeout(boolean useDispatch) {
+-        if (handler != null) {
+-            clearHandler(new SocketTimeoutException(), useDispatch);
++    protected void onTimeout(boolean useDispatch, long now) {
++        writeCompletionLock.lock();
++        try {
++            // Re-check timeout in case of concurrent completion and new write
++            if (handler != null && getTimeoutExpiry() < now) {
++                wsWriteTimeout.unregister(this);
++                clearHandlerInternal(new SocketTimeoutException(), useDispatch);
++                close();
++            }
++        } finally {
++            writeCompletionLock.unlock();
+         }
+-        close();
+     }
+ 
+ 
+@@ -338,6 +358,23 @@
+      *                        the requirements of {@link jakarta.websocket.RemoteEndpoint.Async}
+      */
+     void clearHandler(Throwable t, boolean useDispatch) {
++        writeCompletionLock.lock();
++        try {
++            if (handler != null) {
++                /*
++                 * Unregister before invoking the callback since the callback may synchronously start and register the
++                 * next write.
++                 */
++                wsWriteTimeout.unregister(this);
++                clearHandlerInternal(t, useDispatch);
++            }
++        } finally {
++            writeCompletionLock.unlock();
++        }
++    }
++
++
++    private void clearHandlerInternal(Throwable t, boolean useDispatch) {
+         // Setting the result marks this (partial) message as
+         // complete which means the next one may be sent which
+         // could update the value of the handler. Therefore, keep a
+@@ -346,27 +383,25 @@
+         SendHandler sh = handler;
+         handler = null;
+         buffers = null;
+-        if (sh != null) {
+-            if (useDispatch) {
+-                OnResultRunnable r = new OnResultRunnable(getSession(), sh, t);
+-                try {
+-                    socketWrapper.execute(r);
+-                } catch (RejectedExecutionException ree) {
+-                    // Can't use the executor so call the runnable directly.
+-                    // This may not be strictly specification compliant in all
+-                    // cases but during shutdown only close messages are going
+-                    // to be sent so there should not be the issue of nested
+-                    // calls leading to stack overflow as described in bug
+-                    // 55715. The issues with nested calls was the reason for
+-                    // the separate thread requirement in the specification.
+-                    r.run();
+-                }
++        if (useDispatch) {
++            OnResultRunnable r = new OnResultRunnable(getSession(), sh, t);
++            try {
++                socketWrapper.execute(r);
++            } catch (RejectedExecutionException ree) {
++                // Can't use the executor so call the runnable directly.
++                // This may not be strictly specification compliant in all
++                // cases but during shutdown only close messages are going
++                // to be sent so there should not be the issue of nested
++                // calls leading to stack overflow as described in bug
++                // 55715. The issues with nested calls was the reason for
++                // the separate thread requirement in the specification.
++                r.run();
++            }
++        } else {
++            if (t == null) {
++                sh.onResult(new SendResult(getSession()));
+             } else {
+-                if (t == null) {
+-                    sh.onResult(new SendResult(getSession()));
+-                } else {
+-                    sh.onResult(new SendResult(getSession(), t));
+-                }
++                sh.onResult(new SendResult(getSession(), t));
+             }
+         }
+     }
+--- a/java/org/apache/tomcat/websocket/server/WsWriteTimeout.java
++++ b/java/org/apache/tomcat/websocket/server/WsWriteTimeout.java
+@@ -16,10 +16,9 @@
+  */
+ package org.apache.tomcat.websocket.server;
+ 
+-import java.util.Comparator;
++import java.util.HashSet;
+ import java.util.Set;
+-import java.util.concurrent.ConcurrentSkipListSet;
+-import java.util.concurrent.atomic.AtomicInteger;
++import java.util.concurrent.locks.ReentrantLock;
+ 
+ import org.apache.tomcat.websocket.BackgroundProcess;
+ import org.apache.tomcat.websocket.BackgroundProcessManager;
+@@ -31,13 +30,11 @@
+  */
+ public class WsWriteTimeout implements BackgroundProcess {
+ 
+-    /**
+-     * Note: The comparator imposes orderings that are inconsistent with equals
+-     */
+-    private final Set<WsRemoteEndpointImplServer> endpoints =
+-            new ConcurrentSkipListSet<>(Comparator.comparingLong(WsRemoteEndpointImplServer::getTimeoutExpiry));
+-    private final AtomicInteger count = new AtomicInteger(0);
+-    private int backgroundProcessCount = 0;
++    private final Set<WsRemoteEndpointImplServer> endpoints = new HashSet<>();
++    private final ReentrantLock backgroundProcessLock = new ReentrantLock();
++    private int count = 0;
++
++    private volatile int backgroundProcessCount = 0;
+     private volatile int processPeriod = 1;
+ 
+     @Override
+@@ -48,17 +45,24 @@
+         if (backgroundProcessCount >= processPeriod) {
+             backgroundProcessCount = 0;
+ 
++            Set<WsRemoteEndpointImplServer> endpointsForTimeoutCheck = new HashSet<>();
++            backgroundProcessLock.lock();
++            try {
++                endpointsForTimeoutCheck.addAll(endpoints);
++            } finally {
++                backgroundProcessLock.unlock();
++            }
++
++            /*
++             * The timeout expiry is not fixed. A completed write or a new write can change the expiry at any point.
++             * Since it is not possible to order the endpoints by expiry time and process the endpoints in expiry time
++             * order, every endpoint is checked.
++             */
+             long now = System.currentTimeMillis();
+-            for (WsRemoteEndpointImplServer endpoint : endpoints) {
++            for (WsRemoteEndpointImplServer endpoint : endpointsForTimeoutCheck) {
+                 if (endpoint.getTimeoutExpiry() < now) {
+-                    // Background thread, not the thread that triggered the
+-                    // write so no need to use a dispatch
+-                    endpoint.onTimeout(false);
+-                } else {
+-                    // Endpoints are ordered by timeout expiry so if this point
+-                    // is reached there is no need to check the remaining
+-                    // endpoints
+-                    break;
++                    // Background thread, not the thread that triggered the write, so no need to use a dispatch
++                    endpoint.onTimeout(false, now);
+                 }
+             }
+         }
+@@ -81,23 +85,33 @@
+ 
+ 
+     public void register(WsRemoteEndpointImplServer endpoint) {
+-        boolean result = endpoints.add(endpoint);
+-        if (result) {
+-            int newCount = count.incrementAndGet();
+-            if (newCount == 1) {
+-                BackgroundProcessManager.getInstance().register(this);
++        backgroundProcessLock.lock();
++        try {
++            boolean result = endpoints.add(endpoint);
++            if (result) {
++                if (count == 0) {
++                    BackgroundProcessManager.getInstance().register(this);
++                }
++                count++;
+             }
++        } finally {
++            backgroundProcessLock.unlock();
+         }
+     }
+ 
+ 
+     public void unregister(WsRemoteEndpointImplServer endpoint) {
+-        boolean result = endpoints.remove(endpoint);
+-        if (result) {
+-            int newCount = count.decrementAndGet();
+-            if (newCount == 0) {
+-                BackgroundProcessManager.getInstance().unregister(this);
++        backgroundProcessLock.lock();
++        try {
++            boolean result = endpoints.remove(endpoint);
++            if (result) {
++                count--;
++                if (count == 0) {
++                    BackgroundProcessManager.getInstance().unregister(this);
++                }
+             }
++        } finally {
++            backgroundProcessLock.unlock();
+         }
+     }
+ }
+
+--- a/java/org/apache/tomcat/websocket/server/WsRemoteEndpointImplServer.java
++++ b/java/org/apache/tomcat/websocket/server/WsRemoteEndpointImplServer.java
+@@ -128,7 +128,7 @@
+                     socketWrapper.getLock().unlock();
+                 }
+                 // Provide opportunity for another thread to obtain the socketWrapper lock
+-                Thread.yield();
++                Thread.sleep(50);
+             } finally {
+                 // Re-obtain the per socket lock(s)
+                 for (int i = 0; i < socketWrapperLockCount; i++) {
+
+--- a/java/org/apache/tomcat/websocket/server/LocalStrings.properties
++++ b/java/org/apache/tomcat/websocket/server/LocalStrings.properties
+@@ -26,6 +26,7 @@
+ upgradeUtil.incompatibleRsv=Extensions were specified that have incompatible RSV bit usage
+ upgradeUtil.pojoMapFail=Unable to complete method mapping for POJO class [{0}]
+ 
++uriTemplate.candidateParameters=Candidate URIs are not permitted to contain URI template parameters
+ uriTemplate.duplicateParameter=The parameter [{0}] appears more than once in the path which is not permitted
+ uriTemplate.emptySegment=The path [{0}] contains one or more empty segments which is not permitted
+ uriTemplate.invalidPath=The path [{0}] is not valid.
+--- a/java/org/apache/tomcat/websocket/server/UriTemplate.java
++++ b/java/org/apache/tomcat/websocket/server/UriTemplate.java
+@@ -42,7 +42,11 @@
+ 
+ 
+     public UriTemplate(String path) throws DeploymentException {
++        this(path, true);
++    }
+ 
++    public UriTemplate(String path, boolean parseParameters) throws DeploymentException {
++
+         if (path == null || !path.startsWith("/") || path.contains("/../") || path.contains("/./") ||
+                 path.contains("//")) {
+             throw new DeploymentException(sm.getString("uriTemplate.invalidPath", path));
+@@ -73,19 +77,23 @@
+             }
+             normalized.append('/');
+             int index = -1;
+-            if (segment.startsWith("{") && segment.endsWith("}")) {
+-                index = segmentCount;
+-                segment = segment.substring(1, segment.length() - 1);
+-                normalized.append('{');
+-                normalized.append(paramCount++);
+-                normalized.append('}');
+-                if (!paramNames.add(segment)) {
+-                    throw new DeploymentException(sm.getString("uriTemplate.duplicateParameter", segment));
++            if (parseParameters) {
++                if (segment.startsWith("{") && segment.endsWith("}")) {
++                    index = segmentCount;
++                    segment = segment.substring(1, segment.length() - 1);
++                    normalized.append('{');
++                    normalized.append(paramCount++);
++                    normalized.append('}');
++                    if (!paramNames.add(segment)) {
++                        throw new DeploymentException(sm.getString("uriTemplate.duplicateParameter", segment));
++                    }
++                } else {
++                    if (segment.contains("{") || segment.contains("}")) {
++                        throw new DeploymentException(sm.getString("uriTemplate.invalidSegment", segment, path));
++                    }
++                    normalized.append(segment);
+                 }
+             } else {
+-                if (segment.contains("{") || segment.contains("}")) {
+-                    throw new DeploymentException(sm.getString("uriTemplate.invalidSegment", segment, path));
+-                }
+                 normalized.append(segment);
+             }
+             this.segments.add(new Segment(index, segment));
+@@ -98,6 +106,11 @@
+ 
+ 
+     public Map<String,String> match(UriTemplate candidate) {
++
++        // Candidate URIs should not contain parameters.
++        if (candidate.hasParameters) {
++            throw new IllegalStateException(sm.getString("uriTemplate.candidateParameters"));
++        }
+ 
+         Map<String,String> result = new HashMap<>();
+ 
+--- a/java/org/apache/tomcat/websocket/server/WsServerContainer.java
++++ b/java/org/apache/tomcat/websocket/server/WsServerContainer.java
+@@ -282,7 +282,7 @@
+         // No exact match. Need to look for template matches.
+         UriTemplate pathUriTemplate;
+         try {
+-            pathUriTemplate = new UriTemplate(path);
++            pathUriTemplate = new UriTemplate(path, false);
+         } catch (DeploymentException e) {
+             // Path is not valid so can't be matched to a WebSocketEndpoint
+             return null;
+--- a/test/org/apache/tomcat/websocket/server/TestUriTemplate.java
++++ b/test/org/apache/tomcat/websocket/server/TestUriTemplate.java
+@@ -231,4 +231,72 @@
+         @SuppressWarnings("unused")
+         UriTemplate t = new UriTemplate("//b");
+     }
++
++
++    @Test
++    public void testCandidateBraces01() throws Exception {
++        UriTemplate t = new UriTemplate("/a/b/{c}");
++        Map<String, String> result = t.match(new UriTemplate("/a/{b}/other", false));
++        Assert.assertNull(result);
++    }
++
++
++    @Test
++    public void testCandidateBraces02() throws Exception {
++        UriTemplate t = new UriTemplate("/a/b/{c}");
++        Map<String, String> result = t.match(new UriTemplate("/a/b/{other}", false));
++        Assert.assertNotNull(result);
++        Assert.assertEquals(1, result.size());
++        Assert.assertEquals("{other}", result.get("c"));
++    }
++
++
++    @Test
++    public void testCandidateBraces03() throws Exception {
++        UriTemplate t = new UriTemplate("/a/b/{c}");
++        Map<String, String> result = t.match(new UriTemplate("/a/b/ot{h}er", false));
++        Assert.assertNotNull(result);
++        Assert.assertEquals(1, result.size());
++        Assert.assertEquals("ot{h}er", result.get("c"));
++    }
++
++
++    @Test
++    public void testCandidateBraces04() throws Exception {
++        UriTemplate t = new UriTemplate("/a/b/{c}");
++        Map<String, String> result = t.match(new UriTemplate("/a/b/{other", false));
++        Assert.assertNotNull(result);
++        Assert.assertEquals(1, result.size());
++        Assert.assertEquals("{other", result.get("c"));
++    }
++
++
++    @Test
++    public void testCandidateBraces05() throws Exception {
++        UriTemplate t = new UriTemplate("/a/b/{c}");
++        Map<String, String> result = t.match(new UriTemplate("/a/b/ot{her", false));
++        Assert.assertNotNull(result);
++        Assert.assertEquals(1, result.size());
++        Assert.assertEquals("ot{her", result.get("c"));
++    }
++
++
++    @Test
++    public void testCandidateBraces06() throws Exception {
++        UriTemplate t = new UriTemplate("/a/b/{c}");
++        Map<String, String> result = t.match(new UriTemplate("/a/b/other}", false));
++        Assert.assertNotNull(result);
++        Assert.assertEquals(1, result.size());
++        Assert.assertEquals("other}", result.get("c"));
++    }
++
++
++    @Test
++    public void testCandidateBraces07() throws Exception {
++        UriTemplate t = new UriTemplate("/a/b/{c}");
++        Map<String, String> result = t.match(new UriTemplate("/a/b/oth}er", false));
++        Assert.assertNotNull(result);
++        Assert.assertEquals(1, result.size());
++        Assert.assertEquals("oth}er", result.get("c"));
++    }
+ }
+
+--- a/java/org/apache/tomcat/websocket/LocalStrings.properties
++++ b/java/org/apache/tomcat/websocket/LocalStrings.properties
+@@ -112,7 +112,9 @@
+ wsRemoteEndpointClient.writeFailed=Write to the remote endpoint failed. The timeout passed to this method was [{0}] and the timeout used for the write was [{1}]
+ 
+ wsSession.closed=The WebSocket session [{0}] has been closed and no method (apart from close()) may be called on a closed session
++wsSession.closeImmediately=Closing WebSocket session [{0}] without waiting for the closing handshake to complete
+ wsSession.created=Created WebSocket session [{0}]
++wsSession.destroyEncodersFailed=Failed to destroy the encoders of a WebSocket session that could not be created
+ wsSession.doClose=Closing WebSocket session [{0}]
+ wsSession.duplicateHandlerBinary=A binary message handler has already been configured
+ wsSession.duplicateHandlerPong=A pong message handler has already been configured
+@@ -132,8 +134,10 @@
+ wsSession.unknownHandlerType=Unable to add the message handler [{0}] as it was wrapped as the unrecognised type [{1}]
+ 
+ wsWebSocketContainer.asynchronousSocketChannelFail=Unable to open a connection to the server
++wsWebSocketContainer.closeSessionFail=Failed to close WebSocket session during error handling
+ wsWebSocketContainer.connect.entry=Connecting endpoint instance of type [{0}] to [{1}]
+ wsWebSocketContainer.connect.write=Writing the HTTP upgrade request from buffer starting at [{0}] with a limit of [{1}] from local address [{2}]
++wsWebSocketContainer.connectAborted=The WebSocket connection could not be established
+ wsWebSocketContainer.defaultConfiguratorFail=Failed to create the default configurator
+ wsWebSocketContainer.failedAuthentication=Failed to handle HTTP response code [{0}]. [{1}] header was not accepted by server.
+ wsWebSocketContainer.httpRequestFailed=The HTTP request to initiate the WebSocket connection to [{0}] failed
+--- a/java/org/apache/tomcat/websocket/WsRemoteEndpointImplBase.java
++++ b/java/org/apache/tomcat/websocket/WsRemoteEndpointImplBase.java
+@@ -686,22 +686,30 @@
+ 
+     protected void setEncoders(EndpointConfig endpointConfig) throws DeploymentException {
+         encoderEntries.clear();
+-        for (Class<? extends Encoder> encoderClazz : endpointConfig.getEncoders()) {
+-            Encoder instance;
+-            InstanceManager instanceManager = wsSession.getInstanceManager();
+-            try {
+-                if (instanceManager == null) {
+-                    instance = encoderClazz.getConstructor().newInstance();
+-                } else {
+-                    instance = (Encoder) instanceManager.newInstance(encoderClazz);
++        try {
++            for (Class<? extends Encoder> encoderClazz : endpointConfig.getEncoders()) {
++                Encoder instance;
++                InstanceManager instanceManager = wsSession.getInstanceManager();
++                try {
++                    if (instanceManager == null) {
++                        instance = encoderClazz.getConstructor().newInstance();
++                    } else {
++                        instance = (Encoder) instanceManager.newInstance(encoderClazz);
++                    }
++                    // Add the entry before initialising the encoder below so that the encoder is released by the
++                    // clean-up below if the initialisation fails.
++                    encoderEntries.add(new EncoderEntry(Util.getEncoderType(encoderClazz), instance));
++                    instance.init(endpointConfig);
++                } catch (ReflectiveOperationException | NamingException e) {
++                    throw new DeploymentException(
++                            sm.getString("wsRemoteEndpoint.invalidEncoder", encoderClazz.getName()), e);
+                 }
+-                instance.init(endpointConfig);
+-            } catch (ReflectiveOperationException | NamingException e) {
+-                throw new DeploymentException(sm.getString("wsRemoteEndpoint.invalidEncoder", encoderClazz.getName()),
+-                        e);
+             }
+-            EncoderEntry entry = new EncoderEntry(Util.getEncoderType(encoderClazz), instance);
+-            encoderEntries.add(entry);
++        } catch (RuntimeException e) {
++            // This endpoint is not going to be used, so close() below will never be called for it. Release the encoders
++            // created so far, since nothing else will.
++            destroyEncoders();
++            throw e;
+         }
+     }
+ 
+@@ -716,21 +724,37 @@
+     }
+ 
+ 
+-    public final void close() {
++    /**
++     * Destroys the encoders associated with this endpoint, including any clean-up the instance manager performs when an
++     * instance it created is destroyed. The encoders are only destroyed once, no matter how many times this method is
++     * called.
++     */
++    void destroyEncoders() {
+         InstanceManager instanceManager = wsSession.getInstanceManager();
+         for (EncoderEntry entry : encoderEntries) {
+             entry.encoder().destroy();
+             if (instanceManager != null) {
+                 try {
+-                    instanceManager.destroyInstance(entry);
++                    instanceManager.destroyInstance(entry.encoder());
+                 } catch (IllegalAccessException | InvocationTargetException e) {
+-                    log.warn(sm.getString("wsRemoteEndpoint.encoderDestroyFailed", encoder.getClass()), e);
++                    log.warn(sm.getString("wsRemoteEndpoint.encoderDestroyFailed", entry.clazz()), e);
+                 }
+             }
+         }
++        // The entries are removed, so that a repeated call does not destroy the encoders a second time.
++        encoderEntries.clear();
++    }
++
++
++    public final void close() {
++        destroyEncoders();
+         // The transformation handles both input and output. It only needs to be
+         // closed once so it is closed here on the output side.
+-        transformation.close();
++        if (transformation != null) {
++            // The transformation is set once the connection is fully established. It is not set if the connection
++            // could not be established, in which case there is nothing to close here.
++            transformation.close();
++        }
+         doClose();
+     }
+ 
+--- a/java/org/apache/tomcat/websocket/WsSession.java
++++ b/java/org/apache/tomcat/websocket/WsSession.java
+@@ -58,6 +58,7 @@
+ import org.apache.tomcat.InstanceManager;
+ import org.apache.tomcat.util.ExceptionUtils;
+ import org.apache.tomcat.util.res.StringManager;
++import org.apache.tomcat.websocket.pojo.PojoEndpointBase;
+ import org.apache.tomcat.websocket.pojo.PojoEndpointServer;
+ import org.apache.tomcat.websocket.server.DefaultServerEndpointConfigurator;
+ 
+@@ -166,7 +167,12 @@
+         this.userProperties.putAll(endpointConfig.getUserProperties());
+         this.id = Long.toHexString(ids.getAndIncrement());
+ 
+-        this.localEndpoint = clientEndpointHolder.getInstance(getInstanceManager());
++        try {
++            this.localEndpoint = clientEndpointHolder.getInstance(getInstanceManager());
++        } catch (RuntimeException e) {
++            destroyEncodersOnFailure();
++            throw e;
++        }
+ 
+         if (log.isTraceEnabled()) {
+             log.trace(sm.getString("wsSession.created", id));
+@@ -250,7 +256,11 @@
+                 endpointInstance = instanceManager.newInstance(clazz);
+             }
+         } catch (ReflectiveOperationException | NamingException e) {
++            destroyEncodersOnFailure();
+             throw new DeploymentException(sm.getString("wsSession.instanceCreateFailed"), e);
++        } catch (RuntimeException e) {
++            destroyEncodersOnFailure();
++            throw e;
+         }
+ 
+         if (endpointInstance instanceof Endpoint) {
+@@ -530,6 +540,23 @@
+     }
+ 
+ 
++    /*
++     * Releases the encoders the remote endpoint created for this session when the session could not be created. Since
++     * the session does not exist, close() is never called for the remote endpoint and nothing else releases those
++     * encoders - including any clean-up the instance manager performs when it destroys an instance it registered.
++     * Failures during the clean-up are logged rather than propagated since they must not replace the exception that
++     * caused the session creation to fail.
++     */
++    private void destroyEncodersOnFailure() {
++        try {
++            wsRemoteEndpoint.destroyEncoders();
++        } catch (Throwable t) {
++            ExceptionUtils.handleThrowable(t);
++            log.warn(sm.getString("wsSession.destroyEncodersFailed"), t);
++        }
++    }
++
++
+     /**
+      * WebSocket 1.0. Section 2.1.5. Need internal close method as spec requires that the local endpoint receives a 1006
+      * on timeout.
+@@ -600,6 +627,55 @@
+ 
+ 
+     /**
++     * Closes the session without waiting for the remote endpoint to complete the closing handshake. This is used when
++     * the connection could not be established, for example because the end point's onOpen method threw an exception.
++     * Such a session is not registered with the container so, unlike other sessions that are waiting for the closing
++     * handshake to complete, the session close timeout processing will never see this session. The close process has to
++     * be completed here instead, otherwise the resources associated with the session are never released - notably the
++     * end point instance and the encoders held by the instance manager.
++     * <p>
++     * If the close process has already been started, for example because the end point closed the session from its
++     * onOpen method, the close reason provided here is ignored and the close process that was started is completed.
++     *
++     * @param closeReason The close reason to use if the close process has not yet been started
++     */
++    public void closeImmediately(CloseReason closeReason) {
++        try {
++            // Start the close process if it has not already been started. Note: the socket is closed rather than
++            // waiting for the remote endpoint to respond to the close message that is sent.
++            doClose(closeReason, closeReason, true);
++        } catch (RuntimeException e) {
++            /*
++             * The close message could not be sent. This happens if the connection was never fully established, for
++             * example if the frame used to process the WebSocket protocol could not be created. Complete the close
++             * here without sending the close message. The resources associated with the session still need to be
++             * released - notably the end point instance and the encoders held by the instance manager.
++             */
++            if (log.isWarnEnabled()) {
++                log.warn(sm.getString("wsSession.sendCloseFail", id), e);
++            }
++            if (state.compareAndSet(State.OPEN, State.CLOSED) ||
++                    state.compareAndSet(State.OUTPUT_CLOSING, State.CLOSED)) {
++                fireEndpointOnClose(closeReason);
++                closeConnection();
++            }
++        }
++
++        // If the close process was started elsewhere, the call above is ignored since the close process only runs once.
++        // Complete that process here. Note: the CLOSING state is not handled below since that state is only reached
++        // once a close message has been received from the remote endpoint which, for a session that was never fully
++        // established, can not have happened.
++        if (state.compareAndSet(State.OUTPUT_CLOSING, State.CLOSED) ||
++                state.compareAndSet(State.OUTPUT_CLOSED, State.CLOSED)) {
++            if (log.isTraceEnabled()) {
++                log.trace(sm.getString("wsSession.closeImmediately", id));
++            }
++            closeConnection();
++        }
++    }
++
++
++    /**
+      * Called when a close message is received. Should only ever happen once. Also called after a protocol error when
+      * the ProtocolHandler needs to force the closing of the connection.
+      *
+@@ -722,7 +798,7 @@
+         } finally {
+             if (instanceManager != null) {
+                 try {
+-                    instanceManager.destroyInstance(localEndpoint);
++                    instanceManager.destroyInstance(getManagedEndpointInstance());
+                 } catch (Throwable t2) {
+                     ExceptionUtils.handleThrowable(t2);
+                     if (throwable == null) {
+@@ -736,6 +812,26 @@
+         if (throwable != null) {
+             fireEndpointOnError(throwable);
+         }
++    }
++
++
++    /*
++     * The instance the instance manager registered is the one it created or, for an endpoint instance the application
++     * provides itself (via a configurator on the server or when connecting a client), the one passed to
++     * InstanceManager.newInstance(Object). Annotated POJO endpoints are wrapped by a PojoEndpointBase implementation
++     * before use, so the wrapper is not an instance the instance manager knows about and passing it to
++     * destroyInstance(Object) would by-pass the clean-up the instance manager performs when it destroys an instance it
++     * registered. Return the registered instance, which is the wrapper for a standard Endpoint and the POJO for a POJO
++     * endpoint.
++     */
++    private Object getManagedEndpointInstance() {
++        if (localEndpoint instanceof PojoEndpointBase pojoEndpoint) {
++            Object pojo = pojoEndpoint.getPojo();
++            if (pojo != null) {
++                return pojo;
++            }
++        }
++        return localEndpoint;
+     }
+ 
+ 
+--- a/java/org/apache/tomcat/websocket/WsWebSocketContainer.java
++++ b/java/org/apache/tomcat/websocket/WsWebSocketContainer.java
+@@ -67,6 +67,7 @@
+ import org.apache.juli.logging.LogFactory;
+ import org.apache.tomcat.InstanceManager;
+ import org.apache.tomcat.InstanceManagerBindings;
++import org.apache.tomcat.util.ExceptionUtils;
+ import org.apache.tomcat.util.buf.StringUtils;
+ import org.apache.tomcat.util.collections.CaseInsensitiveKeyMap;
+ import org.apache.tomcat.util.http.Method;
+@@ -455,7 +456,20 @@
+         WsSession wsSession = new WsSession(clientEndpointHolder, wsRemoteEndpointClient, this, extensionsAgreed,
+                 subProtocol, Collections.emptyMap(), secure, clientEndpointConfiguration);
+ 
+-        WsFrameClient wsFrameClient = new WsFrameClient(response, channel, wsSession, transformation);
++        WsFrameClient wsFrameClient;
++        try {
++            wsFrameClient = new WsFrameClient(response, channel, wsSession, transformation);
++        } catch (RuntimeException e) {
++            /*
++             * The session has been created, including the end point instance obtained from the instance manager, but
++             * the connection can not be used. The session is not registered with the container, so the session close
++             * timeout processing will never see it. Close the session here, so that the instance manager releases the
++             * end point instance and the encoders.
++             */
++            closeSessionAfterError(wsSession,
++                    new CloseReason(CloseCodes.CLOSED_ABNORMALLY, sm.getString("wsWebSocketContainer.connectAborted")));
++            throw e;
++        }
+         // WsFrame adds the necessary final transformations. Copy the
+         // completed transformation chain to the remote end point.
+         wsRemoteEndpointClient.setTransformation(wsFrameClient.getTransformation());
+@@ -474,6 +488,20 @@
+         wsFrameClient.startInputProcessing();
+ 
+         return wsSession;
++    }
++
++
++    /*
++     * Closes the session when the connection could not be established. Failures during the close are logged rather than
++     * propagated since they must not replace the exception that is being propagated.
++     */
++    private void closeSessionAfterError(WsSession wsSession, CloseReason closeReason) {
++        try {
++            wsSession.closeImmediately(closeReason);
++        } catch (Throwable t) {
++            ExceptionUtils.handleThrowable(t);
++            log.warn(sm.getString("wsWebSocketContainer.closeSessionFail"), t);
++        }
+     }
+ 
+ 
+--- a/java/org/apache/tomcat/websocket/pojo/PojoEndpointBase.java
++++ b/java/org/apache/tomcat/websocket/pojo/PojoEndpointBase.java
+@@ -132,7 +132,7 @@
+         }
+     }
+ 
+-    protected Object getPojo() {
++    public Object getPojo() {
+         return pojo;
+     }
+ 
+--- a/java/org/apache/tomcat/websocket/server/LocalStrings.properties
++++ b/java/org/apache/tomcat/websocket/server/LocalStrings.properties
+@@ -36,7 +36,10 @@
+ wsFrameServer.onDataAvailable=Method entry
+ 
+ wsHttpUpgradeHandler.closeOnError=Closing WebSocket connection due to an error
++wsHttpUpgradeHandler.closeSessionFail=Failed to close WebSocket session during error handling
+ wsHttpUpgradeHandler.destroyFailed=Failed to close WebConnection while destroying the WebSocket HttpUpgradeHandler
++wsHttpUpgradeHandler.errorHandlerFail=Failed to call the WebSocket endpoint error handler during error handling
++wsHttpUpgradeHandler.initFailed=The WebSocket connection could not be established
+ wsHttpUpgradeHandler.noPreInit=The preInit() method must be called to configure the WebSocket HttpUpgradeHandler before the container calls init(). Usually, this means the Servlet that created the WsHttpUpgradeHandler instance should also call preInit()
+ wsHttpUpgradeHandler.serverStop=The server is stopping
+ 
+--- a/java/org/apache/tomcat/websocket/server/WsHttpUpgradeHandler.java
++++ b/java/org/apache/tomcat/websocket/server/WsHttpUpgradeHandler.java
+@@ -34,6 +34,7 @@
+ import org.apache.coyote.http11.upgrade.UpgradeInfo;
+ import org.apache.juli.logging.Log;
+ import org.apache.juli.logging.LogFactory;
++import org.apache.tomcat.util.ExceptionUtils;
+ import org.apache.tomcat.util.net.AbstractEndpoint.Handler.SocketState;
+ import org.apache.tomcat.util.net.SSLSupport;
+ import org.apache.tomcat.util.net.SocketEvent;
+@@ -132,8 +133,37 @@
+             webSocketContainer.registerSession(serverEndpointConfig.getPath(), wsSession);
+         } catch (DeploymentException e) {
+             throw new IllegalArgumentException(e);
++        } catch (RuntimeException e) {
++            /*
++             * Something went wrong after the session was created. The session is not registered with the container, so
++             * the session close timeout processing will never see it and destroy() does not use it. Close the session
++             * here, so that the instance manager releases the end point instance and the encoders. Note: the session
++             * may already be closing or closed, for example if the end point's onOpen method closed it, in which case
++             * this completes that close process rather than starting a new one.
++             */
++            closeSessionAfterError(
++                    new CloseReason(CloseCodes.CLOSED_ABNORMALLY, sm.getString("wsHttpUpgradeHandler.initFailed")));
++            throw e;
+         } finally {
+             t.setContextClassLoader(cl);
++        }
++    }
++
++
++    /*
++     * Closes the session, if it was created, when the connection could not be established. Failures during the close
++     * are logged rather than propagated since they must not replace the exception that is being propagated.
++     */
++    private void closeSessionAfterError(CloseReason closeReason) {
++        if (wsSession == null) {
++            // The session was never created, so there is nothing to close.
++            return;
++        }
++        try {
++            wsSession.closeImmediately(closeReason);
++        } catch (Throwable t) {
++            ExceptionUtils.handleThrowable(t);
++            log.warn(sm.getString("wsHttpUpgradeHandler.closeSessionFail"), t);
+         }
+     }
+ 
+--- /dev/null
++++ b/test/org/apache/tomcat/websocket/TestWsSessionCleanupOnOpenFailure.java
+@@ -0,0 +1,123 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to You under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.tomcat.websocket;
++
++import java.net.URI;
++import java.util.List;
++import java.util.concurrent.atomic.AtomicInteger;
++
++import jakarta.websocket.ClientEndpointConfig;
++import jakarta.websocket.ContainerProvider;
++import jakarta.websocket.Encoder;
++import jakarta.websocket.Endpoint;
++import jakarta.websocket.EndpointConfig;
++import jakarta.websocket.Session;
++import jakarta.websocket.WebSocketContainer;
++import jakarta.websocket.server.ServerEndpointConfig;
++
++import org.junit.Assert;
++import org.junit.Test;
++
++import org.apache.tomcat.websocket.TesterMessageCountClient.TesterProgrammaticEndpoint;
++import org.apache.tomcat.websocket.server.TesterEndpointConfig;
++
++/**
++ * Checks that the resources of a server side WebSocket session (encoders) are released when the end point's onOpen
++ * method fails and the connection can not be established.
++ */
++public class TestWsSessionCleanupOnOpenFailure extends WebSocketBaseTest {
++
++    private static final String PATH = "/openFailure";
++
++    @Test
++    public void testEncodersDestroyedWhenOnOpenFails() throws Exception {
++        CountingEncoder.INIT_COUNT.set(0);
++        CountingEncoder.DESTROY_COUNT.set(0);
++
++        startServer(Config.class);
++
++        WebSocketContainer wsContainer = ContainerProvider.getWebSocketContainer();
++        Session clientSession = null;
++        try {
++            clientSession = wsContainer.connectToServer(TesterProgrammaticEndpoint.class,
++                    ClientEndpointConfig.Builder.create().build(), new URI("ws://localhost:" + getPort() + PATH));
++        } catch (Exception e) {
++            // Expected on some timings. The server side clean-up is what is being tested.
++        }
++
++        // The server session is created before onOpen is called so the encoder must have been created
++        int count = 0;
++        while (count < 100 && CountingEncoder.INIT_COUNT.get() == 0) {
++            Thread.sleep(100);
++            count++;
++        }
++        Assert.assertEquals(1, CountingEncoder.INIT_COUNT.get());
++
++        // The encoder must be destroyed even though the session was never registered with the container
++        count = 0;
++        while (count < 100 && CountingEncoder.DESTROY_COUNT.get() == 0) {
++            Thread.sleep(100);
++            count++;
++        }
++        Assert.assertEquals(1, CountingEncoder.DESTROY_COUNT.get());
++
++        if (clientSession != null && clientSession.isOpen()) {
++            clientSession.close();
++        }
++    }
++
++
++    public static class FailingEndpoint extends Endpoint {
++
++        @Override
++        public void onOpen(Session session, EndpointConfig config) {
++            throw new IllegalStateException("Deliberate onOpen failure");
++        }
++    }
++
++
++    public static class CountingEncoder implements Encoder.Text<String> {
++
++        static final AtomicInteger INIT_COUNT = new AtomicInteger();
++        static final AtomicInteger DESTROY_COUNT = new AtomicInteger();
++
++        @Override
++        public void init(EndpointConfig endpointConfig) {
++            INIT_COUNT.incrementAndGet();
++        }
++
++        @Override
++        public String encode(String object) {
++            return object;
++        }
++
++        @Override
++        public void destroy() {
++            DESTROY_COUNT.incrementAndGet();
++        }
++    }
++
++
++    public static class Config extends TesterEndpointConfig {
++
++        @Override
++        protected ServerEndpointConfig getServerEndpointConfig() {
++            return ServerEndpointConfig.Builder.create(FailingEndpoint.class, PATH)
++                    .encoders(List.of(CountingEncoder.class)).build();
++        }
++    }
++}
