@@ -1,12 +1,11 @@
-# imagemagick : 8:6.9.11.60+dfsg-1.6+deb12u15.aikido.63
+# imagemagick : 8:6.9.11.60+dfsg-1.6+deb12u16.aikido.64
 
-This patch is based on imagemagick version 8:6.9.11.60+dfsg-1.6+deb12u15.aikido.63, which is available at:
-https://sources.debian.org/src/imagemagick/8:6.9.11.60+dfsg-1.6+deb12u15/
+This patch is based on imagemagick version 8:6.9.11.60+dfsg-1.6+deb12u16.aikido.64, which is available at:
+https://sources.debian.org/src/imagemagick/8:6.9.11.60+dfsg-1.6+deb12u16/
 
 ## Affected CVEs:
 - CVE-2023-34152
 - CVE-2026-119123
-- CVE-2026-123273
 - CVE-2026-66011
 
 ## How to Apply:
