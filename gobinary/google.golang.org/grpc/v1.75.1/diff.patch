@@ -1,0 +1,744 @@
+--- a/internal/envconfig/envconfig.go
++++ b/internal/envconfig/envconfig.go
+@@ -75,6 +75,14 @@
+ 	// ALTSHandshakerKeepaliveParams is set if we should add the
+ 	// KeepaliveParams when dial the ALTS handshaker service.
+ 	ALTSHandshakerKeepaliveParams = boolFromEnv("GRPC_EXPERIMENTAL_ALTS_HANDSHAKER_KEEPALIVE_PARAMS", false)
++
++	// EnableReceiveBufferCompaction enables the compaction of data buffers
++	// to reduce the number of buffers in the receive buffer.
++	//
++	// This environment variable serves as an escape hatch to disable the
++	// feature if unforeseen issues arise, and it will be removed in a future
++	// release.
++	EnableReceiveBufferCompaction = boolFromEnv("GRPC_GO_EXPERIMENTAL_ENABLE_RECEIVE_BUFFER_COMPACTION", true)
+ )
+ 
+ func boolFromEnv(envVar string, def bool) bool {
+--- a/internal/transport/handler_server.go
++++ b/internal/transport/handler_server.go
+@@ -415,7 +415,7 @@
+ 			id:             0, // irrelevant
+ 			ctx:            ctx,
+ 			requestRead:    func(int) {},
+-			buf:            newRecvBuffer(),
++			buf:            newRecvBuffer(ht.bufferPool),
+ 			method:         req.URL.Path,
+ 			recvCompress:   req.Header.Get("grpc-encoding"),
+ 			contentSubtype: ht.contentSubtype,
+--- a/internal/transport/http2_client.go
++++ b/internal/transport/http2_client.go
+@@ -484,7 +484,7 @@
+ 		Stream: &Stream{
+ 			method:         callHdr.Method,
+ 			sendCompress:   callHdr.SendCompress,
+-			buf:            newRecvBuffer(),
++			buf:            newRecvBuffer(t.bufferPool),
+ 			contentSubtype: callHdr.ContentSubtype,
+ 		},
+ 		ct:         t,
+--- a/internal/transport/http2_server.go
++++ b/internal/transport/http2_server.go
+@@ -390,7 +390,7 @@
+ 	}
+ 	t.maxStreamID = streamID
+ 
+-	buf := newRecvBuffer()
++	buf := newRecvBuffer(t.bufferPool)
+ 	s := &ServerStream{
+ 		Stream: &Stream{
+ 			id:  streamID,
+--- a/internal/transport/transport.go
++++ b/internal/transport/transport.go
+@@ -30,10 +30,13 @@
+ 	"sync"
+ 	"sync/atomic"
+ 	"time"
++	"unsafe"
+ 
+ 	"google.golang.org/grpc/codes"
+ 	"google.golang.org/grpc/credentials"
+ 	"google.golang.org/grpc/internal/channelz"
++	"google.golang.org/grpc/internal/envconfig"
++	imem "google.golang.org/grpc/internal/mem"
+ 	"google.golang.org/grpc/keepalive"
+ 	"google.golang.org/grpc/mem"
+ 	"google.golang.org/grpc/metadata"
+@@ -43,8 +46,31 @@
+ 	"google.golang.org/grpc/tap"
+ )
+ 
+-const logLevel = 2
++const (
++	logLevel = 2
++	// recvMsgSize estimates the memory overhead of a recvMsg in the backlog.
++	// It accounts for the recvMsg struct itself and the slice header of the
++	// underlying buffer's data.
++	recvMsgSize = int(unsafe.Sizeof(recvMsg{}) + unsafe.Sizeof([]byte{}))
+ 
++	// utilizationFactor controls when we consider memory utilization acceptable.
++	// When backlogHeapSize / payloadSize <= utilizationFactor (meaning at least
++	// 50% of the heap memory is actual payload data), compaction is skipped.
++	utilizationFactor = 2
++)
++
++var (
++	// compactionThreshold is approx 57KB (on 64-bit systems). It allows
++	// accumulating up to 1024 1-byte payloads before triggering compaction.
++	//
++	// Because individual payloads <= 1024 bytes are allocated on the heap
++	// outside mem.BufferPool, waiting for at least 1024 bytes to accumulate
++	// ensures that compaction coalesces those small heap allocations into a
++	// single large buffer from mem.BufferPool, enabling buffer reuse while
++	// avoiding frequent copying for small bursts of frames.
++	compactionThreshold = imem.BufferPoolingThreshold * (recvMsgSize + 1)
++)
++
+ // recvMsg represents the received msg from the transport. All transport
+ // protocol specific info has been removed.
+ type recvMsg struct {
+@@ -65,23 +91,31 @@
+ 	c       chan recvMsg
+ 	mu      sync.Mutex
+ 	backlog []recvMsg
+-	err     error
++	// uncompactedSuffixLen tracks the number of consecutive data messages at
++	// the tail of backlog that have not been compacted.
++	uncompactedSuffixLen int
++	// uncompactedBytes tracks the total payload bytes across the trailing
++	// uncompactedSuffixLen messages.
++	uncompactedBytes int
++	err              error
++	bufPool          mem.BufferPool
+ }
+ 
+-func newRecvBuffer() *recvBuffer {
++func newRecvBuffer(pool mem.BufferPool) *recvBuffer {
+ 	b := &recvBuffer{
+-		c: make(chan recvMsg, 1),
++		c:       make(chan recvMsg, 1),
++		bufPool: pool,
+ 	}
+ 	return b
+ }
+ 
+ func (b *recvBuffer) put(r recvMsg) {
+ 	b.mu.Lock()
++	defer b.mu.Unlock()
+ 	if b.err != nil {
+ 		// drop the buffer on the floor. Since b.err is not nil, any subsequent reads
+ 		// will always return an error, making this buffer inaccessible.
+ 		r.buffer.Free()
+-		b.mu.Unlock()
+ 		// An error had occurred earlier, don't accept more
+ 		// data or errors.
+ 		return
+@@ -90,20 +124,84 @@
+ 	if len(b.backlog) == 0 {
+ 		select {
+ 		case b.c <- r:
+-			b.mu.Unlock()
+ 			return
+ 		default:
+ 		}
+ 	}
+ 	b.backlog = append(b.backlog, r)
+-	b.mu.Unlock()
++	b.compactBacklogLocked(r)
+ }
+ 
++func (b *recvBuffer) compactBacklogLocked(r recvMsg) {
++	if !envconfig.EnableReceiveBufferCompaction {
++		return
++	}
++	if r.buffer == nil {
++		b.uncompactedBytes = 0
++		b.uncompactedSuffixLen = 0
++		return
++	}
++
++	b.uncompactedSuffixLen++
++	b.uncompactedBytes += r.buffer.Len()
++	backlogHeapSize := b.uncompactedSuffixLen*recvMsgSize + b.uncompactedBytes
++
++	// If the memory overhead is less than 50% of the heap usage (e.g., because
++	// a large DATA frame arrived), the average message size in the suffix is
++	// large enough that memory bloat is not a concern. Reset suffix tracking.
++	if backlogHeapSize <= utilizationFactor*b.uncompactedBytes {
++		b.uncompactedBytes = 0
++		b.uncompactedSuffixLen = 0
++		return
++	}
++	// Avoid compacting too frequently for short bursts of small frames.
++	// Wait until we have accumulated at least ~1024 small messages (~57 KB).
++	if backlogHeapSize <= compactionThreshold {
++		// Still can accumulate more payloads.
++		return
++	}
++
++	// Since the memory utilization is less than 50%, the average payload size
++	// of each recvMsg must be less than recvMsgSize (approx 56 bytes).
++	// In the worst case for bytes copied (where the average payload is just
++	// below recvMsgSize), compaction will occur once every:
++	//   compactionThreshold / (recvMsgSize + avg_payload) = ~520 messages,
++	// copying ~29KB of data.
++
++	start := 0
++	newBuf := b.bufPool.Get(b.uncompactedBytes)
++	startIdx := len(b.backlog) - b.uncompactedSuffixLen
++
++	for i := startIdx; i < len(b.backlog); i++ {
++		m := b.backlog[i]
++		b.backlog[i] = recvMsg{}
++		start += copy((*newBuf)[start:], m.buffer.ReadOnlyData())
++		m.buffer.Free()
++	}
++	b.backlog[startIdx] = recvMsg{
++		buffer: mem.NewBuffer(newBuf, b.bufPool),
++	}
++	b.backlog = b.backlog[:startIdx+1]
++	// After compaction, the suffix is replaced with a single message containing
++	// the combined payload. The new utilization is close to 1.0 (overhead of
++	// one recvMsg relative to the large compacted payload), which is well
++	// below the utilization factor of 2.
++	b.uncompactedBytes = 0
++	b.uncompactedSuffixLen = 0
++}
++
+ func (b *recvBuffer) load() {
+ 	b.mu.Lock()
+ 	if len(b.backlog) > 0 {
+ 		select {
+ 		case b.c <- b.backlog[0]:
++			// backlog[0] is only part of the tracked uncompacted suffix if the
++			// entire backlog currently consists of the suffix. If an earlier
++			// compaction or reset occurred, backlog[0] is already compacted.
++			if envconfig.EnableReceiveBufferCompaction && b.uncompactedSuffixLen == len(b.backlog) {
++				b.uncompactedSuffixLen--
++				b.uncompactedBytes -= b.backlog[0].buffer.Len()
++			}
+ 			b.backlog[0] = recvMsg{}
+ 			b.backlog = b.backlog[1:]
+ 		default:
+--- a/internal/transport/transport_test.go
++++ b/internal/transport/transport_test.go
+@@ -43,8 +43,10 @@
+ 	"google.golang.org/grpc/codes"
+ 	"google.golang.org/grpc/credentials"
+ 	"google.golang.org/grpc/internal/channelz"
++	"google.golang.org/grpc/internal/envconfig"
+ 	"google.golang.org/grpc/internal/grpctest"
+ 	"google.golang.org/grpc/internal/leakcheck"
++	imem "google.golang.org/grpc/internal/mem"
+ 	"google.golang.org/grpc/internal/testutils"
+ 	"google.golang.org/grpc/mem"
+ 	"google.golang.org/grpc/metadata"
+@@ -1856,7 +1858,7 @@
+ func (s) TestReadGivesSameErrorAfterAnyErrorOccurs(t *testing.T) {
+ 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+ 	defer cancel()
+-	testRecvBuffer := newRecvBuffer()
++	testRecvBuffer := newRecvBuffer(mem.DefaultBufferPool())
+ 	s := &Stream{
+ 		ctx:         ctx,
+ 		buf:         testRecvBuffer,
+@@ -3013,7 +3015,7 @@
+ // number of bytes read for flow control is correct.
+ func (s) TestReadMessageHeaderMultipleBuffers(t *testing.T) {
+ 	headerLen := 5
+-	recvBuffer := newRecvBuffer()
++	recvBuffer := newRecvBuffer(mem.DefaultBufferPool())
+ 	recvBuffer.put(recvMsg{buffer: make(mem.SliceBuffer, 3)})
+ 	recvBuffer.put(recvMsg{buffer: make(mem.SliceBuffer, headerLen-3)})
+ 	bytesRead := 0
+@@ -3123,5 +3125,233 @@
+ 
+ 	if got, want := rstTime.Sub(startTime), 10*time.Millisecond; got < want {
+ 		t.Fatalf("RST frame received earlier than expected by duration: %v", want-got)
++	}
++}
++
++func (s) TestRecvBufferCompaction(t *testing.T) {
++	pool := mem.DefaultBufferPool()
++	b := newRecvBuffer(pool)
++
++	// We want to trigger compaction.
++	// Compaction triggers when:
++	// 1. backlogHeapSize > compactionThreshold
++	// 2. backlogHeapSize / b.uncompactedBytes > utilizationFactor
++	//
++	// For N messages in backlog, each of 1 byte:
++	// b.uncompactedSuffixLen = N
++	// b.uncompactedBytes = N
++	// backlogHeapSize = N * recvMsgSize + N = N * (recvMsgSize + 1)
++	//
++	// To trigger compaction:
++	// N * (recvMsgSize + 1) > compactionThreshold
++	// Since compactionThreshold = BufferPoolingThreshold * (recvMsgSize + 1),
++	// this simplifies to:
++	// N > BufferPoolingThreshold
++	//
++	// So we need N = BufferPoolingThreshold + 1 messages in the backlog.
++	// The first message put into the recvBuffer goes directly to the channel b.c,
++	// and subsequent messages go to the backlog.
++	// Therefore, we need to put a total of 1 (for channel) + (BufferPoolingThreshold + 1) messages.
++	numMessages := imem.BufferPoolingThreshold + 2
++	payload := []byte{0x0a}
++
++	for i := 0; i < numMessages-1; i++ {
++		b.put(recvMsg{buffer: mem.Copy(payload, pool)})
++	}
++
++	// Verify no compaction occurred.
++	if got, want := len(b.backlog), numMessages-2; got != want {
++		t.Fatalf("Got backlog length %d, want %d", got, want)
++	}
++
++	b.put(recvMsg{buffer: mem.Copy(payload, pool)})
++
++	// Verify that compaction occurred.
++	// The first message is in the channel.
++	// The remaining (BufferPoolingThreshold + 1) messages went to the backlog and should have
++	// been compacted into 1 message. So the backlog length should be exactly 1.
++	if got, want := len(b.backlog), 1; got != want {
++		t.Fatalf("Got backlog length %d after compaction, want %d", got, want)
++	}
++	if b.uncompactedSuffixLen != 0 {
++		t.Fatalf("Got uncompactedSuffixLen %d, want %d", b.uncompactedSuffixLen, 0)
++	}
++	if b.uncompactedBytes != 0 {
++		t.Fatalf("Got uncompactedBytes %d, want %d", b.uncompactedBytes, 0)
++	}
++
++	// Verify the contents of the first message (not compacted, in channel).
++	select {
++	case msg1 := <-b.c:
++		if !bytes.Equal(msg1.buffer.ReadOnlyData(), payload) {
++			t.Errorf("Unexpected first message: %v", msg1)
++		}
++		msg1.buffer.Free()
++	default:
++		t.Fatal("Expected first message to be in the channel")
++	}
++
++	b.load()
++
++	// Verify the compacted message.
++	select {
++	case msgCompacted := <-b.c:
++		wantLen := numMessages - 1
++		if msgCompacted.buffer.Len() != wantLen {
++			t.Errorf("Got compacted buffer length %d, want %d", msgCompacted.buffer.Len(), wantLen)
++		}
++		wantPayload := bytes.Repeat(payload, wantLen)
++		if !bytes.Equal(msgCompacted.buffer.ReadOnlyData(), wantPayload) {
++			t.Errorf("Compacted payload mismatch")
++		}
++		msgCompacted.buffer.Free()
++	default:
++		t.Fatal("Expected compacted message to be loaded into the channel")
++	}
++}
++
++func (s) TestRecvBufferErrorResetsCounters(t *testing.T) {
++	pool := mem.DefaultBufferPool()
++	b := newRecvBuffer(pool)
++
++	payload := []byte{0x0a}
++	// Push 3 messages. First goes to channel, second and third to backlog.
++	b.put(recvMsg{buffer: mem.Copy(payload, pool)})
++	b.put(recvMsg{buffer: mem.Copy(payload, pool)})
++	b.put(recvMsg{buffer: mem.Copy(payload, pool)})
++
++	// Check for suffix len and size.
++	if got, want := b.uncompactedSuffixLen, 2; got != want {
++		t.Fatalf("Got uncompactedSuffixLen %d, want %d", got, want)
++	}
++	if got, want := b.uncompactedBytes, 2; got != want {
++		t.Fatalf("Got uncompactedBytes %d, want %d", got, want)
++	}
++
++	// Read one message.
++	select {
++	case msg1 := <-b.c:
++		if !bytes.Equal(msg1.buffer.ReadOnlyData(), payload) {
++			t.Errorf("Unexpected first message: %v", msg1)
++		}
++		msg1.buffer.Free()
++	default:
++		t.Fatal("Expected first message to be in the channel")
++	}
++	b.load()
++	if got, want := b.uncompactedSuffixLen, 1; got != want {
++		t.Fatalf("Got uncompactedSuffixLen %d, want %d", got, want)
++	}
++	if got, want := b.uncompactedBytes, 1; got != want {
++		t.Fatalf("Got uncompactedBytes %d, want %d", got, want)
++	}
++
++	// Push error.
++	b.put(recvMsg{err: io.EOF})
++
++	// Check that both counters are set to 0.
++	if got, want := b.uncompactedSuffixLen, 0; got != want {
++		t.Fatalf("Got uncompactedSuffixLen %d, want %d", got, want)
++	}
++	if got, want := b.uncompactedBytes, 0; got != want {
++		t.Fatalf("Got uncompactedBytes %d, want %d", got, want)
++	}
++
++	// Cleanup.
++	select {
++	case msg1 := <-b.c:
++		msg1.buffer.Free()
++	default:
++	}
++	for _, msg := range b.backlog {
++		if msg.buffer != nil {
++			msg.buffer.Free()
++		}
++	}
++}
++
++func (s) TestRecvBufferCompactionSkippedLargeBuffer(t *testing.T) {
++	pool := mem.DefaultBufferPool()
++	b := newRecvBuffer(pool)
++
++	// We want to test that compaction is skipped when a large buffer is sent
++	// just before reaching the threshold, because the usage threshold
++	// (utilization factor) is met.
++	//
++	// We put N = BufferPoolingThreshold messages of 1 byte each into the backlog.
++	// Total messages put
++	// = 1 (for channel) + BufferPoolingThreshold (for backlog) = BufferPoolingThreshold + 1.
++	numSmallMessages := imem.BufferPoolingThreshold + 1
++	payload := []byte{0x0a}
++
++	for i := 0; i < numSmallMessages; i++ {
++		b.put(recvMsg{buffer: mem.Copy(payload, pool)})
++	}
++
++	// Verify no compaction occurred and backlog length is BufferPoolingThreshold.
++	if got, want := len(b.backlog), imem.BufferPoolingThreshold; got != want {
++		t.Fatalf("Got backlog length %d, want %d", got, want)
++	}
++
++	// Send a large buffer. We choose a buffer size that satisfies the utilization factor check.
++	threshold := imem.BufferPoolingThreshold*(recvMsgSize-1) + recvMsgSize
++	largePayload := make([]byte, threshold)
++	b.put(recvMsg{buffer: mem.Copy(largePayload, pool)})
++
++	// Verify that compaction was skipped.
++	// Backlog length should be BufferPoolingThreshold + 1.
++	if got, want := len(b.backlog), imem.BufferPoolingThreshold+1; got != want {
++		t.Fatalf("Got backlog length %d after large buffer (compaction skipped), want %d", got, want)
++	}
++	if b.uncompactedSuffixLen != 0 {
++		t.Fatalf("Got uncompactedSuffixLen %d, want %d", b.uncompactedSuffixLen, 0)
++	}
++	if b.uncompactedBytes != 0 {
++		t.Fatalf("Got uncompactedBytes %d, want %d", b.uncompactedBytes, 0)
++	}
++
++	select {
++	case msg1 := <-b.c:
++		msg1.buffer.Free()
++	default:
++		t.Fatal("Expected first message to be in the channel, but channel is empty")
++	}
++	for _, msg := range b.backlog {
++		if msg.buffer != nil {
++			msg.buffer.Free()
++		}
++	}
++}
++
++func (s) TestRecvBufferCompactionDisabled(t *testing.T) {
++	testutils.SetEnvConfig(t, &envconfig.EnableReceiveBufferCompaction, false)
++
++	pool := mem.DefaultBufferPool()
++	b := newRecvBuffer(pool)
++
++	numMessages := imem.BufferPoolingThreshold + 2
++	payload := []byte{0x0a}
++
++	for i := 0; i < numMessages; i++ {
++		b.put(recvMsg{buffer: mem.Copy(payload, pool)})
++	}
++
++	// Verify no compaction occurred.
++	// The first message is in the channel.
++	// The remaining (numMessages - 1) messages should be in the backlog.
++	if got, want := len(b.backlog), numMessages-1; got != want {
++		t.Fatalf("Got backlog length %d, want %d", got, want)
++	}
++
++	select {
++	case msg1 := <-b.c:
++		msg1.buffer.Free()
++	default:
++		t.Fatal("Expected first message to be in the channel, but channel is empty")
++	}
++	for _, msg := range b.backlog {
++		if msg.buffer != nil {
++			msg.buffer.Free()
++		}
+ 	}
+ }
+--- /dev/null
++++ b/internal/mem/buffer_pool.go
+@@ -0,0 +1,35 @@
++/*
++ *
++ * Copyright 2026 gRPC authors.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ *
++ */
++
++// Package mem contains internal memory-management helpers shared between the
++// public mem package and the transport implementation.
++package mem
++
++import "google.golang.org/grpc/internal"
++
++var (
++	// BufferPoolingThreshold is the minimum size of a buffer that can be pooled.
++	// This is used to determine whether to pool buffers or allocate them directly.
++	BufferPoolingThreshold = 1 << 10
++)
++
++func init() {
++	internal.SetBufferPoolingThresholdForTesting = func(threshold int) {
++		BufferPoolingThreshold = threshold
++	}
++}
+--- a/mem/buffer_pool.go
++++ b/mem/buffer_pool.go
+@@ -51,10 +51,6 @@
+ 	internal.SetDefaultBufferPoolForTesting = func(pool BufferPool) {
+ 		defaultBufferPool = pool
+ 	}
+-
+-	internal.SetBufferPoolingThresholdForTesting = func(threshold int) {
+-		bufferPoolingThreshold = threshold
+-	}
+ }
+ 
+ // DefaultBufferPool returns the current default buffer pool. It is a BufferPool
+--- a/mem/buffers.go
++++ b/mem/buffers.go
+@@ -29,6 +29,8 @@
+ 	"fmt"
+ 	"sync"
+ 	"sync/atomic"
++
++	imem "google.golang.org/grpc/internal/mem"
+ )
+ 
+ // A Buffer represents a reference counted piece of data (in bytes) that can be
+@@ -59,8 +61,6 @@
+ }
+ 
+ var (
+-	bufferPoolingThreshold = 1 << 10
+-
+ 	bufferObjectPool = sync.Pool{New: func() any { return new(buffer) }}
+ 	refObjectPool    = sync.Pool{New: func() any { return new(atomic.Int32) }}
+ )
+@@ -69,7 +69,7 @@
+ // equal to the threshold for buffer pooling. This is used to determine whether
+ // to pool buffers or allocate them directly.
+ func IsBelowBufferPoolingThreshold(size int) bool {
+-	return size <= bufferPoolingThreshold
++	return size <= imem.BufferPoolingThreshold
+ }
+ 
+ type buffer struct {
+
+--- a/internal/transport/http2_server.go
++++ b/internal/transport/http2_server.go
+@@ -532,6 +532,19 @@
+ 		delete(mdata, "host")
+ 	}
+ 
++	// If :authority is still missing, i.e. no host or :authority header is
++	// present, reject the request as invalid.
++	if len(mdata[":authority"]) == 0 {
++		t.controlBuf.put(&earlyAbortStream{
++			httpStatus:     http.StatusBadRequest,
++			streamID:       streamID,
++			contentSubtype: s.contentSubtype,
++			status:         status.New(codes.Internal, "no host or :authority header present"),
++			rst:            !frame.StreamEnded(),
++		})
++		return nil
++	}
++
+ 	if frame.StreamEnded() {
+ 		// s is just created by the caller. No lock needed.
+ 		s.state = streamReadDone
+--- a/internal/transport/transport_test.go
++++ b/internal/transport/transport_test.go
+@@ -2081,6 +2081,22 @@
+ 			grpcStatusWant:  "13",
+ 			grpcMessageWant: "both must only have 1 value as per HTTP/2 spec",
+ 		},
++		// If neither :authority nor host header is present on a gRPC request, the
++		// request should be rejected with HTTP Status 400 and gRPC status Internal.
++		{
++			name: "Missing authority and host header grpc",
++			headers: []struct {
++				name   string
++				values []string
++			}{
++				{name: ":method", values: []string{"POST"}},
++				{name: ":path", values: []string{"foo"}},
++				{name: "content-type", values: []string{"application/grpc"}},
++			},
++			httpStatusWant:  "400",
++			grpcStatusWant:  "13",
++			grpcMessageWant: "no host or :authority header present",
++		},
+ 		// If the client sends an HTTP/2 request with a :method header with a
+ 		// value other than POST, as specified in the gRPC over HTTP/2
+ 		// specification, the server should fail the RPC.
+--- a/test/end2end_test.go
++++ b/test/end2end_test.go
+@@ -4387,6 +4387,7 @@
+ 		BlockFragment: st.encodeHeader(
+ 			":method", "POST",
+ 			":path", "/grpc.testing.TestService/StreamingInputCall",
++			":authority", "localhost",
+ 			"content-type", "application/grpc",
+ 			"te", "trailers",
+ 			"grpc-timeout", "0n",
+@@ -6477,18 +6478,6 @@
+ 			},
+ 			wantAuthority: "localhost",
+ 		},
+-		{
+-			name: "Missing :authority and host",
+-			// Codepath triggered by incoming headers with no :authority and no
+-			// host.
+-			headers: []string{
+-				":method", "POST",
+-				":path", "/grpc.testing.TestService/UnaryCall",
+-				"content-type", "application/grpc",
+-				"te", "trailers",
+-			},
+-			wantAuthority: "",
+-		},
+ 		// "If :authority is present, Host must be discarded." - A41
+ 		{
+ 			name: ":authority and host present",
+@@ -6548,6 +6537,73 @@
+ 				t.Fatalf("gotAuthority: %v, wantAuthority %v", gotAuthority, test.wantAuthority)
+ 			}
+ 		})
++	}
++}
++
++// TestMissingAuthorityAndHostHeader tests that an incoming HTTP/2 request with
++// neither :authority nor host header is rejected with HTTP status 400 and gRPC
++// status Internal.
++func (s) TestMissingAuthorityAndHostHeader(t *testing.T) {
++	lis, err := net.Listen("tcp", "localhost:0")
++	if err != nil {
++		t.Fatalf("Failed to listen: %v", err)
++	}
++	defer lis.Close()
++	s := grpc.NewServer()
++	defer s.Stop()
++	go s.Serve(lis)
++
++	conn, err := net.DialTimeout("tcp", lis.Addr().String(), defaultTestTimeout)
++	if err != nil {
++		t.Fatalf("Failed to dial server: %v", err)
++	}
++	defer conn.Close()
++
++	st := newServerTesterFromConn(t, conn)
++	st.greet()
++
++	st.writeHeaders(http2.HeadersFrameParam{
++		StreamID: 1,
++		BlockFragment: st.encodeHeader(
++			":method", "POST",
++			":path", "/grpc.testing.TestService/UnaryCall",
++			"content-type", "application/grpc",
++			"te", "trailers",
++		),
++		EndStream:  false,
++		EndHeaders: true,
++	})
++
++	for {
++		frame, err := st.readFrame()
++		if err != nil {
++			t.Fatalf("Error reading frame: %v", err)
++		}
++		hf, ok := frame.(*http2.MetaHeadersFrame)
++		if !ok {
++			continue
++		}
++		var httpStatus, grpcStatus, grpcMessage string
++		for _, h := range hf.Fields {
++			switch h.Name {
++			case ":status":
++				httpStatus = h.Value
++			case "grpc-status":
++				grpcStatus = h.Value
++			case "grpc-message":
++				grpcMessage = h.Value
++			}
++		}
++		if httpStatus != "400" {
++			t.Fatalf("Got HTTP status %v, want 400", httpStatus)
++		}
++		if grpcStatus != "13" {
++			t.Fatalf("Got gRPC status %v, want 13 (Internal)", grpcStatus)
++		}
++		if !strings.Contains(grpcMessage, "no host or :authority header present") {
++			t.Fatalf("Got gRPC message %q, want 'no host or :authority header present'", grpcMessage)
++		}
++		return
+ 	}
+ }
+ 
+--- a/test/servertester.go
++++ b/test/servertester.go
+@@ -275,6 +275,7 @@
+ 		BlockFragment: st.encodeHeader(
+ 			":method", "POST",
+ 			":path", path,
++			":authority", "localhost",
+ 			"content-type", "application/grpc",
+ 			"te", "trailers",
+ 		),
+--- a/xds/server.go
++++ b/xds/server.go
+@@ -269,8 +269,12 @@
+ 	}
+ 	// A41 added logic to the core grpc implementation to guarantee that once
+ 	// the RPC gets to this point, there will be a single, unambiguous authority
+-	// present in the header map.
++	// present in the header map. But add a defensive check to ensure authority
++	// header is present.
+ 	authority := md.Get(":authority")
++	if len(authority) == 0 {
++		return rc.StatusErrWithNodeID(codes.Internal, "no :authority header present")
++	}
+ 	vh := xdsresource.FindBestMatchingVirtualHostServer(authority[0], rc.VHS)
+ 	if vh == nil {
+ 		return rc.StatusErrWithNodeID(codes.Unavailable, "the incoming RPC did not match a configured Virtual Host")
