@@ -1,6 +1,6 @@
-# nginx : 1.20.2-r20077
+# nginx : 1.20.2-r20078
 
-This patch is based on nginx version 1.20.2-r20077, which is available at:
+This patch is based on nginx version 1.20.2-r20078, which is available at:
 unknown
 
 ## Affected CVEs:
@@ -15,6 +15,10 @@ unknown
 - CVE-2026-56434
 - CVE-2026-15176
 - CVE-2026-97629
+- CVE-2026-123634
+- CVE-2026-123633
+- CVE-2026-113425
+- CVE-2026-123007
 
 ## How to Apply:
 1. Obtain the APKBUILD file and source code: `apk source nginx`
