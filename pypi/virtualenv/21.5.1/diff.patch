@@ -658,3 +658,349 @@
  
  
  @pytest.mark.skipif(IS_WIN, reason="we have not setup fish in CI yet")
+
+--- /dev/null
++++ b/docs/changelog/3432.bugfix.rst
+@@ -0,0 +1,2 @@
++Write xonsh prompt and path literals as ASCII escapes in every generated activation script. This preserves their values
++when xonsh reads the script with a legacy encoding such as GBK or Big5. Regenerate existing scripts to apply the fix.
+--- a/src/virtualenv/activation/xonsh/__init__.py
++++ b/src/virtualenv/activation/xonsh/__init__.py
+@@ -17,8 +17,8 @@
+ 
+     @staticmethod
+     def quote(string: str) -> str:
+-        """Quote as a Python literal — xonsh parses the activation script as Python."""
+-        return repr(string)
++        """Keep literals independent of the encoding xonsh uses to read the script."""
++        return ascii(string)
+ 
+     def replacements(self, creator: Creator, dest_folder: Path) -> dict[str, str]:
+         data = super().replacements(creator, dest_folder)
+--- a/tests/unit/activation/test_xonsh.py
++++ b/tests/unit/activation/test_xonsh.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ from argparse import Namespace
++from ast import literal_eval
+ from shutil import which
+ from unittest.mock import create_autospec
+ 
+@@ -58,12 +59,17 @@
+         assert "self.embedded_tk_library = ''" in content
+ 
+ 
+-def test_xonsh_quote() -> None:
+-    # XonshActivator.quote uses repr() so the template substitution produces valid
+-    # Python literals — this is what the rest of the tests rely on.
+-    assert XonshActivator.quote("hello") == "'hello'"
+-    assert XonshActivator.quote("it's") == '"it\'s"'
+-    assert XonshActivator.quote("") == "''"
++@pytest.mark.parametrize(
++    "value",
++    [
++        pytest.param("hello", id="plain"),
++        pytest.param("it's", id="apostrophe"),
++        pytest.param("", id="empty"),
++        pytest.param("中'\\name", id="unicode-and-quotes"),
++    ],
++)
++def test_xonsh_quote(value: str) -> None:
++    assert literal_eval(XonshActivator.quote(value).encode("ascii").decode("gbk")) == value
+ 
+ 
+ @pytest.mark.skipif(which("xonsh") is None, reason="xonsh is not installed")
+
+--- a/src/virtualenv/seed/embed/via_app_data/pip_install/base.py
++++ b/src/virtualenv/seed/embed/via_app_data/pip_install/base.py
+@@ -5,6 +5,7 @@
+ import os
+ import posixpath
+ import re
++import shlex
+ import zipfile
+ from abc import ABC, abstractmethod
+ from configparser import ConfigParser
+@@ -229,7 +230,14 @@
+         self.version_info = version_info.major, version_info.minor  # ty: ignore[unresolved-attribute]
+         self.variants = {"", "X", "X.Y"}
+         self._name = name
++        self._raw_executable = str(executable)
+ 
++    def _build_shebang(self, executable: bytes, post_interp: bytes) -> bytes:
++        shebang = super()._build_shebang(executable, post_interp)
++        if os.name != "posix" or len(shebang.split()) == 1:
++            return shebang
++        return shell_shebang(self._raw_executable, post_interp)
++
+     def _write_script(
+         self, names: set[str], shebang: bytes, script_bytes: bytes, filenames: list[str], ext: str
+     ) -> None:
+@@ -237,6 +245,12 @@
+         super()._write_script(names, shebang, script_bytes, filenames, ext)
+ 
+ 
++def shell_shebang(executable: str, post_interp: bytes = b"") -> bytes:
++    # The exec line is read by both sh and Python; double-quoted backslashes survive both readers.
++    quoted = shlex.quote(executable).replace("\\", "'\"\\\\\"'")
++    return b"#!/bin/sh\n'''exec' " + quoted.encode("utf-8") + post_interp + b' "$0" "$@"\n' + b"' '''\n"
++
+ __all__ = [
+     "PipInstall",
++    "shell_shebang",
+ ]
+--- a/src/virtualenv/seed/embed/pip_invoke.py
++++ b/src/virtualenv/seed/embed/pip_invoke.py
+@@ -1,18 +1,25 @@
+ from __future__ import annotations
+ 
++import csv
++import hashlib
++import io
+ import logging
++import os
++from base64 import urlsafe_b64encode
+ from contextlib import contextmanager
++from importlib.metadata import distributions
++from pathlib import Path
++from stat import S_IMODE
+ from subprocess import Popen
+ from typing import TYPE_CHECKING
+ 
+ from virtualenv.seed.embed.base_embed import BaseEmbed
++from virtualenv.seed.embed.via_app_data.pip_install.base import shell_shebang
+ from virtualenv.seed.wheels import Version, get_wheel, pip_wheel_env_run
+ from virtualenv.util.subprocess import LogCmd
+ 
+ if TYPE_CHECKING:
+     from collections.abc import Generator
+-    from pathlib import Path
+-
+     from virtualenv.config.cli.parser import VirtualEnvOptions
+     from virtualenv.create.creator import Creator
+ 
+@@ -30,7 +37,43 @@
+         with self.get_pip_install_cmd(creator.exe, for_py_version) as cmd:
+             env = pip_wheel_env_run(self.extra_search_dir, self.app_data, self.env)
+             self._execute(cmd, env)
++        if os.name == "posix":
++            self._rewrite_launchers(creator)
+ 
++    def _rewrite_launchers(self, creator: Creator) -> None:
++        selected = self.distribution_to_versions()
++        exe = str(creator.exe).encode("utf-8")
++        for distribution in distributions(path=sorted({str(creator.purelib), str(creator.platlib)})):
++            if distribution.metadata["Name"].lower().replace("-", "_") not in selected:
++                continue
++            rows = list(csv.reader(io.StringIO(distribution.read_text("RECORD") or "")))
++            changed = False
++            for row in rows:
++                path = Path(os.path.abspath(str(distribution.locate_file(row[0]))))
++                if path.parent != creator.script_dir or not path.is_file():
++                    continue
++                content = path.read_bytes()
++                if content.startswith(b"#!/bin/sh\n'''exec' "):
++                    body = content.split(b"\n", 3)[3]
++                elif content.startswith(b"#!" + exe + b"\n") and len(exe.split()) > 1:
++                    body = content.split(b"\n", 1)[1]
++                else:
++                    continue
++                content = shell_shebang(str(creator.exe)) + body
++                mode = S_IMODE(path.stat().st_mode) & 0o755
++                path.unlink()
++                with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "wb") as stream:
++                    stream.write(content)
++                row[1:] = [
++                    "sha256=" + urlsafe_b64encode(hashlib.sha256(content).digest()).rstrip(b"=").decode("ascii"),
++                    str(len(content)),
++                ]
++                changed = True
++            if changed:
++                record = next(row[0] for row in rows if row[0].endswith(".dist-info/RECORD"))
++                with Path(str(distribution.locate_file(record))).open("w", encoding="utf-8", newline="") as stream:
++                    csv.writer(stream).writerows(rows)
++
+     @staticmethod
+     def _execute(cmd: list[str], env: dict[str, str]) -> Popen[bytes]:
+         LOGGER.debug("pip seed by running: %s", LogCmd(cmd, env))
+
+--- a/src/virtualenv/activation/via_template.py
++++ b/src/virtualenv/activation/via_template.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import os
++import re
+ import shlex
+ import sys
+ from abc import ABC, abstractmethod
+@@ -84,11 +85,23 @@
+         # read content as binary to avoid platform specific line normalization (\n -> \r\n)
+         binary = read_binary(self.__module__, template)
+         text = binary.decode("utf-8", errors="strict")
+-        for key, value in replacements.items():
+-            value_uni = self._repr_unicode(creator, value)
+-            text = text.replace(key, self.quote(value_uni))
+-        return text
++        substitutions = self.substitutions(replacements, creator)
++        # one pass over the template, so a placeholder name inside an already quoted value (a path component named
++        # __VIRTUAL_NAME__) stays data instead of being rewritten by a later key from inside the finished literal
++        pattern = re.compile("|".join(re.escape(key) for key in sorted(substitutions, key=len, reverse=True)))
++        return pattern.sub(lambda match: substitutions[match.group()], text)
+ 
++    def substitutions(self, replacements: dict[str, str], creator: Creator) -> dict[str, str]:
++        """Map each placeholder to the final text that replaces it in the template.
++
++        :param replacements: the raw placeholder values
++        :param creator: the creator of the environment
++
++        :returns: the placeholder to substituted text mapping
++
++        """
++        return {key: self.quote(self._repr_unicode(creator, value)) for key, value in replacements.items()}
++
+     @staticmethod
+     def _repr_unicode(creator: Creator, value: str) -> str:  # noqa: ARG004
+         return value  # by default, we just let it be unicode
+
+--- a/src/virtualenv/activation/fish/__init__.py
++++ b/src/virtualenv/activation/fish/__init__.py
+@@ -15,6 +15,12 @@
+     def templates(self) -> Iterator[str]:
+         yield "activate.fish"
+ 
++    @staticmethod
++    def quote(string: str) -> str:
++        # fish reads \\ and \' as escapes inside single quotes, unlike POSIX sh, so shlex.quote's output lets a
++        # backslash before a quote end the literal early
++        return "'" + string.replace("\\", "\\\\").replace("'", "\\'") + "'"
++
+     def replacements(self, creator: Creator, dest_folder: Path) -> dict[str, str]:
+         data = super().replacements(creator, dest_folder)
+         data.update({
+
+--- a/src/virtualenv/activation/bash/activate.sh
++++ b/src/virtualenv/activation/bash/activate.sh
+@@ -112,9 +112,26 @@
+     export TK_LIBRARY
+ fi
+ 
+-if [ -z "${VIRTUAL_ENV_DISABLE_PROMPT-}" ] ; then
++if [ -z "${VIRTUAL_ENV_DISABLE_PROMPT-}" ] &&
++    { [ -n "${BASH_VERSION-}" ] || [ -n "${ZSH_VERSION-}" ]; }; then
+     _OLD_VIRTUAL_PS1="${PS1-}"
+-    PS1="(${VIRTUAL_ENV_PROMPT}) ${PS1-}"
++    # bash expands PS1 after decoding its prompt escapes when promptvars is on or in posix mode, so the prompt holds a
++    # reference to the variable and its value never reaches that expansion; otherwise only the decode runs and
++    # backslashes need doubling. zsh re-expands backslashes, dollar signs and backticks under PROMPT_SUBST, which a
++    # user can set after activation, and reads % as a prompt escape. The guards keep the substitutions away from
++    # POSIX shells such as dash, which reject them with "Bad substitution"
++    if [ -n "${BASH_VERSION-}" ] && { shopt -q promptvars || shopt -qo posix; }; then
++        PS1='(${VIRTUAL_ENV_PROMPT-}) '"${PS1-}"
++    else
++        _VIRTUAL_PROMPT="${VIRTUAL_ENV_PROMPT//\\/\\\\}"
++        if [ -n "${ZSH_VERSION-}" ]; then
++            _VIRTUAL_PROMPT="${_VIRTUAL_PROMPT//\$/\\\$}"
++            _VIRTUAL_PROMPT="${_VIRTUAL_PROMPT//\`/\\\`}"
++            _VIRTUAL_PROMPT="${_VIRTUAL_PROMPT//\%/%%}"
++        fi
++        PS1="(${_VIRTUAL_PROMPT}) ${PS1-}"
++        unset _VIRTUAL_PROMPT
++    fi
+ fi
+ 
+ # Make sure to unalias pydoc if it's already there
+--- a/tests/unit/activation/test_bash.py
++++ b/tests/unit/activation/test_bash.py
+@@ -186,6 +186,89 @@
+             return super().activate_call(script) + " || exit 1"
+ 
+         def print_prompt(self):
+-            return 'printf "%s\\n" "$PS1"'
++            return (
++                'if ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404)); then printf "%s\\n" "${PS1@P}"; '
++                "else case \"$PS1\" in '(${VIRTUAL_ENV_PROMPT-}) '*) "
++                "printf '(%s) %s\\n' \"$VIRTUAL_ENV_PROMPT\" \"${PS1#'(${VIRTUAL_ENV_PROMPT-}) '}\";; "
++                "*) printf '%s\\n' \"$PS1\";; esac; fi"
++            )
+ 
+     activation_tester(Bash)
++
++
++@pytest.mark.skipif(IS_WIN, reason="requires POSIX bash")
++@pytest.mark.parametrize(
++    ("setup", "expected"),
++    [
++        pytest.param("", "(${VIRTUAL_ENV_PROMPT-}) base ", id="bash"),
++        pytest.param("unset BASH_VERSION ZSH_VERSION;", "base ", id="unrecognized-shell"),
++    ],
++)
++def test_prompt_requires_known_shell(tmp_path, current_fastest, setup, expected) -> None:
++    session = cli_run([
++        str(tmp_path / "env"),
++        "--creator",
++        current_fastest,
++        "--without-pip",
++        "--no-periodic-update",
++        "--activators",
++        "bash",
++        "--prompt",
++        "example",
++    ])
++    result = subprocess.run(
++        [
++            "bash",
++            "--norc",
++            "--noprofile",
++            "-c",
++            f'{setup} PS1="base "; . "$1"; printf "%s|%s" "$PS1" "$VIRTUAL_ENV_PROMPT"',
++            "test",
++            str(session.creator.bin_dir / "activate"),
++        ],
++        capture_output=True,
++        text=True,
++        encoding="utf-8",
++        timeout=30,
++        check=True,
++    )
++    assert result.stdout == f"{expected}|example"
++
++
++@pytest.mark.skipif(IS_WIN, reason="requires POSIX bash")
++@pytest.mark.parametrize(
++    ("before", "after", "expected"),
++    [
++        pytest.param("", "", "(x$(touch PWNED)y) __END__", id="default"),
++        pytest.param("shopt -u promptvars", "", "(x$(touch PWNED)y) __END__", id="promptvars-disabled"),
++        pytest.param(
++            "shopt -u promptvars; set -o posix", "", "(x$(touch PWNED)y) __END__", id="promptvars-disabled-posix"
++        ),
++        pytest.param("", "set -u; unset VIRTUAL_ENV_PROMPT", "() __END__", id="unset-with-nounset"),
++    ],
++)
++def test_bash_prompt_options(tmp_path, current_fastest, before, after, expected) -> None:
++    session = cli_run([
++        "--without-pip",
++        str(tmp_path / "env"),
++        "--creator",
++        current_fastest,
++        "--no-periodic-update",
++        "--activators",
++        "bash",
++        "--prompt",
++        "x$(touch PWNED)y",
++    ])
++    activate = shlex.quote(str(session.creator.bin_dir / "activate"))
++    result = subprocess.run(
++        ["bash", "--noprofile", "--norc", "-i"],
++        input=f"{before}\nPS1=__END__\n. {activate}\n{after}\nexit\n",
++        cwd=tmp_path,
++        capture_output=True,
++        text=True,
++        encoding="utf-8",
++        check=True,
++    )
++    assert expected in result.stderr
++    assert "unbound variable" not in result.stderr
++    assert not (tmp_path / "PWNED").exists()
