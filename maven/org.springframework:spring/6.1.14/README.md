@@ -7,6 +7,8 @@ unknown
 - CVE-2026-41842
 - CVE-2026-41845
 - CVE-2026-47884
+- CVE-2025-41249
+- CVE-2026-41850
 
 ## How to Apply:
 1. Clone or download the source code for org.springframework:spring
