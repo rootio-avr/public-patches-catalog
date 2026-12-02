@@ -4,6 +4,8 @@ This patch is based on google.golang.org/grpc version v1.75.1, which is availabl
 unknown
 
 ## Affected CVEs:
+- CVE-2026-33186
+- GHSA-hrxh-6v49-42gf
 - CVE-2026-84304
 - CVE-2026-84445
 
