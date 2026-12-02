@@ -4,7 +4,10 @@ This patch is based on org.bouncycastle:bc-fips version 2.1.1, which is availabl
 unknown
 
 ## Affected CVEs:
+- CVE-2026-13505
+- CVE-2026-13506
 - CVE-2026-8798
+- CVE-2026-8763
 
 ## How to Apply:
 1. Clone or download the source code for org.bouncycastle:bc-fips
