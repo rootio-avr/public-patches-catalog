@@ -6,6 +6,11 @@ unknown
 ## Affected CVEs:
 - AIKIDO-2026-110281
 - AIKIDO-2026-563243
+- AIKIDO-2026-918525
+- AIKIDO-2026-592216
+- AIKIDO-2026-58442
+- AIKIDO-2026-705617
+- AIKIDO-2026-464032
 
 ## How to Apply:
 1. Clone or download the source code for io.netty:netty-parent
