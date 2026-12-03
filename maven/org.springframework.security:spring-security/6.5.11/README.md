@@ -5,6 +5,7 @@ unknown
 
 ## Affected CVEs:
 - AIKIDO-2026-61483
+- AIKIDO-2026-206193
 
 ## How to Apply:
 1. Clone or download the source code for org.springframework.security:spring-security
