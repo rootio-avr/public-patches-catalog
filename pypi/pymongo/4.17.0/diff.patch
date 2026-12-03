@@ -258,3 +258,272 @@
      def test_data_timestamp(self):
          self.assertEqual(
              {"test": Timestamp(4, 20)},
+
+--- a/pymongo/ocsp_support.py
++++ b/pymongo/ocsp_support.py
+@@ -416,8 +416,19 @@
+         return False
+     if not _verify_response(issuer, response):
+         return False
++    # A stapled response must cover the peer certificate; per the OCSP
++    # spec's suggested behavior, end the connection if it does not.
++    ocsp_request = _build_ocsp_request(cert, issuer)
++    if (
++        response.serial_number != ocsp_request.serial_number
++        or response.issuer_name_hash != ocsp_request.issuer_name_hash
++        or response.issuer_key_hash != ocsp_request.issuer_key_hash
++    ):
++        # Non-SHA-1 CertIDs also fail here.
++        _LOGGER.debug("Stapled OCSP response does not cover the peer certificate")
++        return False
+     # Cache the verified, stapled response.
+-    ocsp_response_cache[_build_ocsp_request(cert, issuer)] = response
++    ocsp_response_cache[ocsp_request] = response
+     _LOGGER.debug("OCSP cert status: %r", response.certificate_status)
+     if response.certificate_status == _OCSPCertStatus.REVOKED:
+         return False
+--- /dev/null
++++ b/test/test_ocsp_stapled_certid.py
+@@ -0,0 +1,163 @@
++# Copyright 2026-present MongoDB, Inc.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++# http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Test that a stapled OCSP response must cover the peer certificate."""
++from __future__ import annotations
++
++import sys
++from datetime import datetime, timedelta, timezone
++from unittest.mock import Mock
++
++sys.path[0:0] = [""]
++
++from test import unittest
++
++try:
++    from cryptography import x509
++    from cryptography.hazmat.primitives import hashes, serialization
++    from cryptography.hazmat.primitives.asymmetric import rsa
++    from cryptography.x509.ocsp import (
++        OCSPCertStatus,
++        OCSPRequestBuilder,
++        OCSPResponderEncoding,
++        OCSPResponseBuilder,
++    )
++    from cryptography.x509.oid import NameOID
++
++    from pymongo.ocsp_cache import _OCSPCache
++    from pymongo.ocsp_support import _ocsp_callback
++
++    HAVE_DEPS = True
++except ImportError:
++    HAVE_DEPS = False
++
++
++def _generate_cert(serial, common_name, cert_key, issuer_cert=None, issuer_key=None):
++    """Create a real certificate, optionally signed by an issuer."""
++    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
++    builder = (
++        x509.CertificateBuilder()
++        .subject_name(name)
++        .issuer_name(issuer_cert.subject if issuer_cert is not None else name)
++        .public_key(cert_key.public_key())
++        .serial_number(serial)
++        .not_valid_before(datetime.now(timezone.utc) - timedelta(hours=1))
++        .not_valid_after(datetime.now(timezone.utc) + timedelta(days=1))
++        .add_extension(x509.BasicConstraints(ca=issuer_cert is None, path_length=None), critical=True)
++    )
++    return builder.sign(issuer_key if issuer_key is not None else cert_key, hashes.SHA256())
++
++
++def _generate_response(cert, issuer, issuer_key, status):
++    """Create a real, correctly issuer-signed OCSP response for a certificate."""
++    now = datetime.now(timezone.utc).replace(microsecond=0)
++    response = (
++        OCSPResponseBuilder()
++        .add_response(
++            cert=cert,
++            issuer=issuer,
++            algorithm=hashes.SHA1(),
++            cert_status=status,
++            this_update=now - timedelta(minutes=2),
++            next_update=now + timedelta(hours=1),
++            revocation_time=now - timedelta(minutes=3)
++            if status == OCSPCertStatus.REVOKED
++            else None,
++            revocation_reason=None,
++        )
++        .responder_id(OCSPResponderEncoding.NAME, issuer)
++        .sign(issuer_key, hashes.SHA256())
++    )
++    return response.public_bytes(serialization.Encoding.DER)
++
++
++class _PyOpenSSLCertWrapper:
++    """Mimics OpenSSL.crypto.X509.to_cryptography()."""
++
++    def __init__(self, cert):
++        self._cert = cert
++
++    def to_cryptography(self):
++        return self._cert
++
++
++class _FakeConn:
++    """Stand-in for OpenSSL.SSL.Connection that returns real certificates."""
++
++    def __init__(self, cert, chain):
++        self._cert = _PyOpenSSLCertWrapper(cert)
++        self._chain = [_PyOpenSSLCertWrapper(c) for c in chain]
++
++    def get_peer_certificate(self):
++        return self._cert
++
++    def get_verified_chain(self):
++        return self._chain
++
++
++@unittest.skipUnless(HAVE_DEPS, "cryptography is required")
++class TestStapledCertId(unittest.TestCase):
++    """A stapled response must cover the peer certificate."""
++
++    @classmethod
++    def setUpClass(cls):
++        cls.root_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
++        cls.root = _generate_cert(100, "Test Root", cls.root_key)
++        cls.peer_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
++        cls.peer = _generate_cert(901, "test-server", cls.peer_key, cls.root, cls.root_key)
++        cls.other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
++        cls.other = _generate_cert(902, "other.invalid", cls.other_key, cls.root, cls.root_key)
++
++    def _callback_data(self):
++        user_data = Mock()
++        user_data.check_ocsp_endpoint = True
++        user_data.trusted_ca_certs = None
++        user_data.ocsp_response_cache = _OCSPCache()
++        return user_data
++
++    def _request_for(self, cert):
++        return OCSPRequestBuilder().add_certificate(cert, self.root, hashes.SHA1()).build()
++
++    def test_stapled_other_cert_rejected(self):
++        # A validly signed GOOD response for a different certificate is rejected
++        # and not cached.
++        staple = _generate_response(self.other, self.root, self.root_key, OCSPCertStatus.GOOD)
++        user_data = self._callback_data()
++        conn = _FakeConn(self.peer, [self.root])
++        self.assertFalse(_ocsp_callback(conn, staple, user_data))
++        self.assertEqual(len(user_data.ocsp_response_cache._data), 0)
++
++    def test_stapled_peer_good_accepted(self):
++        staple = _generate_response(self.peer, self.root, self.root_key, OCSPCertStatus.GOOD)
++        user_data = self._callback_data()
++        conn = _FakeConn(self.peer, [self.root])
++        self.assertTrue(_ocsp_callback(conn, staple, user_data))
++        self.assertEqual(
++            user_data.ocsp_response_cache[self._request_for(self.peer)].certificate_status,
++            OCSPCertStatus.GOOD,
++        )
++
++    def test_stapled_peer_revoked_rejected(self):
++        staple = _generate_response(self.peer, self.root, self.root_key, OCSPCertStatus.REVOKED)
++        user_data = self._callback_data()
++        conn = _FakeConn(self.peer, [self.root])
++        self.assertFalse(_ocsp_callback(conn, staple, user_data))
++        self.assertEqual(
++            user_data.ocsp_response_cache[self._request_for(self.peer)].certificate_status,
++            OCSPCertStatus.REVOKED,
++        )
++
++
++if __name__ == "__main__":
++    unittest.main()
+
+--- a/bson/_cbsonmodule.c
++++ b/bson/_cbsonmodule.c
+@@ -2112,11 +2112,16 @@
+ 
+                 unsigned char bson_type = (unsigned char)buffer[(*position)++];
+ 
+-                size_t key_size = strlen(buffer + *position);
+-                if (max < key_size) {
++                /* PYTHON-6256: Search for the key's NUL within the array's
++                 * remaining bytes rather than the outer document's, so keys
++                 * and values are bounded by the sub-document. */
++                const char* key = buffer + *position;
++                const char* key_end = memchr(key, 0, end - *position);
++                if (!key_end) {
+                     Py_DECREF(value);
+                     goto invalid;
+                 }
++                size_t key_size = (size_t)(key_end - key);
+                 /* just skip the key, they're in order. */
+                 *position += (unsigned)key_size + 1;
+                 if (Py_EnterRecursiveCall(" while decoding a list value")) {
+@@ -2124,7 +2129,7 @@
+                     goto invalid;
+                 }
+                 to_append = get_value(self, name, buffer, position, bson_type,
+-                                      max - (unsigned)key_size, options, raw_array);
++                                      end - *position, options, raw_array);
+                 Py_LeaveRecursiveCall();
+                 if (!to_append) {
+                     Py_DECREF(value);
+--- a/test/test_bson.py
++++ b/test/test_bson.py
+@@ -710,6 +710,45 @@
+ 
+         self.assertNotEqual(type(decoded1), type(decoded2))
+ 
++    def test_truncated_array_element_rejected(self):
++        # PYTHON-6256: an array element truncated by the end of its
++        # sub-document must be rejected, matching the pure-Python decoder.
++        bad_bsons = [
++            # Int64 value extends past the end of the array sub-document.
++            (
++                "truncated int64 element",
++                b"\x13\x00\x00\x00\x04\x61\x00\x0b\x00\x00\x00\x12\x04\x0a\x09\x00\x00\x00\x00",
++            ),
++            # Code with scope value extends past the end of the array
++            # sub-document.
++            (
++                "truncated code_w_scope element",
++                b"\x13\x00\x00\x00\x04\x61\x00\x0b\x00\x00\x00\x0f\xff\x0a\x00\x00\x00\x00",
++            ),
++        ]
++        for description, data in bad_bsons:
++            with self.subTest(description, bad_bson=data):
++                self.assertFalse(is_valid(data))
++                with self.assertRaises(InvalidBSON):
++                    decode(data)
++                with self.assertRaises(InvalidBSON):
++                    decode(bytearray(data))
++                with self.assertRaises(InvalidBSON):
++                    decode(memoryview(data))
++                with self.assertRaises(InvalidBSON):
++                    decode(array.array("B", data))
++                with self.assertRaises(InvalidBSON):
++                    list(decode_iter(data))
++                with self.assertRaises(InvalidBSON):
++                    decode_all(data)
++                with mmap.mmap(-1, len(data)) as mm:
++                    mm.write(data)
++                    mm.seek(0)
++                    with self.assertRaises(InvalidBSON):
++                        decode(mm)
++                    with self.assertRaises(InvalidBSON):
++                        decode_all(mm)
++
+     def test_tuple(self):
+         self.assertEqual({"tuple": [1, 2]}, decode(encode({"tuple": (1, 2)})))
+ 
