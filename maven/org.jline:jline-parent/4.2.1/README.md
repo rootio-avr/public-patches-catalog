@@ -4,6 +4,7 @@ This patch is based on org.jline:jline-parent version 4.2.1, which is available 
 unknown
 
 ## Affected CVEs:
+- CVE-2026-77423
 - CVE-2026-77422
 
 ## How to Apply:
