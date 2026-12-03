@@ -13,6 +13,7 @@ unknown
 - CVE-2026-12802
 - CVE-2026-8763
 - CVE-2026-13506
+- CVE-2026-58062
 
 ## How to Apply:
 1. Clone or download the source code for org.bouncycastle:bc-java
