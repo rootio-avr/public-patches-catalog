@@ -11,6 +11,7 @@ unknown
 - AIKIDO-2026-58442
 - AIKIDO-2026-705617
 - AIKIDO-2026-464032
+- AIKIDO-2026-293657
 
 ## How to Apply:
 1. Clone or download the source code for io.netty:netty-parent
