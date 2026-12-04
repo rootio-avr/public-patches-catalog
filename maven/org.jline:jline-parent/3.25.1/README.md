@@ -9,6 +9,7 @@ unknown
 - CVE-2026-56740
 - CVE-2026-77422
 - CVE-2026-56741
+- CVE-2026-77423
 
 ## How to Apply:
 1. Clone or download the source code for org.jline:jline-parent
