@@ -4,6 +4,8 @@ This patch is based on org.json:json version 20210307, which is available at:
 unknown
 
 ## Affected CVEs:
+- CVE-2022-45688
+- CVE-2023-5072
 - GHSA-rm7j-f5g5-27vv
 
 ## How to Apply:
