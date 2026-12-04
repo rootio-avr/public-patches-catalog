@@ -4,8 +4,14 @@ This patch is based on org.apache.cxf:cxf version 3.5.9, which is available at:
 unknown
 
 ## Affected CVEs:
+- CVE-2025-23184
+- CVE-2026-108039
 - CVE-2026-49875
+- CVE-2026-50628
+- CVE-2026-50631
 - CVE-2026-50645
+- CVE-2026-63687
+- CVE-2026-78384
 
 ## How to Apply:
 1. Clone or download the source code for org.apache.cxf:cxf
