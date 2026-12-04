@@ -5,9 +5,15 @@ unknown
 
 ## Affected CVEs:
 - CVE-2016-1000027
+- CVE-2025-41249
+- CVE-2026-41838
+- CVE-2026-41848
 - CVE-2026-41849
 - CVE-2026-41850
 - CVE-2026-47884
+- CVE-2026-47888
+- CVE-2026-47893
+- CVE-2026-59282
 
 ## How to Apply:
 1. Clone or download the source code for org.springframework:spring
