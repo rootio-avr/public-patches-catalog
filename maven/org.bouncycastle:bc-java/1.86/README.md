@@ -8,6 +8,7 @@ unknown
 - AIKIDO-2026-520661
 - AIKIDO-2026-433383
 - AIKIDO-2026-553391
+- AIKIDO-2026-298889
 
 ## How to Apply:
 1. Clone or download the source code for org.bouncycastle:bc-java
