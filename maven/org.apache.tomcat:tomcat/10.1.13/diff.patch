@@ -5618,3 +5618,1187 @@ index 529a70c2f9..4e1aacd278 100644
 
          pingManager.initiateDisabled = protocol.getInitiatePingDisabled();
 
+
+--- a/java/org/apache/tomcat/websocket/LocalStrings.properties
++++ b/java/org/apache/tomcat/websocket/LocalStrings.properties
+@@ -102,7 +102,9 @@
+ wsRemoteEndpoint.wrongState=The remote endpoint was in state [{0}] which is an invalid state for called method
+ 
+ wsSession.closed=The WebSocket session [{0}] has been closed and no method (apart from close()) may be called on a closed session
++wsSession.closeImmediately=Closing WebSocket session [{0}] without waiting for the closing handshake to complete
+ wsSession.created=Created WebSocket session [{0}]
++wsSession.destroyEncodersFailed=Failed to destroy the encoders of a WebSocket session that could not be created
+ wsSession.doClose=Closing WebSocket session [{0}]
+ wsSession.duplicateHandlerBinary=A binary message handler has already been configured
+ wsSession.duplicateHandlerPong=A pong message handler has already been configured
+@@ -121,8 +123,10 @@
+ wsSession.unknownHandlerType=Unable to add the message handler [{0}] as it was wrapped as the unrecognised type [{1}]
+ 
+ wsWebSocketContainer.asynchronousSocketChannelFail=Unable to open a connection to the server
++wsWebSocketContainer.closeSessionFail=Failed to close WebSocket session during error handling
+ wsWebSocketContainer.connect.entry=Connecting endpoint instance of type [{0}] to [{1}]
+ wsWebSocketContainer.connect.write=Writing the HTTP upgrade request from buffer starting at [{0}] with a limit of [{1}] from local address [{2}]
++wsWebSocketContainer.connectAborted=The WebSocket connection could not be established
+ wsWebSocketContainer.defaultConfiguratorFail=Failed to create the default configurator
+ wsWebSocketContainer.failedAuthentication=Failed to handle HTTP response code [{0}]. [{1}] header was not accepted by server.
+ wsWebSocketContainer.httpRequestFailed=The HTTP request to initiate the WebSocket connection to [{0}] failed
+--- a/java/org/apache/tomcat/websocket/WsRemoteEndpointImplBase.java
++++ b/java/org/apache/tomcat/websocket/WsRemoteEndpointImplBase.java
+@@ -697,22 +697,30 @@
+ 
+     protected void setEncoders(EndpointConfig endpointConfig) throws DeploymentException {
+         encoderEntries.clear();
+-        for (Class<? extends Encoder> encoderClazz : endpointConfig.getEncoders()) {
+-            Encoder instance;
+-            InstanceManager instanceManager = wsSession.getInstanceManager();
+-            try {
+-                if (instanceManager == null) {
+-                    instance = encoderClazz.getConstructor().newInstance();
+-                } else {
+-                    instance = (Encoder) instanceManager.newInstance(encoderClazz);
++        try {
++            for (Class<? extends Encoder> encoderClazz : endpointConfig.getEncoders()) {
++                Encoder instance;
++                InstanceManager instanceManager = wsSession.getInstanceManager();
++                try {
++                    if (instanceManager == null) {
++                        instance = encoderClazz.getConstructor().newInstance();
++                    } else {
++                        instance = (Encoder) instanceManager.newInstance(encoderClazz);
++                    }
++                    // Add the entry before initialising the encoder below so that the encoder is released by the
++                    // clean-up below if the initialisation fails.
++                    encoderEntries.add(new EncoderEntry(Util.getEncoderType(encoderClazz), instance));
++                    instance.init(endpointConfig);
++                } catch (ReflectiveOperationException | NamingException e) {
++                    throw new DeploymentException(
++                            sm.getString("wsRemoteEndpoint.invalidEncoder", encoderClazz.getName()), e);
+                 }
+-                instance.init(endpointConfig);
+-            } catch (ReflectiveOperationException | NamingException e) {
+-                throw new DeploymentException(sm.getString("wsRemoteEndpoint.invalidEncoder", encoderClazz.getName()),
+-                        e);
+             }
+-            EncoderEntry entry = new EncoderEntry(Util.getEncoderType(encoderClazz), instance);
+-            encoderEntries.add(entry);
++        } catch (RuntimeException e) {
++            // This endpoint is not going to be used, so close() below will never be called for it. Release the encoders
++            // created so far, since nothing else will.
++            destroyEncoders();
++            throw e;
+         }
+     }
+ 
+@@ -727,21 +735,37 @@
+     }
+ 
+ 
+-    public final void close() {
++    /*
++     * Destroys the encoders associated with this endpoint, including any clean-up the instance manager performs when an
++     * instance it created is destroyed. The encoders are only destroyed once, no matter how many times this method is
++     * called.
++     */
++    void destroyEncoders() {
+         InstanceManager instanceManager = wsSession.getInstanceManager();
+         for (EncoderEntry entry : encoderEntries) {
+             entry.getEncoder().destroy();
+             if (instanceManager != null) {
+                 try {
+-                    instanceManager.destroyInstance(entry);
++                    instanceManager.destroyInstance(entry.getEncoder());
+                 } catch (IllegalAccessException | InvocationTargetException e) {
+-                    log.warn(sm.getString("wsRemoteEndpoint.encoderDestoryFailed", encoder.getClass()), e);
++                    log.warn(sm.getString("wsRemoteEndpoint.encoderDestoryFailed", entry.getClazz()), e);
+                 }
+             }
+         }
++        // The entries are removed, so that a repeated call does not destroy the encoders a second time.
++        encoderEntries.clear();
++    }
++
++
++    public final void close() {
++        destroyEncoders();
+         // The transformation handles both input and output. It only needs to be
+         // closed once so it is closed here on the output side.
+-        transformation.close();
++        if (transformation != null) {
++            // The transformation is set once the connection is fully established. It is not set if the connection
++            // could not be established, in which case there is nothing to close here.
++            transformation.close();
++        }
+         doClose();
+     }
+ 
+--- a/java/org/apache/tomcat/websocket/WsSession.java
++++ b/java/org/apache/tomcat/websocket/WsSession.java
+@@ -56,6 +56,7 @@
+ import org.apache.tomcat.InstanceManager;
+ import org.apache.tomcat.util.ExceptionUtils;
+ import org.apache.tomcat.util.res.StringManager;
++import org.apache.tomcat.websocket.pojo.PojoEndpointBase;
+ import org.apache.tomcat.websocket.pojo.PojoEndpointServer;
+ import org.apache.tomcat.websocket.server.DefaultServerEndpointConfigurator;
+ 
+@@ -167,7 +168,12 @@
+         this.userProperties.putAll(endpointConfig.getUserProperties());
+         this.id = Long.toHexString(ids.getAndIncrement());
+ 
+-        this.localEndpoint = clientEndpointHolder.getInstance(getInstanceManager());
++        try {
++            this.localEndpoint = clientEndpointHolder.getInstance(getInstanceManager());
++        } catch (RuntimeException e) {
++            destroyEncodersOnFailure();
++            throw e;
++        }
+ 
+         if (log.isDebugEnabled()) {
+             log.debug(sm.getString("wsSession.created", id));
+@@ -259,7 +265,11 @@
+                 endpointInstance = instanceManager.newInstance(clazz);
+             }
+         } catch (ReflectiveOperationException | NamingException e) {
++            destroyEncodersOnFailure();
+             throw new DeploymentException(sm.getString("wsSession.instanceCreateFailed"), e);
++        } catch (RuntimeException e) {
++            destroyEncodersOnFailure();
++            throw e;
+         }
+ 
+         if (endpointInstance instanceof Endpoint) {
+@@ -274,6 +284,23 @@
+     }
+ 
+ 
++    /*
++     * Releases the encoders the remote endpoint created for this session when the session could not be created. Since
++     * the session does not exist, close() is never called for the remote endpoint and nothing else releases those
++     * encoders - including any clean-up the instance manager performs when it destroys an instance it registered.
++     * Failures during the clean-up are logged rather than propagated since they must not replace the exception that
++     * caused the session creation to fail.
++     */
++    private void destroyEncodersOnFailure() {
++        try {
++            wsRemoteEndpoint.destroyEncoders();
++        } catch (Throwable t) {
++            ExceptionUtils.handleThrowable(t);
++            log.warn(sm.getString("wsSession.destroyEncodersFailed"), t);
++        }
++    }
++
++
+     private boolean isDefaultConfigurator(Configurator configurator) {
+         if (configurator.getClass().equals(DefaultServerEndpointConfigurator.class)) {
+             return true;
+@@ -606,6 +633,55 @@
+ 
+ 
+     /**
++     * Closes the session without waiting for the remote endpoint to complete the closing handshake. This is used when
++     * the connection could not be established, for example because the end point's onOpen method threw an exception.
++     * Such a session is not registered with the container so, unlike other sessions that are waiting for the closing
++     * handshake to complete, the session close timeout processing will never see this session. The close process has to
++     * be completed here instead, otherwise the resources associated with the session are never released - notably the
++     * end point instance and the encoders held by the instance manager.
++     * <p>
++     * If the close process has already been started, for example because the end point closed the session from its
++     * onOpen method, the close reason provided here is ignored and the close process that was started is completed.
++     *
++     * @param closeReason The close reason to use if the close process has not yet been started
++     */
++    public void closeImmediately(CloseReason closeReason) {
++        try {
++            // Start the close process if it has not already been started. Note: the socket is closed rather than
++            // waiting for the remote endpoint to respond to the close message that is sent.
++            doClose(closeReason, closeReason, true);
++        } catch (RuntimeException e) {
++            /*
++             * The close message could not be sent. This happens if the connection was never fully established, for
++             * example if the frame used to process the WebSocket protocol could not be created. Complete the close
++             * here without sending the close message. The resources associated with the session still need to be
++             * released - notably the end point instance and the encoders held by the instance manager.
++             */
++            if (log.isWarnEnabled()) {
++                log.warn(sm.getString("wsSession.sendCloseFail", id), e);
++            }
++            if (state.compareAndSet(State.OPEN, State.CLOSED) ||
++                    state.compareAndSet(State.OUTPUT_CLOSING, State.CLOSED)) {
++                fireEndpointOnClose(closeReason);
++                wsRemoteEndpoint.close();
++            }
++        }
++
++        // If the close process was started elsewhere, the call above is ignored since the close process only runs once.
++        // Complete that process here. Note: the CLOSING state is not handled below since that state is only reached
++        // once a close message has been received from the remote endpoint which, for a session that was never fully
++        // established, can not have happened.
++        if (state.compareAndSet(State.OUTPUT_CLOSING, State.CLOSED) ||
++                state.compareAndSet(State.OUTPUT_CLOSED, State.CLOSED)) {
++            if (log.isDebugEnabled()) {
++                log.debug(sm.getString("wsSession.closeImmediately", id));
++            }
++            wsRemoteEndpoint.close();
++        }
++    }
++
++
++    /**
+      * Called when a close message is received. Should only ever happen once. Also called after a protocol error when
+      * the ProtocolHandler needs to force the closing of the connection.
+      *
+@@ -666,7 +742,7 @@
+         } finally {
+             if (instanceManager != null) {
+                 try {
+-                    instanceManager.destroyInstance(localEndpoint);
++                    instanceManager.destroyInstance(getManagedEndpointInstance());
+                 } catch (Throwable t2) {
+                     ExceptionUtils.handleThrowable(t2);
+                     if (throwable == null) {
+@@ -680,6 +756,26 @@
+         if (throwable != null) {
+             fireEndpointOnError(throwable);
+         }
++    }
++
++
++    /*
++     * The instance the instance manager registered is the one it created or, for an endpoint instance the application
++     * provides itself (via a configurator on the server or when connecting a client), the one passed to
++     * InstanceManager.newInstance(Object). Annotated POJO endpoints are wrapped by a PojoEndpointBase implementation
++     * before use, so the wrapper is not an instance the instance manager knows about and passing it to
++     * destroyInstance(Object) would by-pass the clean-up the instance manager performs when it destroys an instance it
++     * registered. Return the registered instance, which is the wrapper for a standard Endpoint and the POJO for a POJO
++     * endpoint.
++     */
++    private Object getManagedEndpointInstance() {
++        if (localEndpoint instanceof PojoEndpointBase) {
++            Object pojo = ((PojoEndpointBase) localEndpoint).getPojo();
++            if (pojo != null) {
++                return pojo;
++            }
++        }
++        return localEndpoint;
+     }
+ 
+ 
+--- a/java/org/apache/tomcat/websocket/WsWebSocketContainer.java
++++ b/java/org/apache/tomcat/websocket/WsWebSocketContainer.java
+@@ -70,6 +70,7 @@
+ import org.apache.juli.logging.LogFactory;
+ import org.apache.tomcat.InstanceManager;
+ import org.apache.tomcat.InstanceManagerBindings;
++import org.apache.tomcat.util.ExceptionUtils;
+ import org.apache.tomcat.util.buf.StringUtils;
+ import org.apache.tomcat.util.codec.binary.Base64;
+ import org.apache.tomcat.util.collections.CaseInsensitiveKeyMap;
+@@ -447,7 +448,20 @@
+         WsSession wsSession = new WsSession(clientEndpointHolder, wsRemoteEndpointClient, this, extensionsAgreed,
+                 subProtocol, Collections.<String, String>emptyMap(), secure, clientEndpointConfiguration);
+ 
+-        WsFrameClient wsFrameClient = new WsFrameClient(response, channel, wsSession, transformation);
++        WsFrameClient wsFrameClient;
++        try {
++            wsFrameClient = new WsFrameClient(response, channel, wsSession, transformation);
++        } catch (RuntimeException e) {
++            /*
++             * The session has been created, including the end point instance obtained from the instance manager, but
++             * the connection can not be used. The session is not registered with the container, so the session close
++             * timeout processing will never see it. Close the session here, so that the instance manager releases the
++             * end point instance and the encoders.
++             */
++            closeSessionAfterError(wsSession,
++                    new CloseReason(CloseCodes.CLOSED_ABNORMALLY, sm.getString("wsWebSocketContainer.connectAborted")));
++            throw e;
++        }
+         // WsFrame adds the necessary final transformations. Copy the
+         // completed transformation chain to the remote end point.
+         wsRemoteEndpointClient.setTransformation(wsFrameClient.getTransformation());
+@@ -466,6 +480,20 @@
+         wsFrameClient.startInputProcessing();
+ 
+         return wsSession;
++    }
++
++
++    /*
++     * Closes the session when the connection could not be established. Failures during the close are logged rather than
++     * propagated since they must not replace the exception that is being propagated.
++     */
++    private void closeSessionAfterError(WsSession wsSession, CloseReason closeReason) {
++        try {
++            wsSession.closeImmediately(closeReason);
++        } catch (Throwable t) {
++            ExceptionUtils.handleThrowable(t);
++            log.warn(sm.getString("wsWebSocketContainer.closeSessionFail"), t);
++        }
+     }
+ 
+ 
+--- a/java/org/apache/tomcat/websocket/pojo/PojoEndpointBase.java
++++ b/java/org/apache/tomcat/websocket/pojo/PojoEndpointBase.java
+@@ -132,7 +132,12 @@
+         }
+     }
+ 
+-    protected Object getPojo() {
++    /*
++     * This is the instance that the container's instance manager created (or registered) so, when the session using
++     * this endpoint closes, it is this instance and not the wrapper that must be passed to the instance manager to
++     * destroy it.
++     */
++    public Object getPojo() {
+         return pojo;
+     }
+ 
+--- a/java/org/apache/tomcat/websocket/server/LocalStrings.properties
++++ b/java/org/apache/tomcat/websocket/server/LocalStrings.properties
+@@ -33,7 +33,10 @@
+ wsFrameServer.onDataAvailable=Method entry
+ 
+ wsHttpUpgradeHandler.closeOnError=Closing WebSocket connection due to an error
++wsHttpUpgradeHandler.closeSessionFail=Failed to close WebSocket session during error handling
+ wsHttpUpgradeHandler.destroyFailed=Failed to close WebConnection while destroying the WebSocket HttpUpgradeHandler
++wsHttpUpgradeHandler.errorHandlerFail=Failed to call the WebSocket endpoint error handler during error handling
++wsHttpUpgradeHandler.initFailed=The WebSocket connection could not be established
+ wsHttpUpgradeHandler.noPreInit=The preInit() method must be called to configure the WebSocket HttpUpgradeHandler before the container calls init(). Usually, this means the Servlet that created the WsHttpUpgradeHandler instance should also call preInit()
+ wsHttpUpgradeHandler.serverStop=The server is stopping
+ 
+--- a/java/org/apache/tomcat/websocket/server/WsHttpUpgradeHandler.java
++++ b/java/org/apache/tomcat/websocket/server/WsHttpUpgradeHandler.java
+@@ -34,6 +34,7 @@
+ import org.apache.coyote.http11.upgrade.UpgradeInfo;
+ import org.apache.juli.logging.Log;
+ import org.apache.juli.logging.LogFactory;
++import org.apache.tomcat.util.ExceptionUtils;
+ import org.apache.tomcat.util.net.AbstractEndpoint.Handler.SocketState;
+ import org.apache.tomcat.util.net.SSLSupport;
+ import org.apache.tomcat.util.net.SocketEvent;
+@@ -128,12 +129,55 @@
+             // WsFrame adds the necessary final transformations. Copy the
+             // completed transformation chain to the remote end point.
+             wsRemoteEndpointServer.setTransformation(wsFrame.getTransformation());
+-            ep.onOpen(wsSession, serverEndpointConfig);
++            try {
++                ep.onOpen(wsSession, serverEndpointConfig);
++            } catch (Throwable t1) {
++                // If this really is fatal re-thrown
++                ExceptionUtils.handleThrowable(t1);
++                try {
++                    ep.onError(wsSession, t1);
++                } catch (Throwable t2) {
++                    // If this really is fatal re-thrown
++                    ExceptionUtils.handleThrowable(t2);
++                    log.warn(sm.getString("wsHttpUpgradeHandler.errorHandlerFail"), t2);
++                }
++                closeSessionAfterError(new CloseReason(CloseCodes.CLOSED_ABNORMALLY, t1.getMessage()));
++                throw new IllegalArgumentException(t1);
++            }
+             webSocketContainer.registerSession(serverEndpointConfig.getPath(), wsSession);
+         } catch (DeploymentException e) {
+             throw new IllegalArgumentException(e);
++        } catch (RuntimeException e) {
++            /*
++             * Something went wrong after the session was created. The session is not registered with the container, so
++             * the session close timeout processing will never see it and destroy() below does not use it. Close the
++             * session here, so that the instance manager releases the end point instance and the encoders. Note: the
++             * session may already be closing or closed, for example if the end point's onOpen method threw the
++             * exception handled above, in which case this completes that close process rather than starting a new one.
++             */
++            closeSessionAfterError(
++                    new CloseReason(CloseCodes.CLOSED_ABNORMALLY, sm.getString("wsHttpUpgradeHandler.initFailed")));
++            throw e;
+         } finally {
+             t.setContextClassLoader(cl);
++        }
++    }
++
++
++    /*
++     * Closes the session, if it was created, when the connection could not be established. Failures during the close
++     * are logged rather than propagated since they must not replace the exception that is being propagated.
++     */
++    private void closeSessionAfterError(CloseReason closeReason) {
++        if (wsSession == null) {
++            // The session was never created, so there is nothing to close.
++            return;
++        }
++        try {
++            wsSession.closeImmediately(closeReason);
++        } catch (Throwable t) {
++            ExceptionUtils.handleThrowable(t);
++            log.warn(sm.getString("wsHttpUpgradeHandler.closeSessionFail"), t);
+         }
+     }
+ 
+
+--- a/java/org/apache/catalina/connector/LocalStrings.properties
++++ b/java/org/apache/catalina/connector/LocalStrings.properties
+@@ -45,6 +45,7 @@
+ coyoteOutputStream.null=The output buffer object has been recycled and is no longer associated with this facade
+ 
+ coyoteRequest.alreadyAuthenticated=This request has already been authenticated
++coyoteRequest.asyncAfterUpgrade=Unable to start async because the request has been upgraded
+ coyoteRequest.attributeEvent=Exception thrown by attributes event listener
+ coyoteRequest.authenticate.ise=Cannot call authenticate() after the response has been committed
+ coyoteRequest.changeSessionId=Cannot change session ID. There is no session associated with this request.
+@@ -64,6 +65,8 @@
+ coyoteRequest.sessionEndAccessFail=Exception triggered ending access to session while recycling request
+ coyoteRequest.setAttribute.namenull=Cannot call setAttribute with a null name
+ coyoteRequest.trailersNotReady=It is illegal to call getTrailerFields() before isTrailerFieldsReady() has returned true
++coyoteRequest.upgradeAfterAsync=Unable to upgrade the request because async processing has been started
++coyoteRequest.upgradeAfterCommit=Unable to upgrade the request because the response has been committed
+ coyoteRequest.uploadCreate=Creating the temporary upload location [{0}] as it is required by the servlet [{1}]
+ coyoteRequest.uploadCreateFail=Failed to create the upload location [{0}]
+ coyoteRequest.uploadLocationInvalid=The temporary upload location [{0}] is not valid
+--- a/java/org/apache/catalina/connector/Request.java
++++ b/java/org/apache/catalina/connector/Request.java
+@@ -408,6 +408,11 @@
+ 
+     protected Boolean asyncSupported = null;
+ 
++    /**
++     * Has HttpServletRequest.upgrade() been called for this request?
++     */
++    private boolean upgradeRequested = false;
++
+     private HttpServletRequest applicationRequest = null;
+ 
+ 
+@@ -496,6 +501,7 @@
+         }
+ 
+         asyncSupported = null;
++        upgradeRequested = false;
+         if (asyncContext != null) {
+             asyncContext.recycle();
+         }
+@@ -1612,6 +1618,10 @@
+             throw ise;
+         }
+ 
++        if (upgradeRequested) {
++            throw new IllegalStateException(sm.getString("coyoteRequest.asyncAfterUpgrade"));
++        }
++
+         if (asyncContext == null) {
+             asyncContext = new AsyncContextImpl(this);
+         }
+@@ -1965,6 +1975,13 @@
+     @Override
+     public <T extends HttpUpgradeHandler> T upgrade(Class<T> httpUpgradeHandlerClass)
+             throws java.io.IOException, ServletException {
++        if (isAsyncStarted()) {
++            throw new IllegalStateException(sm.getString("coyoteRequest.upgradeAfterAsync"));
++        }
++        if (response.isCommitted()) {
++            throw new IllegalStateException(sm.getString("coyoteRequest.upgradeAfterCommit"));
++        }
++
+         T handler;
+         InstanceManager instanceManager = null;
+         try {
+@@ -1983,6 +2000,7 @@
+                 getUpgradeProtocolName(httpUpgradeHandlerClass));
+ 
+         coyoteRequest.action(ActionCode.UPGRADE, upgradeToken);
++        upgradeRequested = true;
+ 
+         // Output required by RFC2616. Protocol specific headers should have
+         // already been set.
+@@ -2007,9 +2025,15 @@
+         }
+ 
+         if (result == null) {
+-            // Ugly but use the class name - it is better than nothing
++            /*
++             * Use the class name temporarily. It will be replaced at the end of Servlet.service() by the upgrade header
++             * field value.
++             */
+             result = httpUpgradeHandlerClass.getName();
++        } else {
++            result = result.trim();
+         }
++
+         return result;
+     }
+ 
+--- a/java/org/apache/coyote/http11/Http11Processor.java
++++ b/java/org/apache/coyote/http11/Http11Processor.java
+@@ -486,6 +486,48 @@
+     }
+ 
+ 
++    private boolean validateUpgradeToken() {
++        // Can't upgrade in an error state
++        if (getErrorState().isError()) {
++            return false;
++        }
++        // Make sure the application hasn't changed the status
++        if (response.getStatus() != HttpServletResponse.SC_SWITCHING_PROTOCOLS) {
++            return false;
++        }
++        // Make sure the application has set the Upgrade header
++        String upgrade = response.getMimeHeaders().getHeader("upgrade");
++        if (upgrade == null) {
++            return false;
++        } else {
++            upgrade = upgrade.trim();
++        }
++
++        if (!upgradeToken.getProtocol().equalsIgnoreCase(upgrade)) {
++            // The application set/updated the upgrade protocol name. Update the token.
++            upgradeToken = new UpgradeToken(upgradeToken.getHttpUpgradeHandler(), upgradeToken.getContextBind(),
++                    upgradeToken.getInstanceManager(), upgrade);
++        }
++        return true;
++    }
++
++
++    private void cleanUpgradeToken() {
++        if (upgradeToken.getInstanceManager() != null) {
++            ClassLoader oldCL = upgradeToken.getContextBind().bind(false, null);
++            try {
++                upgradeToken.getInstanceManager().destroyInstance(upgradeToken.getHttpUpgradeHandler());
++            } catch (Throwable t) {
++                ExceptionUtils.handleThrowable(t);
++                log.warn(sm.getString("http11processor.upgrade.clean.fail"), t);
++            } finally {
++                upgradeToken.getContextBind().unbind(false, oldCL);
++            }
++        }
++        upgradeToken = null;
++    }
++
++
+     @Override
+     protected final void setSocketWrapper(SocketWrapperBase<?> socketWrapper) {
+         super.setSocketWrapper(socketWrapper);
+@@ -886,6 +928,24 @@
+             outputBuffer.addActiveFilter(outputFilters[Constants.IDENTITY_FILTER]);
+             outputBuffer.commit();
+             return;
++        }
++
++        if (upgradeToken != null && !validateUpgradeToken()) {
++            /*
++             * doHttpUpgrade() stopped further HTTP output. The upgrade has failed so the HTTP response must be
++             * completed.
++             */
++            outputBuffer.responseFinished = false;
++            boolean upgradeStatus = response.getStatus() == HttpServletResponse.SC_SWITCHING_PROTOCOLS;
++            cleanUpgradeToken();
++            if (upgradeStatus) {
++                // The application did not provide a valid upgrade response. Do not send a 101 response.
++                response.setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
++            }
++            // Don't overwrite any existing error
++            if (!getErrorState().isError()) {
++                setErrorState(ErrorState.CLOSE_CLEAN, null);
++            }
+         }
+ 
+         int statusCode = response.getStatus();
+--- a/java/org/apache/coyote/http11/LocalStrings.properties
++++ b/java/org/apache/coyote/http11/LocalStrings.properties
+@@ -38,6 +38,7 @@
+ http11processor.response.invalidHeader=The HTTP response header [{0}] with value [{1}] has been removed from the response because it is invalid
+ http11processor.sendfile.error=Error sending data using sendfile. May be caused by invalid request attributes for start/end points
+ http11processor.socket.info=Exception getting socket information
++http11processor.upgrade.clean.fail=Unable to clean-up HttpUpgradeHandler instance after failed upgrade
+ 
+ iib.available.readFail=A non-blocking read failed while attempting to determine if data was available
+ iib.eof.error=Unexpected EOF read on the socket
+--- a/test/org/apache/coyote/http11/upgrade/TestUpgradeInternalHandler.java
++++ b/test/org/apache/coyote/http11/upgrade/TestUpgradeInternalHandler.java
+@@ -137,6 +137,8 @@
+         protected void doGet(HttpServletRequest req, HttpServletResponse resp)
+                 throws ServletException, IOException {
+ 
++            // No request Upgrade header is sent in these tests so set a fixed value on the response
++            resp.setHeader("upgrade", "test");
+             req.upgrade(upgradeHandlerClass);
+         }
+     }
+--- a/webapps/docs/changelog.xml
++++ b/webapps/docs/changelog.xml
+@@ -120,6 +120,16 @@
+       <fix>
+         Avoid protocol relative redirects in FORM authentication. (markt)
+       </fix>
++      <fix>
++        Validate that applications calling
++        <code>HttpServletRequest.upgrade</code> are also setting the
++        <code>upgrade</code> header on the response. Attempted upgrades without
++        this header will now fail. (markt)
++      </fix>
++      <fix>
++        Ensure that requests cannot try to start asynchronous processing and the
++        HTTP upgrade process on the same request. (markt)
++      </fix>
+     </changelog>
+   </subsection>
+   <subsection name="Web applications">
+--- /dev/null
++++ b/test/org/apache/coyote/http11/upgrade/TestUpgradeValidation.java
+@@ -0,0 +1,468 @@
++/*
++ *  Licensed to the Apache Software Foundation (ASF) under one or more
++ *  contributor license agreements.  See the NOTICE file distributed with
++ *  this work for additional information regarding copyright ownership.
++ *  The ASF licenses this file to You under the Apache License, Version 2.0
++ *  (the "License"); you may not use this file except in compliance with
++ *  the License.  You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ */
++package org.apache.coyote.http11.upgrade;
++
++import java.io.BufferedReader;
++import java.io.IOException;
++import java.io.InputStreamReader;
++import java.io.OutputStreamWriter;
++import java.io.Writer;
++import java.lang.reflect.Field;
++import java.net.Socket;
++import java.net.SocketTimeoutException;
++import java.nio.charset.StandardCharsets;
++import java.util.Map;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicBoolean;
++
++import javax.net.SocketFactory;
++
++import jakarta.annotation.PreDestroy;
++import jakarta.servlet.AsyncContext;
++import jakarta.servlet.ServletException;
++import jakarta.servlet.ServletInputStream;
++import jakarta.servlet.ServletOutputStream;
++import jakarta.servlet.http.HttpServlet;
++import jakarta.servlet.http.HttpServletRequest;
++import jakarta.servlet.http.HttpServletResponse;
++import jakarta.servlet.http.HttpUpgradeHandler;
++import jakarta.servlet.http.WebConnection;
++
++import org.junit.Assert;
++import org.junit.Before;
++import org.junit.Test;
++
++import static org.apache.catalina.startup.SimpleHttpClient.CRLF;
++import org.apache.catalina.Context;
++import org.apache.catalina.startup.Tomcat;
++import org.apache.catalina.startup.TomcatBaseTest;
++import org.apache.coyote.http11.AbstractHttp11Protocol;
++
++/**
++ * Tests for the validation of the response Upgrade header when an application calls
++ * {@link HttpServletRequest#upgrade(Class)}.
++ */
++public class TestUpgradeValidation extends TomcatBaseTest {
++
++    private static final String MESSAGE = "This is a test.";
++
++    private static final AtomicBoolean handlerInitCalled = new AtomicBoolean();
++    private static final AtomicBoolean handlerDestroyed = new AtomicBoolean();
++    private static final AtomicBoolean handlerInstantiated = new AtomicBoolean();
++    private static final AtomicBoolean iseThrown = new AtomicBoolean();
++    private static volatile CountDownLatch upgradeCalled = new CountDownLatch(1);
++
++
++    @Before
++    public void resetFlags() {
++        handlerInitCalled.set(false);
++        handlerDestroyed.set(false);
++        handlerInstantiated.set(false);
++        iseThrown.set(false);
++        upgradeCalled = new CountDownLatch(1);
++    }
++
++
++    /*
++     * The application does not set the Upgrade header on the response. The upgrade must be abandoned, the handler must
++     * be cleaned up and the connection closed.
++     */
++    @Test
++    public void testNoResponseHeader() throws Exception {
++        Response response = doRequest(Mode.NO_RESPONSE_HEADER, "user-token");
++
++        assertConnectionClosed(response);
++        assertCleanedUp();
++        Assert.assertFalse(getUpgradeGroupInfos().containsKey("user-token"));
++        Assert.assertTrue(getUpgradeGroupInfos().isEmpty());
++    }
++
++
++    /*
++     * As above but the client should be told the upgrade failed rather than being sent a 101 response that has no
++     * Upgrade header. This requires the validation to take place before the response is committed.
++     */
++    @Test
++    public void testNoResponseHeaderStatus() throws Exception {
++        Response response = doRequest(Mode.NO_RESPONSE_HEADER, "user-token");
++
++        Assert.assertEquals("500", response.status);
++        assertConnectionClosed(response);
++    }
++
++
++    /*
++     * The response header differs from the request header. The response header (the application's choice) must be used
++     * and the request header must be ignored.
++     */
++    @Test
++    public void testResponseHeaderDiffersFromRequest() throws Exception {
++        Response response = doRequest(Mode.DIFFERENT_RESPONSE_HEADER, "client-token");
++
++        Assert.assertEquals("101", response.status);
++        Assert.assertEquals("app-token", response.upgradeHeader);
++
++        // Make sure the upgraded connection is actually working (this also means the upgrade processor and its
++        // per-protocol state have been created)
++        response.writer.write(MESSAGE + CRLF);
++        response.writer.flush();
++        Assert.assertEquals(MESSAGE, response.reader.readLine());
++
++        Map<String,?> infos = getUpgradeGroupInfos();
++        Assert.assertTrue(infos.toString(), infos.containsKey("app-token"));
++        Assert.assertFalse(infos.toString(), infos.containsKey("client-token"));
++
++        response.socket.close();
++    }
++
++
++    /*
++     * The application sets a response header that matches the request header. The upgrade must succeed.
++     */
++    @Test
++    public void testResponseHeaderMatchesRequest() throws Exception {
++        Response response = doRequest(Mode.ECHO_RESPONSE_HEADER, "test");
++
++        Assert.assertEquals("101", response.status);
++        Assert.assertEquals("test", response.upgradeHeader);
++
++        response.writer.write(MESSAGE + CRLF);
++        response.writer.flush();
++        Assert.assertEquals(MESSAGE, response.reader.readLine());
++        Assert.assertTrue(getUpgradeGroupInfos().containsKey("test"));
++
++        response.socket.close();
++    }
++
++
++    /*
++     * Upgrade and async can't be mixed. Calling startAsync() after upgrade() must fail but must not affect the upgrade.
++     */
++    @Test
++    public void testStartAsyncAfterUpgrade() throws Exception {
++        Response response = doRequest(Mode.UPGRADE_THEN_ASYNC, "test");
++
++        Assert.assertTrue("startAsync() must throw IllegalStateException", iseThrown.get());
++        Assert.assertEquals("101", response.status);
++
++        response.writer.write(MESSAGE + CRLF);
++        response.writer.flush();
++        Assert.assertEquals(MESSAGE, response.reader.readLine());
++
++        response.socket.close();
++    }
++
++
++    /*
++     * Calling upgrade() after startAsync() must fail and must not affect the async processing.
++     */
++    @Test
++    public void testUpgradeAfterStartAsync() throws Exception {
++        Response response = doRequest(Mode.ASYNC_THEN_UPGRADE, "test");
++
++        Assert.assertTrue("upgrade() must throw IllegalStateException", iseThrown.get());
++        Assert.assertEquals("200", response.status);
++        Assert.assertFalse("HttpUpgradeHandler must not be created", handlerInstantiated.get());
++        Assert.assertTrue(getUpgradeGroupInfos().isEmpty());
++
++        response.socket.close();
++    }
++
++
++    /*
++     * The application fails after calling upgrade(). Even though it set the Upgrade header, the upgrade must not
++     * proceed and the handler must be cleaned up.
++     */
++    @Test
++    public void testExceptionAfterUpgrade() throws Exception {
++        Response response = doRequest(Mode.EXCEPTION_AFTER_UPGRADE, "test");
++
++        Assert.assertNotEquals("101", response.status);
++        assertConnectionClosed(response);
++        assertCleanedUp();
++        Assert.assertTrue(getUpgradeGroupInfos().isEmpty());
++    }
++
++
++    /*
++     * The application calls upgrade() but then deliberately sets a different status. The upgrade must be abandoned and
++     * the handler cleaned up but the status chosen by the application must not be replaced with a 500.
++     */
++    @Test
++    public void testStatusChangedAfterUpgrade() throws Exception {
++        Response response = doRequest(Mode.STATUS_CHANGED_AFTER_UPGRADE, "test");
++
++        Assert.assertEquals("400", response.status);
++        assertConnectionClosed(response);
++        assertCleanedUp();
++        Assert.assertTrue(getUpgradeGroupInfos().isEmpty());
++    }
++
++
++    /*
++     * The response is committed before upgrade() is called so the Upgrade header validation that takes place when the
++     * response is committed never sees the upgrade. Either upgrade() must be rejected or the (client controlled)
++     * request header must not be used as the protocol name.
++     */
++    @Test
++    public void testCommitThenUpgrade() throws Exception {
++        Response response = doRequest(Mode.COMMIT_THEN_UPGRADE, "user-token");
++
++        Assert.assertEquals("200", response.status);
++
++        // The response headers are sent before upgrade() is called so wait for the server to get that far
++        Assert.assertTrue(upgradeCalled.await(5, TimeUnit.SECONDS));
++
++        if (!iseThrown.get()) {
++            // The upgrade went ahead. Make sure the upgrade processor (and any per-protocol state) has been created.
++            response.writer.write(MESSAGE + CRLF);
++            response.writer.flush();
++            // The flushed response was chunked so skip any chunk framing that precedes the echoed message
++            String line = response.reader.readLine();
++            while (line != null && (line.isEmpty() || "0".equals(line))) {
++                line = response.reader.readLine();
++            }
++            Assert.assertEquals(MESSAGE, line);
++        }
++
++        Map<String,?> infos = getUpgradeGroupInfos();
++        Assert.assertFalse(infos.toString(), infos.containsKey("user-token"));
++
++        response.socket.close();
++    }
++
++
++    private void assertCleanedUp() {
++        Assert.assertFalse("HttpUpgradeHandler.init() must not be called", handlerInitCalled.get());
++        Assert.assertTrue("The HttpUpgradeHandler instance must be destroyed", handlerDestroyed.get());
++    }
++
++
++    private void assertConnectionClosed(Response response) throws IOException {
++        try {
++            // Consume any error page body then expect EOF
++            while (response.reader.read() != -1) {
++                // Keep reading
++            }
++        } catch (SocketTimeoutException ste) {
++            Assert.fail("The connection was left open");
++        } catch (IOException ioe) {
++            // Connection reset is also a closed connection
++        } finally {
++            response.socket.close();
++        }
++    }
++
++
++    @SuppressWarnings("unchecked")
++    private Map<String,?> getUpgradeGroupInfos() throws Exception {
++        AbstractHttp11Protocol<?> protocol =
++                (AbstractHttp11Protocol<?>) getTomcatInstance().getConnector().getProtocolHandler();
++        Field field = AbstractHttp11Protocol.class.getDeclaredField("upgradeProtocolGroupInfos");
++        field.setAccessible(true);
++        return (Map<String,?>) field.get(protocol);
++    }
++
++
++    private Response doRequest(Mode mode, String requestUpgrade) throws Exception {
++        Tomcat tomcat = getTomcatInstance();
++
++        // No file system docBase required
++        Context ctx = tomcat.addContext("", null);
++
++        Tomcat.addServlet(ctx, "servlet", new UpgradeServlet(mode)).setAsyncSupported(true);
++        ctx.addServletMapping("/", "servlet");
++
++        tomcat.start();
++
++        Socket socket = SocketFactory.getDefault().createSocket("localhost", getPort());
++        socket.setSoTimeout(5000);
++
++        Writer writer = new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8);
++        BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
++
++        writer.write("GET / HTTP/1.1" + CRLF);
++        writer.write("Host: whatever" + CRLF);
++        writer.write("Connection: Upgrade" + CRLF);
++        writer.write("Upgrade: " + requestUpgrade + CRLF);
++        writer.write(CRLF);
++        writer.flush();
++
++        String statusLine = reader.readLine();
++        if (statusLine == null) {
++            // Connection closed without a response
++            return new Response(socket, writer, reader, null, null);
++        }
++
++        String upgradeHeader = null;
++        String line = reader.readLine();
++        while (line != null && line.length() > 0) {
++            if (line.regionMatches(true, 0, "Upgrade:", 0, 8)) {
++                upgradeHeader = line.substring(8).trim();
++            }
++            line = reader.readLine();
++        }
++
++        return new Response(socket, writer, reader, statusLine.split(" ")[1], upgradeHeader);
++    }
++
++
++    private static final class Response {
++        private final Socket socket;
++        private final Writer writer;
++        private final BufferedReader reader;
++        private final String status;
++        private final String upgradeHeader;
++
++        Response(Socket socket, Writer writer, BufferedReader reader, String status, String upgradeHeader) {
++            this.socket = socket;
++            this.writer = writer;
++            this.reader = reader;
++            this.status = status;
++            this.upgradeHeader = upgradeHeader;
++        }
++    }
++
++
++    private enum Mode {
++        NO_RESPONSE_HEADER,
++        ECHO_RESPONSE_HEADER,
++        DIFFERENT_RESPONSE_HEADER,
++        UPGRADE_THEN_ASYNC,
++        ASYNC_THEN_UPGRADE,
++        EXCEPTION_AFTER_UPGRADE,
++        COMMIT_THEN_UPGRADE,
++        STATUS_CHANGED_AFTER_UPGRADE
++    }
++
++
++    private static class UpgradeServlet extends HttpServlet {
++
++        private static final long serialVersionUID = 1L;
++
++        private final Mode mode;
++
++        UpgradeServlet(Mode mode) {
++            this.mode = mode;
++        }
++
++        @Override
++        protected void doGet(HttpServletRequest req, HttpServletResponse resp) throws ServletException, IOException {
++            switch (mode) {
++                case NO_RESPONSE_HEADER:
++                    req.upgrade(TestHandler.class);
++                    break;
++                case ECHO_RESPONSE_HEADER:
++                    // Only a single protocol is requested so it is safe to echo it
++                    resp.setHeader("Upgrade", req.getHeader("Upgrade"));
++                    req.upgrade(EchoHandler.class);
++                    break;
++                case DIFFERENT_RESPONSE_HEADER:
++                    resp.setHeader("Upgrade", "app-token");
++                    req.upgrade(EchoHandler.class);
++                    break;
++                case UPGRADE_THEN_ASYNC:
++                    resp.setHeader("Upgrade", req.getHeader("Upgrade"));
++                    req.upgrade(EchoHandler.class);
++                    try {
++                        req.startAsync();
++                    } catch (IllegalStateException ise) {
++                        iseThrown.set(true);
++                    }
++                    break;
++                case ASYNC_THEN_UPGRADE:
++                    AsyncContext ac = req.startAsync();
++                    try {
++                        req.upgrade(TestHandler.class);
++                    } catch (IllegalStateException ise) {
++                        iseThrown.set(true);
++                    }
++                    ac.complete();
++                    break;
++                case COMMIT_THEN_UPGRADE:
++                    // Once committed, the Upgrade header can no longer be set so the validation at commit time has
++                    // already been missed
++                    resp.flushBuffer();
++                    try {
++                        req.upgrade(EchoHandler.class);
++                    } catch (IllegalStateException ise) {
++                        iseThrown.set(true);
++                    }
++                    upgradeCalled.countDown();
++                    break;
++                case EXCEPTION_AFTER_UPGRADE:
++                    resp.setHeader("Upgrade", req.getHeader("Upgrade"));
++                    req.upgrade(TestHandler.class);
++                    throw new ServletException("Deliberate failure after upgrade");
++                case STATUS_CHANGED_AFTER_UPGRADE:
++                    resp.setHeader("Upgrade", req.getHeader("Upgrade"));
++                    req.upgrade(TestHandler.class);
++                    // The application changes its mind
++                    resp.setStatus(HttpServletResponse.SC_BAD_REQUEST);
++                    break;
++            }
++        }
++    }
++
++
++    public static class TestHandler implements HttpUpgradeHandler {
++
++        public TestHandler() {
++            handlerInstantiated.set(true);
++        }
++
++        @Override
++        public void init(WebConnection connection) {
++            handlerInitCalled.set(true);
++        }
++
++        @Override
++        public void destroy() {
++            // NO-OP
++        }
++
++        @PreDestroy
++        public void preDestroy() {
++            handlerDestroyed.set(true);
++        }
++    }
++
++
++    public static class EchoHandler implements HttpUpgradeHandler {
++
++        @Override
++        public void init(WebConnection connection) {
++            try (ServletInputStream sis = connection.getInputStream();
++                    ServletOutputStream sos = connection.getOutputStream()) {
++                byte[] buffer = new byte[8192];
++                int read;
++                while ((read = sis.read(buffer)) >= 0) {
++                    sos.write(buffer, 0, read);
++                    sos.flush();
++                }
++            } catch (IOException ioe) {
++                throw new IllegalStateException(ioe);
++            }
++        }
++
++        @Override
++        public void destroy() {
++            // NO-OP
++        }
++    }
++}
+
+--- a/java/org/apache/coyote/http2/Http2Parser.java
++++ b/java/org/apache/coyote/http2/Http2Parser.java
+@@ -670,10 +670,11 @@
+                     Integer.toString(flags), Integer.toString(payloadSize)));
+         }
+ 
+-        if (expected != null && frameType != expected) {
+-            throw new StreamException(sm.getString("http2Parser.processFrame.unexpectedType", expected, frameType),
+-                    Http2Error.PROTOCOL_ERROR, streamId);
+-        }
++        /*
++         * Frames with multiple errors may trigger multiple failures. Check the things that can trigger the more serious
++         * ConnectionException first so such errors are not masked by a less serious error that triggers a
++         * StreamException.
++         */
+ 
+         int maxFrameSize = input.getMaxFrameSize();
+         if (payloadSize > maxFrameSize) {
+@@ -696,7 +697,13 @@
+             }
+         }
+ 
++        // May throw StreamException or ConnectionException
+         frameType.check(streamId, payloadSize);
++
++        if (expected != null && frameType != expected) {
++            throw new StreamException(sm.getString("http2Parser.processFrame.unexpectedType", expected, frameType),
++                    Http2Error.PROTOCOL_ERROR, streamId);
++        }
+     }
+ 
+ 
+--- a/java/org/apache/coyote/http2/Http2AsyncParser.java
++++ b/java/org/apache/coyote/http2/Http2AsyncParser.java
+@@ -228,6 +228,14 @@
+             }
+ 
+             if (payload.position() < payloadSize) {
++                /*
++                 * If the payload is larger than the buffer provided to read it, the read can never complete. Once all
++                 * of the buffers are full, further reads return zero bytes which, if continued, results in an endless
++                 * read loop. validateFrame() above should already have rejected such a frame.
++                 */
++                if (payloadSize > payload.capacity()) {
++                    return CompletionHandlerCall.DONE;
++                }
+                 return CompletionHandlerCall.CONTINUE;
+             }
+ 
+--- a/test/org/apache/coyote/http2/TestHttp2Section_4_2.java
++++ b/test/org/apache/coyote/http2/TestHttp2Section_4_2.java
+@@ -79,6 +79,38 @@
+ 
+ 
+     @Test
++    public void testOversizedFrameWhereSettingsExpected() throws Exception {
++        enableHttp2();
++        configureAndStartWebApplication();
++        openClientConnection();
++        doHttpUpgrade();
++
++        // Server settings
++        parser.readFrame();
++        output.clearTrace();
++
++        // Client preface followed by an oversized frame of the wrong type (PING rather than the expected SETTINGS).
++        // The more serious frame size error must take priority over the unexpected type stream error.
++        os.write(Http2Parser.CLIENT_PREFACE_START);
++        byte[] ping = new byte[109];
++        // Length
++        ByteUtil.setThreeBytes(ping, 0, 100);
++        // Type
++        ping[3] = FrameType.PING.getIdByte();
++        // No flags
++        // Stream 0
++        // Empty payload
++        os.write(ping);
++        os.flush();
++
++        parser.readFrame();
++        String trace = output.getTrace();
++        Assert.assertTrue(trace, trace.startsWith("0-Goaway-["));
++        Assert.assertTrue(trace, trace.contains("]-[" + Http2Error.FRAME_SIZE_ERROR.getCode() + "]-["));
++    }
++
++
++    @Test
+     public void testFrameTypeLimitsTooSmall() throws Exception {
+         // HTTP2 upgrade
+         http2Connect();
