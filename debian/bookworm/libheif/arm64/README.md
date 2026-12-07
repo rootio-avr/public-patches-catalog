@@ -1,11 +1,10 @@
-# libheif : 1.15.1-1+deb12u3.aikido.19
+# libheif : 1.15.1-1+deb12u3.aikido.20
 
-This patch is based on libheif version 1.15.1-1+deb12u3.aikido.19, which is available at:
+This patch is based on libheif version 1.15.1-1+deb12u3.aikido.20, which is available at:
 https://sources.debian.org/src/libheif/1.15.1-1+deb12u3/
 
 ## Affected CVEs:
 - CVE-2023-49463
-- CVE-2025-68431
 
 ## How to Apply:
 1. Obtain the source package: `apt source libheif`
