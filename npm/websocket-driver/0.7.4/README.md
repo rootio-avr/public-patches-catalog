@@ -5,6 +5,11 @@ unknown
 
 ## Affected CVEs:
 - CVE-2026-54466
+- CVE-2026-140001
+- CVE-2026-140002
+- CVE-2026-140003
+- CVE-2026-140004
+- CVE-2026-140005
 
 ## How to Apply:
 1. Clone or download the source code for websocket-driver
