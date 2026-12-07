@@ -4,17 +4,18 @@ This patch is based on org.apache.tomcat:tomcat version 11.0.22, which is availa
 unknown
 
 ## Affected CVEs:
-- CVE-2026-65182
-- CVE-2026-65905
-- CVE-2026-68525
-- AIKIDO-2026-915093
-- AIKIDO-2026-388833
-- AIKIDO-2026-116174
-- CVE-2026-53404
-- CVE-2026-55276
-- AIKIDO-2026-988180
-- CVE-2026-65637
-- AIKIDO-2026-143672
+- CVE-2026-76183
+- CVE-2026-87022
+- CVE-2026-101356
+- CVE-2026-116830
+- CVE-2026-86248
+- CVE-2026-78383
+- CVE-2026-86350
+- CVE-2026-78437
+- CVE-2026-59084
+- CVE-2026-103119
+- CVE-2026-117517
+- CVE-2026-75973
 
 ## How to Apply:
 1. Clone or download the source code for org.apache.tomcat:tomcat
