@@ -1,6 +1,6 @@
-# nginx : 1.20.2-r20078
+# nginx : 1.20.2-r20079
 
-This patch is based on nginx version 1.20.2-r20078, which is available at:
+This patch is based on nginx version 1.20.2-r20079, which is available at:
 unknown
 
 ## Affected CVEs:
