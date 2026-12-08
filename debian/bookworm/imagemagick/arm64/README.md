@@ -1,6 +1,6 @@
-# imagemagick : 8:6.9.11.60+dfsg-1.6+deb12u16.aikido.65
+# imagemagick : 8:6.9.11.60+dfsg-1.6+deb12u16.aikido.66
 
-This patch is based on imagemagick version 8:6.9.11.60+dfsg-1.6+deb12u16.aikido.65, which is available at:
+This patch is based on imagemagick version 8:6.9.11.60+dfsg-1.6+deb12u16.aikido.66, which is available at:
 https://sources.debian.org/src/imagemagick/8:6.9.11.60+dfsg-1.6+deb12u16/
 
 ## Affected CVEs:
@@ -8,6 +8,7 @@ https://sources.debian.org/src/imagemagick/8:6.9.11.60+dfsg-1.6+deb12u16/
 - CVE-2026-119123
 - CVE-2026-66011
 - CVE-2026-140370
+- CVE-2026-140374
 
 ## How to Apply:
 1. Obtain the source package: `apt source imagemagick`
