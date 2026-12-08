@@ -6,6 +6,12 @@ unknown
 ## Affected CVEs:
 - CVE-2026-2332
 - CVE-2026-10050
+- CVE-2026-77711
+- CVE-2026-19203
+- CVE-2026-95533
+- CVE-2026-76184
+- CVE-2026-12611
+- CVE-2026-5795
 
 ## How to Apply:
 1. Clone or download the source code for org.eclipse.jetty:jetty-project
