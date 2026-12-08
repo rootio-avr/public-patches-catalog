@@ -5,6 +5,7 @@ unknown
 
 ## Affected CVEs:
 - CVE-2022-37620
+- CVE-2026-140010
 
 ## How to Apply:
 1. Clone or download the source code for html-minifier
