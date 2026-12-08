@@ -73,3 +73,220 @@
 +  var firstSlash = v.indexOf('/')
 +  return [v.slice(0, firstSlash), v.slice(firstSlash)]
  }
+
+--- a/lib/index.js
++++ b/lib/index.js
+@@ -36,7 +36,7 @@
+ 
+   // https://github.com/chimurai/http-proxy-middleware/issues/19
+   // expose function to upgrade externally
+-  middleware.upgrade = wsUpgradeDebounced
++  middleware.upgrade = guardedUpgrade
+ 
+   return middleware
+ 
+@@ -58,19 +58,80 @@
+     // subscribe once; don't subscribe on every request...
+     // https://github.com/chimurai/http-proxy-middleware/issues/113
+     if (!wsInitialized) {
+-      server.on('upgrade', wsUpgradeDebounced)
++      server.on('upgrade', guardedUpgrade)
+       wsInitialized = true
+     }
+   }
+ 
+-  function handleUpgrade(req, socket, head) {
++  /**
++   * Entry point for every 'upgrade' event.
++   * The error guard must be attached synchronously: handleUpgrade is debounced
++   * (deferred), and an unhandled 'error' event on the raw socket (e.g. ECONNRESET)
++   * would otherwise crash the process.
++   */
++  function guardedUpgrade(req, socket, head) {
++    var handOverSocketGuard = guardUpgradeSocket(socket)
++    wsUpgradeDebounced(req, socket, head, handOverSocketGuard)
++  }
++
++  /**
++   * Keep an 'error' listener on the raw upgrade socket until the socket closes.
++   * Node's http server removes its own socket error listener before it emits
++   * 'upgrade', and http-proxy@1.x only adds one to the client socket once the
++   * target has accepted the upgrade. An error in between (e.g. ECONNRESET)
++   * would be an unhandled 'error' event and crash the process.
++   * @param  {net.Socket} socket
++   * @return {Function} call after the socket is handed over to http-proxy;
++   *                    from then on errors are only logged on debug level.
++   */
++  function guardUpgradeSocket(socket) {
++    var handedOver = false
++
++    function onSocketError(err) {
++      if (handedOver) {
++        logger.debug('[HPM] WebSocket client socket error: %s', err.code || err)
++      } else {
++        logger.error(err)
++      }
++    }
++
++    function release() {
++      socket.removeListener('error', onSocketError)
++      socket.removeListener('close', release)
++    }
++
++    socket.on('error', onSocketError)
++    socket.once('close', release)
++
++    return function handOver() {
++      handedOver = true
++    }
++  }
++
++  function handleUpgrade(req, socket, head, handOverSocketGuard) {
+     // set to initialized when used externally
+     wsInitialized = true
+ 
+-    if (shouldProxy(config.context, req)) {
++    // leave unmatched sockets available for other 'upgrade' listeners;
++    // the guard is released when the socket closes.
++    if (!shouldProxy(config.context, req)) {
++      return
++    }
++
++    try {
+       var activeProxyOptions = prepareProxyRequest(req)
+-      proxy.ws(req, socket, head, activeProxyOptions)
+       logger.info('[HPM] Upgrading to WebSocket')
++      proxy.ws(req, socket, head, activeProxyOptions)
++
++      // http-proxy does not handle errors of the client socket until the target
++      // answers, so the guard stays attached until the socket closes.
++      if (handOverSocketGuard) {
++        handOverSocketGuard()
++      }
++    } catch (err) {
++      proxy.emit('error', err, req, socket)
++      // upgrade requests have no response to finish; close the socket after a proxy error.
++      socket.destroy()
+     }
+   }
+ 
+--- a/test/e2e/websocket.spec.js
++++ b/test/e2e/websocket.spec.js
+@@ -1,6 +1,7 @@
+ var utils = require('./_utils')
+ var expect = require('chai').expect
+ var http = require('http')
++var net = require('net')
+ var WebSocket = require('ws')
+ var WebSocketServer = require('ws').Server
+ 
+@@ -144,6 +145,109 @@
+     })
+   })
+ 
++  describe('socket error handling on upgrade', function() {
++    var logger = require('../../lib/logger').getInstance()
++    var logged
++
++    function createMiddleware(options) {
++      return proxyMiddleware('/ws', {
++        target: 'http://localhost:8000',
++        ws: true,
++        onProxyReqWs: options && options.onProxyReqWs,
++        logLevel: 'info',
++        // lib/logger holds on to the original console.error, replacing
++        // console.error in a test has no effect. Capture with a provider instead.
++        logProvider: function(provider) {
++          return {
++            log: provider.log,
++            debug: provider.debug,
++            info: provider.info,
++            warn: provider.warn,
++            error: function(msg) {
++              logged.push(String(msg))
++            }
++          }
++        }
++      })
++    }
++
++    beforeEach(function() {
++      logged = []
++    })
++
++    afterEach(function() {
++      // hand the default provider back to the shared logger
++      logger.setProvider(function(provider) {
++        return provider
++      })
++    })
++
++    it('should not throw on socket error for unmatched upgrade request', function() {
++      var middleware = createMiddleware()
++      var req = { url: '/', headers: {} }
++      var socket = new net.Socket()
++
++      middleware.upgrade(req, socket, Buffer.alloc(0))
++
++      expect(function() {
++        socket.emit('error', new Error('connection reset'))
++      }).to.not.throw()
++      expect(logged.join('\n')).to.contain('connection reset')
++      expect(socket.destroyed).to.equal(false)
++      socket.destroy()
++    })
++
++    it('should guard the socket synchronously, before the debounced handler runs', function() {
++      var middleware = createMiddleware()
++      var req = { url: '/ws', headers: {} }
++      var socket = new net.Socket()
++
++      middleware.upgrade(req, socket, Buffer.alloc(0))
++
++      expect(socket.listenerCount('error')).to.equal(1)
++      expect(function() {
++        socket.emit('error', new Error('connection reset'))
++      }).to.not.throw()
++      socket.destroy()
++    })
++
++    it('should keep guarding the socket after it is handed over to http-proxy', function(done) {
++      var socket = new net.Socket()
++      var middleware = createMiddleware({
++        // called synchronously from proxy.ws(); continue as soon as the upgrade
++        // handler returned, before the target had a chance to answer.
++        onProxyReqWs: function() {
++          process.nextTick(function() {
++            try {
++              // http-proxy@1.x adds its own error listener to the client socket
++              // not before the target accepted the upgrade.
++              expect(socket.listenerCount('error')).to.be.at.least(1)
++              expect(function() {
++                socket.emit('error', new Error('connection reset'))
++              }).to.not.throw()
++              done()
++            } catch (err) {
++              done(err)
++            } finally {
++              socket.destroy()
++            }
++          })
++        }
++      })
++      var req = {
++        url: '/ws',
++        method: 'GET',
++        headers: {
++          host: 'localhost:3000',
++          connection: 'Upgrade',
++          upgrade: 'websocket'
++        }
++      }
++
++      middleware.upgrade(req, socket, Buffer.alloc(0))
++    })
++  })
++
+   afterEach(function() {
+     proxyServer.close()
+     wss.close()

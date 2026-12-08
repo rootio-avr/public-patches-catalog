@@ -6,6 +6,7 @@ unknown
 ## Affected CVEs:
 - CVE-2024-21536
 - CVE-2026-55602
+- CVE-2026-140102
 
 ## How to Apply:
 1. Clone or download the source code for http-proxy-middleware
