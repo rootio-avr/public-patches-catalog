@@ -10,6 +10,7 @@ unknown
 - CVE-2026-50628
 - CVE-2026-50631
 - CVE-2026-50645
+- CVE-2026-73179
 - CVE-2026-61466
 - CVE-2026-44417
 - CVE-2026-57817
@@ -28,6 +29,9 @@ unknown
 - CVE-2026-54225
 - CVE-2026-63687
 - CVE-2026-78384
+- CVE-2026-57819
+- CVE-2026-65432
+- CVE-2026-71575
 
 ## How to Apply:
 1. Clone or download the source code for org.apache.cxf:cxf
