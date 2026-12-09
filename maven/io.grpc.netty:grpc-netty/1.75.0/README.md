@@ -5,6 +5,8 @@ unknown
 
 ## Affected CVEs:
 - CVE-2026-42585
+- CVE-2026-50010
+- CVE-2026-45416
 
 ## How to Apply:
 1. Clone or download the source code for io.grpc.netty:grpc-netty
