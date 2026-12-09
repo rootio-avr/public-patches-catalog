@@ -1,7 +1,7 @@
-# glibc : 2.35-0ubuntu3.18.aikido.6
+# glibc : 2.35-0ubuntu3.19.aikido.7
 
-This patch is based on glibc version 2.35-0ubuntu3.18.aikido.6, which is available at:
-https://sources.debian.org/src/glibc/2.35-0ubuntu3.18/
+This patch is based on glibc version 2.35-0ubuntu3.19.aikido.7, which is available at:
+https://sources.debian.org/src/glibc/2.35-0ubuntu3.19/
 
 ## Affected CVEs:
 - CVE-2026-4437
