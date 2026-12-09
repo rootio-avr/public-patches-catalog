@@ -1,11 +1,13 @@
-# gcc-12 : 12.2.0-14+deb12u1.aikido.4
+# gcc-12 : 12.2.0-14+deb12u1.aikido.5
 
-This patch is based on gcc-12 version 12.2.0-14+deb12u1.aikido.4, which is available at:
+This patch is based on gcc-12 version 12.2.0-14+deb12u1.aikido.5, which is available at:
 https://sources.debian.org/src/gcc-12/12.2.0-14+deb12u1/
 
 ## Affected CVEs:
 - CVE-2026-102010
 - CVE-2026-95619
+- CVE-2026-114690
+- CVE-2026-114691
 
 ## How to Apply:
 1. Obtain the source package: `apt source gcc-12`
