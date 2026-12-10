@@ -6,6 +6,7 @@ unknown
 ## Affected CVEs:
 - CVE-2026-34478
 - CVE-2026-34480
+- CVE-2026-34481
 
 ## How to Apply:
 1. Clone or download the source code for org.apache.logging.log4j:log4j
