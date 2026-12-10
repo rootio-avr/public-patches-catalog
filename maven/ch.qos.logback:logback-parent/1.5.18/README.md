@@ -5,6 +5,7 @@ unknown
 
 ## Affected CVEs:
 - CVE-2025-11226
+- CVE-2026-1225
 
 ## How to Apply:
 1. Clone or download the source code for ch.qos.logback:logback-parent
