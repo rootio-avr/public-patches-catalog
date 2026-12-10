@@ -4,6 +4,7 @@ This patch is based on golang.org/x/crypto version v0.49.0, which is available a
 unknown
 
 ## Affected CVEs:
+- FIPS-VARIANT
 - CVE-2026-39827
 - CVE-2026-39828
 - CVE-2026-39829
