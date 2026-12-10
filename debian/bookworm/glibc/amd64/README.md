@@ -1,7 +1,7 @@
-# glibc : 2.36-9+deb12u14.aikido.25
+# glibc : 2.36-9+deb12u15.aikido.26
 
-This patch is based on glibc version 2.36-9+deb12u14.aikido.25, which is available at:
-https://sources.debian.org/src/glibc/2.36-9+deb12u14/
+This patch is based on glibc version 2.36-9+deb12u15.aikido.26, which is available at:
+https://sources.debian.org/src/glibc/2.36-9+deb12u15/
 
 ## Affected CVEs:
 - CVE-2018-20796
