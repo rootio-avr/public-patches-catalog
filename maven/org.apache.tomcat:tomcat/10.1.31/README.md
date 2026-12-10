@@ -51,6 +51,11 @@ unknown
 - CVE-2026-116830
 - CVE-2026-116561
 - CVE-2026-118028
+- CVE-2026-87022
+- CVE-2026-79677
+- CVE-2026-77791
+- CVE-2026-76183
+- CVE-2026-116600
 
 ## How to Apply:
 1. Clone or download the source code for org.apache.tomcat:tomcat
