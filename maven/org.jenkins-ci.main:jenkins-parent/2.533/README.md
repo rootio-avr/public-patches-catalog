@@ -6,6 +6,7 @@ unknown
 ## Affected CVEs:
 - CVE-2026-27099
 - CVE-2025-67635
+- CVE-2026-27100
 
 ## How to Apply:
 1. Clone or download the source code for org.jenkins-ci.main:jenkins-parent
