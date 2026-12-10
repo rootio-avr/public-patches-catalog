@@ -13,6 +13,9 @@ unknown
 - CVE-2026-59898
 - CVE-2026-42579
 - CVE-2026-44893
+- CVE-2026-62380
+- CVE-2025-58057
+- CVE-2026-45416
 
 ## How to Apply:
 1. Clone or download the source code for io.projectreactor.netty:reactor-netty
