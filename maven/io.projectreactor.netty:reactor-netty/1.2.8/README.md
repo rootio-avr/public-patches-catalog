@@ -6,6 +6,13 @@ unknown
 ## Affected CVEs:
 - CVE-2026-42581
 - CVE-2026-59901
+- CVE-2026-42585
+- CVE-2026-33870
+- CVE-2026-50010
+- CVE-2026-73508
+- CVE-2026-59898
+- CVE-2026-42579
+- CVE-2026-44893
 
 ## How to Apply:
 1. Clone or download the source code for io.projectreactor.netty:reactor-netty
