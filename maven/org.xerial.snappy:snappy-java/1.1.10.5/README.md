@@ -6,6 +6,8 @@ unknown
 ## Affected CVEs:
 - CVE-2026-93451
 - CVE-2026-108106
+- CVE-2026-93452
+- CVE-2026-90559
 
 ## How to Apply:
 1. Clone or download the source code for org.xerial.snappy:snappy-java
