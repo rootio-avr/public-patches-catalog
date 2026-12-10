@@ -1,14 +1,12 @@
-# imagemagick : 8:7.1.1.43+dfsg1-1+deb13u14.aikido.51
+# imagemagick : 8:7.1.1.43+dfsg1-1+deb13u15.aikido.52
 
-This patch is based on imagemagick version 8:7.1.1.43+dfsg1-1+deb13u14.aikido.51, which is available at:
-https://sources.debian.org/src/imagemagick/8:7.1.1.43+dfsg1-1+deb13u14/
+This patch is based on imagemagick version 8:7.1.1.43+dfsg1-1+deb13u15.aikido.52, which is available at:
+https://sources.debian.org/src/imagemagick/8:7.1.1.43+dfsg1-1+deb13u15/
 
 ## Affected CVEs:
 - CVE-2018-15607
 - CVE-2023-34152
 - CVE-2025-55160
-- CVE-2026-119123
-- CVE-2026-123273
 - CVE-2026-66011
 - CVE-2026-140370
 - CVE-2026-140374
