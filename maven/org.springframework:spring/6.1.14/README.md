@@ -9,6 +9,18 @@ unknown
 - CVE-2026-47884
 - CVE-2025-41249
 - CVE-2026-41850
+- CVE-2026-59283
+- CVE-2026-41838
+- CVE-2026-41848
+- CVE-2026-41855
+- CVE-2026-47891
+- CVE-2026-47886
+- CVE-2026-41851
+- CVE-2026-47888
+- CVE-2026-47893
+- CVE-2026-59282
+- CVE-2026-59313
+- CVE-2026-47885
 
 ## How to Apply:
 1. Clone or download the source code for org.springframework:spring
