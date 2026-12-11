@@ -6,6 +6,12 @@ unknown
 ## Affected CVEs:
 - CVE-2026-42198
 - CVE-2026-54291
+- CVE-2026-134845
+- CVE-2026-134842
+- CVE-2026-134841
+- CVE-2026-134843
+- CVE-2026-134844
+- CVE-2026-134848
 
 ## How to Apply:
 1. Clone or download the source code for org.postgresql:postgresql
