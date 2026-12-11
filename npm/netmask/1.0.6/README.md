@@ -5,6 +5,7 @@ unknown
 
 ## Affected CVEs:
 - CVE-2021-28918
+- CVE-2021-29418
 
 ## How to Apply:
 1. Clone or download the source code for netmask
