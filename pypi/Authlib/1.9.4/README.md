@@ -9,6 +9,11 @@ unknown
 - AIKIDO-2026-541032
 - AIKIDO-2026-161283
 - AIKIDO-2026-228296
+- GHSA-8cj9-p42v-64gg
+- GHSA-vg67-6p2g-mfhc
+- GHSA-7j7q-pr24-2r3f
+- GHSA-f7j6-p4qx-gq99
+- GHSA-j9px-qhmf-w8c3
 
 ## How to Apply:
 1. Clone or download the source code for Authlib
