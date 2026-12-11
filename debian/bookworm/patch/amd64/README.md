@@ -1,6 +1,6 @@
-# patch : 2.7.6-7+deb12u1.aikido.8
+# patch : 2.7.6-7+deb12u1.aikido.9
 
-This patch is based on patch version 2.7.6-7+deb12u1.aikido.8, which is available at:
+This patch is based on patch version 2.7.6-7+deb12u1.aikido.9, which is available at:
 https://sources.debian.org/src/patch/2.7.6-7+deb12u1/
 
 ## Affected CVEs:
