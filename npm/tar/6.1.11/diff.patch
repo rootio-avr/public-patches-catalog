@@ -911,6 +911,29 @@ not included in the npm-published tarball's "files" field ("index.js",
 
      map.set(file, ret)
      return ret
+--- a/lib/extract.js
++++ b/lib/extract.js
+@@ -45,11 +45,18 @@ const filesFilter = (opt, files) => {
+   const map = new Map(files.map(f => [stripSlash(f), true]))
+   const filter = opt.filter
+ 
+-  const mapHas = (file, r) => {
++  // limit recursion to 100 levels to prevent unbounded recursion
++  // on maliciously deep paths (CVE-2026-73566)
++  const MAX = 100
++  const mapHas = (file, r, depth = 0) => {
++    if (depth >= MAX) {
++      map.set(file, false)
++      return false
++    }
+     const root = r || path.parse(file).root || '.'
+     const ret = file === root ? false
+       : map.has(file) ? map.get(file)
+-      : mapHas(path.dirname(file), root)
++      : mapHas(path.dirname(file), root, depth + 1)
+ 
+     map.set(file, ret)
+     return ret
 --- /dev/null
 +++ b/test/cve-2026-73566.test.js
 @@ -0,0 +1,33 @@
@@ -945,5 +968,1517 @@ not included in the npm-published tarball's "files" field ("index.js",
 +  const parser = list(['wanted.txt'])
 +  t.equal(parser.filter('wanted.txt', {}), true, 'listed file matches')
 +  t.equal(parser.filter('other.txt', {}), false, 'unlisted file does not match')
++  t.end()
++})
+
+--- a/lib/unpack.js
++++ b/lib/unpack.js
+@@ -51,6 +51,8 @@
+ const platform = process.env.TESTING_TAR_FAKE_PLATFORM || process.platform
+ const isWindows = platform === 'win32'
+ const DEFAULT_MAX_DEPTH = 1024
++// Longer than any path that a supported platform can create.
++const MAX_PATH_LENGTH = 32768
+ 
+ // Unlinks on Windows are not atomic.
+ //
+@@ -317,6 +319,32 @@
+         maxDepth: this.maxDepth,
+       })
+       return false
++    }
++
++    // The path reservation system does work for each parent
++    // directory of the path and of the linkpath.
++    const linkpath = entry.linkpath
++    if (linkpath && isFinite(this.maxDepth) &&
++        normPath(linkpath).split('/').length > this.maxDepth) {
++      this.warn('TAR_ENTRY_ERROR', 'linkpath excessively deep', {
++        entry,
++        path: p,
++        linkpath,
++        maxDepth: this.maxDepth,
++      })
++      return false
++    }
++    for (const field of ['path', 'linkpath']) {
++      const length = String(entry[field] || '').length
++      if (length > MAX_PATH_LENGTH) {
++        this.warn('TAR_ENTRY_ERROR', `${field} excessively long`, {
++          entry,
++          path: p,
++          length,
++          maxLength: MAX_PATH_LENGTH,
++        })
++        return false
++      }
+     }
+ 
+     if (!this.preservePaths && entry.type === 'Link' && entry.linkpath) {
+--- a/lib/path-reservations.js
++++ b/lib/path-reservations.js
+@@ -103,6 +103,7 @@
+         q[0].delete(fn)
+     })
+     running.delete(fn)
++    reservations.delete(fn)
+ 
+     next.forEach(fn => run(fn))
+     return true
+@@ -115,14 +116,19 @@
+     // disk, without asking the kernel for a shortname.
+     // So, we just pretend that every path matches every other path here,
+     // effectively removing all parallelization on windows.
+-    paths = isWindows ? ['win32 parallelization disabled'] : paths.map(p => {
+-      // don't need normPath, because we skip this entirely for windows
+-      return normalize(stripSlashes(join(p)))
+-    })
++    paths = isWindows ? ['win32 parallelization disabled'] : [...new Set(
++      paths.map(p => {
++        // don't need normPath, because we skip this entirely for windows
++        return normalize(stripSlashes(join(p)))
++      })
++    )]
+ 
+     const dirs = new Set(
+       paths.map(path => getDirs(path)).reduce((a, b) => a.concat(b))
+     )
++    // A direct reservation on a path is exclusive, so it also covers
++    // the use of that path as a parent directory of another path.
++    paths.forEach(p => dirs.delete(p))
+     reservations.set(fn, {dirs, paths})
+     paths.forEach(path => {
+       const q = queues.get(path)
+--- /dev/null
++++ b/test/cve-2026-140230.test.js
+@@ -0,0 +1,87 @@
++'use strict'
++// Regression test for CVE-2026-140230 (GHSA-xm6h-2993-3ch9):
++// maxDepth was enforced on entry.path but not entry.linkpath, so a short
++// path with a very deep linkpath made PathReservations compute (and hold)
++// quadratic amounts of parent-directory strings -> heap exhaustion.
++const t = require('tap')
++const fs = require('fs')
++const path = require('path')
++const Pax = require('../lib/pax.js')
++const Header = require('../lib/header.js')
++const Unpack = require('../lib/unpack.js')
++const makeReservations = require('../lib/path-reservations.js')
++
++const blocks = (...chunks) => Buffer.concat(chunks)
++
++const linkEntry = (type, p, linkpath) => blocks(
++  new Pax({ path: 'PaxHeader/' + p, linkpath }).encode(),
++  (() => {
++    const b = Buffer.alloc(512)
++    new Header({ path: p, type, size: 0, linkpath: 'x' }).encode(b, 0)
++    return b
++  })(),
++  Buffer.alloc(1024)
++)
++
++const extract = (t, data, opt) => {
++  const dir = t.testdir({})
++  const warnings = []
++  const un = new Unpack(Object.assign({
++    cwd: dir,
++    onwarn: (code, msg, data) => warnings.push([code, msg, data]),
++  }, opt))
++  return new Promise(res => {
++    un.on('close', () => res({ dir, warnings }))
++    un.end(data)
++  })
++}
++
++for (const type of ['SymbolicLink', 'Link']) {
++  t.test(`deep linkpath is rejected (${type})`, async t => {
++    const deep = new Array(5000).fill('a').join('/')
++    const { dir, warnings } = await extract(t, linkEntry(type, 'link', deep))
++    t.equal(warnings.length, 1, 'one warning')
++    t.equal(warnings[0][0], 'TAR_ENTRY_ERROR')
++    t.match(warnings[0][1], /linkpath excessively deep/)
++    t.throws(() => fs.lstatSync(path.join(dir, 'link')), 'link not created')
++  })
++
++  t.test(`deep linkpath allowed when maxDepth is Infinity (${type})`, async t => {
++    const deep = new Array(1500).fill('a').join('/')
++    const { warnings } = await extract(t, linkEntry(type, 'link', deep), {
++      maxDepth: Infinity,
++      preservePaths: true,
++    })
++    t.notOk(warnings.some(w => /excessively deep/.test(w[1])), 'no depth warning')
++  })
++}
++
++t.test('excessively long path / linkpath is rejected', async t => {
++  const long = new Array(40000).fill('a').join('')
++  const { warnings } = await extract(t, linkEntry('SymbolicLink', 'link', long), {
++    maxDepth: Infinity,
++  })
++  t.equal(warnings.length, 1)
++  t.match(warnings[0][1], /linkpath excessively long/)
++})
++
++t.test('reserve dedupes paths and drops direct paths from dirs', t => {
++  const { reserve } = makeReservations()
++  let ran = 0
++  const calls = []
++  // the same path twice, and a path that is also the parent of another
++  const first = done => {
++    ran++
++    calls.push('first')
++    done()
++  }
++  t.equal(reserve(['a/b/c', 'a/b/c', 'a/b'], first), true, 'ran immediately')
++  t.equal(ran, 1)
++  const second = done => {
++    calls.push('second')
++    done()
++  }
++  t.equal(reserve(['a/b/c'], second), true, 'queue is clear after done()')
++  t.same(calls, ['first', 'second'])
++  t.end()
++})
+
+--- a/lib/header.js
++++ b/lib/header.js
+@@ -72,10 +72,11 @@
+     // if we have extended or global extended headers, apply them now
+     // See https://github.com/npm/node-tar/pull/187
+     // Never slurp pending extended-header fields onto an intermediary
+-    // extension/meta header.
++    // extension/meta header.  Apply global before local, so that local
++    // values win.
+     if (isNormalFS) {
+-      this[SLURP](ex)
+       this[SLURP](gex, true)
++      this[SLURP](ex)
+     }
+ 
+     // old tar versions marked dirs as a file with a trailing /
+@@ -129,7 +130,7 @@
+       // a global extended header, because that's weird.
+       if (ex[k] !== null && ex[k] !== undefined &&
+           !(k === 'size' && Number(ex[k]) < 0) &&
+-          !(global && k === 'path'))
++          !(global && (k === 'path' || k === 'linkpath')))
+         this[k] = ex[k]
+     }
+   }
+@@ -252,7 +253,7 @@
+ }
+ 
+ const decString = (buf, off, size) =>
+-  buf.slice(off, off + size).toString('utf8').replace(/\0.*/, '')
++  buf.slice(off, off + size).toString('utf8').replace(/\0.*/s, '')
+ 
+ const decDate = (buf, off, size) =>
+   numToDate(decNumber(buf, off, size))
+--- a/lib/pax.js
++++ b/lib/pax.js
+@@ -109,24 +109,35 @@
+ 
+ Pax.parse = (string, ex, g) => new Pax(merge(parseKV(string), ex), g)
+ 
++const SIMPLE_NUMBER = /^\d+$/
++
+ const merge = (a, b) =>
+   b ? Object.keys(a).reduce((s, k) => (s[k] = a[k], s), b) : a
+ 
+-const parseKV = string =>
+-  string
+-    .replace(/\n$/, '')
+-    .split('\n')
+-    .reduce(parseKVLine, Object.create(null))
++// Each record is "<len> <key>=<value>\n". <len> is the byte length of
++// the whole record. A value can contain a newline, so use the length
++// to find the end of the record. Stop at the first malformed record.
++const parseKV = string => {
++  const set = Object.create(null)
++  const buf = Buffer.from(string)
++  let pos = 0
++  while (pos < buf.length) {
++    let sp = pos
++    while (sp < buf.length && buf[sp] >= 0x30 && buf[sp] <= 0x39)
++      sp++
++    if (sp === pos || buf[sp] !== 0x20)
++      break
++    const n = Number(buf.toString('ascii', pos, sp))
++    const end = pos + n
++    if (end <= sp + 1 || end > buf.length || buf[end - 1] !== 0x0a)
++      break
++    parseKVLine(set, buf.toString('utf8', sp + 1, end - 1))
++    pos = end
++  }
++  return set
++}
+ 
+ const parseKVLine = (set, line) => {
+-  const n = parseInt(line, 10)
+-
+-  // XXX Values with \n in them will fail this.
+-  // Refactor to not be a naive line-by-line parse.
+-  if (n !== Buffer.byteLength(line) + 1)
+-    return set
+-
+-  line = line.substr((n + ' ').length)
+   const kv = line.split('=')
+   const r = kv.shift()
+   if (!r)
+@@ -134,7 +145,7 @@
+ 
+   const k = r.replace(/^SCHILY\.(dev|ino|nlink)/, '$1')
+ 
+-  const v = kv.join('=').replace(/\0.*/, '')
++  const v = kv.join('=').replace(/\0.*/s, '')
+   // Parse values according to an allow-list of known PAX field types, so
+   // that all-digit path/linkpath values (and other string fields) are no
+   // longer coerced into JS numbers.
+@@ -150,23 +161,29 @@
+       break
+     case 'atime':
+     case 'mtime':
+-    case 'ctime':
+-      set[k] = new Date(Number(v) * 1000)
++    case 'ctime': {
++      const d = new Date(Number(v) * 1000)
++      if (!isNaN(d.getTime()))
++        set[k] = d
+       break
++    }
++    case 'size':
+     case 'gid':
+     case 'uid':
+     case 'dev':
+     case 'ino':
+     case 'nlink':
+-    case 'mode':
+-      set[k] = +v
++    case 'mode': {
++      // value must be a string of decimal digits (this also refuses a
++      // negative size, GHSA-8x88-c5mf-7j5w) and a safe integer
++      if (!SIMPLE_NUMBER.test(v.trim()))
++        break
++      const s = +v
++      if (!Number.isSafeInteger(s))
++        break
++      set[k] = s
+       break
+-    case 'size':
+-      // refuse a negative size, which can be used to smuggle content past
+-      // the parser and desync the stream (GHSA-8x88-c5mf-7j5w)
+-      if (Number(v) >= 0)
+-        set[k] = +v
+-      break
++    }
+   }
+   return set
+ }
+--- a/lib/parse.js
++++ b/lib/parse.js
+@@ -152,6 +152,10 @@
+         this[EMIT]('nullBlock')
+       }
+     } else {
++      if (this[SAW_NULL_BLOCK] && header.cksumValid) {
++        // Other tar programs stop reading at a lone null block.
++        this.warn('TAR_BAD_ARCHIVE', 'entry after a lone null block', {header})
++      }
+       this[SAW_NULL_BLOCK] = false
+       if (!header.cksumValid)
+         this.warn('TAR_ENTRY_INVALID', 'checksum failure', {header})
+@@ -312,12 +316,14 @@
+       case 'NextFileHasLongPath':
+       case 'OldGnuLongPath':
+         this[EX] = this[EX] || Object.create(null)
+-        this[EX].path = this[META].replace(/\0.*/, '')
++        if (this[EX].path === null || this[EX].path === undefined)
++          this[EX].path = this[META].replace(/\0.*/s, '')
+         break
+ 
+       case 'NextFileHasLongLinkpath':
+         this[EX] = this[EX] || Object.create(null)
+-        this[EX].linkpath = this[META].replace(/\0.*/, '')
++        if (this[EX].linkpath === null || this[EX].linkpath === undefined)
++          this[EX].linkpath = this[META].replace(/\0.*/s, '')
+         break
+ 
+       /* istanbul ignore next */
+--- a/lib/read-entry.js
++++ b/lib/read-entry.js
+@@ -63,10 +63,14 @@
+     this.uname = header.uname
+     this.gname = header.gname
+ 
+-    if (ex)
+-      this[SLURP](ex)
+-    if (gex)
+-      this[SLURP](gex, true)
++    // Pending extended headers describe the next file entry, not a
++    // meta entry. Apply global first, so that local values win.
++    if (!this.meta) {
++      if (gex)
++        this[SLURP](gex, true)
++      if (ex)
++        this[SLURP](ex)
++    }
+   }
+ 
+   write (data) {
+@@ -92,8 +96,10 @@
+     for (const k in ex) {
+       // we slurp in everything except for the path attribute in
+       // a global extended header, because that's weird.
++      // The Header already resolved size. It sets the body length.
+       if (ex[k] !== null && ex[k] !== undefined &&
+-          !(global && k === 'path'))
++          k !== 'size' && k !== 'global' &&
++          !(global && (k === 'path' || k === 'linkpath')))
+         this[k] = k === 'path' || k === 'linkpath' ? normPath(ex[k]) : ex[k]
+     }
+   }
+--- /dev/null
++++ b/test/cve-2026-140236.test.js
+@@ -0,0 +1,135 @@
++'use strict'
++// Regression test for CVE-2026-140236: node-tar parsed archives differently
++// from other tar programs (PAX records split on newlines, PAX size applied to
++// meta entries, global PAX applied after local, global linkpath applied, lone
++// null blocks ignored), allowing entries to be hidden from scanners.
++const t = require('tap')
++const Pax = require('../lib/pax.js')
++const Header = require('../lib/header.js')
++const ReadEntry = require('../lib/read-entry.js')
++const Parser = require('../lib/parse.js')
++const makeTar = require('./make-tar.js')
++
++const rec = (k, v) => {
++  const body = ` ${k}=${v}\n`
++  let len = Buffer.byteLength(body) + 1
++  if (String(len).length + Buffer.byteLength(body) !== len)
++    len = String(len + 1).length + Buffer.byteLength(body)
++  return len + body
++}
++
++t.test('pax records are split by length, not by newline', t => {
++  const p = Pax.parse(
++    rec('comment', 'line1\nline2\n9 path=evil') + rec('path', 'real'),
++    null,
++    false
++  )
++  t.equal(p.path, 'real')
++  t.equal(p.comment, 'line1\nline2\n9 path=evil')
++  t.end()
++})
++
++t.test('pax parsing stops at the first malformed record', t => {
++  const p = Pax.parse(rec('uid', '1') + '99 gid=2\n' + rec('path', 'x'), null, false)
++  t.equal(p.uid, 1)
++  t.equal(p.gid, null)
++  t.equal(p.path, null)
++  t.end()
++})
++
++t.test('pax numeric fields must be plain decimal digits', t => {
++  const p = Pax.parse(
++    rec('size', '0x10') + rec('uid', '-1') + rec('gid', '1e3') + rec('mode', '12'),
++    null,
++    false
++  )
++  t.equal(p.size, null)
++  t.equal(p.uid, null)
++  t.equal(p.gid, null)
++  t.equal(p.mode, 12)
++  t.equal(Pax.parse(rec('size', '4096'), null, false).size, 4096)
++  t.equal(Pax.parse(rec('mtime', 'junk'), null, false).mtime, null)
++  t.end()
++})
++
++t.test('NUL stripping in pax values spans newlines', t => {
++  const p = Pax.parse(rec('path', 'ab\0c\nd'), null, false)
++  t.equal(p.path, 'ab')
++  t.end()
++})
++
++t.test('header: local extended values override global ones', t => {
++  const h = new Header({ path: 'a.txt', type: 'File', size: 5, uid: 9 })
++  h.encode()
++  const d = new Header(h.block, 0,
++    { uid: 1, path: 'local.txt' },
++    { uid: 2, path: 'global.txt', linkpath: 'global-link', gid: 3 })
++  t.equal(d.uid, 1, 'local wins over global')
++  t.equal(d.path, 'local.txt')
++  t.equal(d.gid, 3, 'global applies when no local value')
++  t.not(d.linkpath, 'global-link', 'global linkpath is not applied')
++  t.end()
++})
++
++t.test('read entry: ignores pax size and orders global before local', t => {
++  const h = new Header({ path: 'a.txt', type: 'File', size: 5, uid: 9 })
++  h.encode()
++  const e = new ReadEntry(h,
++    { size: 1000, uid: 1 },
++    { size: 2000, uid: 2, gid: 3, linkpath: 'global-link' })
++  t.equal(e.size, 5)
++  t.equal(e.remain, 5)
++  t.equal(e.uid, 1, 'local wins over global')
++  t.equal(e.gid, 3)
++  t.not(e.linkpath, 'global-link')
++
++  const meta = new Header({ path: 'meta', type: 'NextFileHasLongPath', size: 7 })
++  meta.encode()
++  const m = new ReadEntry(meta, { size: 1000, path: 'x' }, { size: 2000 })
++  t.equal(m.meta, true)
++  t.equal(m.size, 7, 'pending extended headers are not applied to meta entries')
++  t.equal(m.remain, 7)
++  t.end()
++})
++
++t.test('parser: entry after a lone null block is flagged', t => {
++  const data = makeTar([
++    { path: 'a.txt', type: 'File', size: 0 },
++    Buffer.alloc(512),
++    { path: 'b.txt', type: 'File', size: 0 },
++    Buffer.alloc(1024),
++  ])
++  const warnings = []
++  const paths = []
++  const p = new Parser({
++    onwarn: (code, message) => warnings.push([code, message]),
++    onentry: e => paths.push(e.path),
++  })
++  p.on('end', () => {
++    t.same(paths, ['a.txt', 'b.txt'])
++    t.same(warnings, [['TAR_BAD_ARCHIVE', 'entry after a lone null block']])
++    t.end()
++  })
++  p.end(data)
++})
++
++t.test('parser: pax path wins over a gnu long path', t => {
++  const longPath = 'long/' + 'x'.repeat(120)
++  const pax = rec('path', 'pax/path')
++  const data = makeTar([
++    { path: '././@LongLink', type: 'NextFileHasLongPath', size: longPath.length + 1 },
++    longPath + '\0',
++    { path: 'p', type: 'ExtendedHeader', size: pax.length },
++    pax,
++    { path: 'short', type: 'File', size: 0 },
++    '',
++    '',
++  ])
++  const paths = []
++  const p = new Parser({ onentry: e => paths.push(e.path) })
++  p.on('end', () => {
++    t.same(paths, ['pax/path'])
++    t.end()
++  })
++  p.end(data)
++})
+
+--- a/lib/unpack.js
++++ b/lib/unpack.js
+@@ -350,7 +350,23 @@
+         } else {
+           // For symlinks, resolve relative to entry directory and check
+           // if it escapes the extraction directory
+-          const entryDir = path.posix.dirname(entry.path)
++          //
++          // A '..' is only safe at the start of the target.  Any named
++          // part before it can be a symlink, and then the '..' goes to
++          // the parent of that symlink's target.
++          const firstName = linkParts.findIndex(
++            part => part !== '..' && part !== '.' && part !== ''
++          )
++          if (firstName !== -1 && linkParts.includes('..', firstName)) {
++            this.warn('TAR_ENTRY_ERROR', `linkpath contains '..' after a path portion`, {
++              entry,
++              linkpath: lp,
++            })
++            return false
++          }
++          // Normalize the path, so that the directory is the one where
++          // the link is created.  The path 'x/.' creates the link 'x'.
++          const entryDir = path.posix.dirname(path.posix.normalize(entry.path))
+           const resolved = path.posix.normalize(
+             path.posix.join(entryDir, linkParts.join('/'))
+           )
+--- /dev/null
++++ b/test/cve-2026-140246.test.js
+@@ -0,0 +1,94 @@
++'use strict'
++// Regression test for CVE-2026-140246 / GHSA-hqgx-p3r3-2cfg (and related
++// GHSA-3wwj-8j6r-q339, GHSA-jmj2-9c5q-vw73): a symlink in an archive must
++// not resolve outside of the extraction directory.  A '..' after a named
++// part of the linkpath, an entry path ending in '/.', and a backslash in a
++// directory name all let the textual linkpath check be bypassed.
++const t = require('tap')
++const fs = require('fs')
++const path = require('path')
++const Header = require('../lib/header.js')
++const x = require('../lib/extract.js')
++
++const archive = entries => Buffer.concat([
++  ...entries.map(e => {
++    const block = Buffer.alloc(512)
++    new Header(Object.assign({ mode: 0o755, size: 0 }, e)).encode(block, 0)
++    return block
++  }),
++  Buffer.alloc(1024),
++])
++
++const link = (p, linkpath) => ({ path: p, linkpath, type: 'SymbolicLink' })
++const dir = p => ({ path: p, type: 'Directory' })
++
++const unpack = (entries, sync, cb) => {
++  const root = t.testdir({ 'outside.txt': 'outside', cwd: {} })
++  const file = path.resolve(root, 'in.tar')
++  const cwd = path.resolve(root, 'cwd')
++  fs.writeFileSync(file, archive(entries))
++  const warnings = []
++  const opt = {
++    file,
++    cwd,
++    onwarn: (code, message) => warnings.push([code, message]),
++  }
++  if (sync) {
++    x(Object.assign({ sync: true }, opt))
++    cb(cwd, warnings)
++  } else {
++    x(opt).then(() => cb(cwd, warnings))
++  }
++}
++
++const escapes = {
++  "'..' after an earlier symlink": [
++    [link('s1', '.'), link('esc', 's1/../outside.txt')],
++    "linkpath contains '..' after a path portion",
++  ],
++  "'..' after a later symlink": [
++    [link('esc', 'x/y/../outside.txt'), dir('x'), link('x/y', '..')],
++    "linkpath contains '..' after a path portion",
++  ],
++  "entry path that ends in '/.'": [
++    [link('esc/.', '../outside.txt')],
++    'linkpath escapes extraction directory',
++  ],
++  'backslash in a directory name': [
++    [dir('A\\B'), link('esc', 'A\\B/../../outside.txt')],
++    "linkpath contains '..' after a path portion",
++  ],
++}
++
++for (const sync of [false, true]) {
++  t.test(sync ? 'sync' : 'async', t => {
++    for (const name of Object.keys(escapes)) {
++      const [entries, message] = escapes[name]
++      t.test(`reject ${name}`, t => {
++        unpack(entries, sync, (cwd, warnings) => {
++          t.same(warnings, [['TAR_ENTRY_ERROR', message]])
++          const esc = entries.find(e => e.path.includes('esc'))
++          t.throws(() => fs.lstatSync(path.resolve(cwd, esc.path)),
++            { code: 'ENOENT' }, 'escaping symlink was not created')
++          t.end()
++        })
++      })
++    }
++
++    t.test('allow leading .. that stays in the directory', t => {
++      unpack([
++        dir('a'),
++        dir('a/b'),
++        { path: 'f', type: 'File' },
++        link('a/b/l', '../../f'),
++        link('a/b/n', '../b'),
++      ], sync, (cwd, warnings) => {
++        t.same(warnings, [])
++        t.equal(fs.readlinkSync(path.resolve(cwd, 'a/b/l')), '../../f')
++        t.equal(fs.readlinkSync(path.resolve(cwd, 'a/b/n')), '../b')
++        t.end()
++      })
++    })
++    t.end()
++  })
++}
+
+--- a/lib/parse.js
++++ b/lib/parse.js
+@@ -63,6 +63,24 @@
+ const COMPRESSEDBYTESREAD = Symbol('compressedBytesRead')
+ const DECOMPRESSEDBYTESREAD = Symbol('decompressedBytesRead')
+ const CHECKDECOMPRESSIONRATIO = Symbol('checkDecompressionRatio')
++// Bound the memory used while inflating and while parsing (CVE-2026-140231).
++// Compressed input is fed to zlib in small slices, and only while the entry
++// being consumed is flowing, so a highly compressed chunk cannot inflate
++// into one huge in-memory buffer.  The number of queued entries is capped
++// so a flood of zero-size entries cannot grow the queue without bound.
++const ZLIB_SLICE_SIZE = 16 * 1024
++const MAX_QUEUED_ENTRIES = 1024
++const MAX_HELD_BYTES = 1024 * 1024
++const HELDBYTES = Symbol('heldBytes')
++const ZQUEUE = Symbol('compressedQueue')
++const ZENDING = Symbol('compressedEnding')
++const ZENDED = Symbol('compressedEnded')
++const ZPUMPING = Symbol('compressedPumping')
++const ZWAITING = Symbol('compressedWaiting')
++const ZBLOCKED = Symbol('compressedBlocked')
++const PUMPZ = Symbol('pumpCompressed')
++const DRAIN = Symbol('drain')
++const STALLED = Symbol('stalled')
+ 
+ const noop = _ => true
+ 
+@@ -124,6 +142,13 @@
+     this[SAW_EOF] = false
+     this[COMPRESSEDBYTESREAD] = 0
+     this[DECOMPRESSEDBYTESREAD] = 0
++    this[ZQUEUE] = []
++    this[HELDBYTES] = 0
++    this[ZENDING] = false
++    this[ZENDED] = false
++    this[ZPUMPING] = false
++    this[ZWAITING] = false
++    this[STALLED] = false
+     if (typeof opt.onwarn === 'function')
+       this.on('warn', opt.onwarn)
+     if (typeof opt.onentry === 'function')
+@@ -243,6 +268,14 @@
+   [NEXTENTRY] () {
+     do {} while (this[PROCESSENTRY](this[QUEUE].shift()))
+ 
++    // pick up parsing where we left off if it was held back because the
++    // queue was full.
++    if (this[STALLED] && !this[CONSUMING] &&
++        this[QUEUE].length < MAX_QUEUED_ENTRIES) {
++      this[STALLED] = false
++      this[CONSUMECHUNK]()
++    }
++
+     if (!this[QUEUE].length) {
+       // At this point, there's nothing in the queue, but we may have an
+       // entry which is being consumed (readEntry).
+@@ -255,12 +288,69 @@
+       const drainNow = !re || re.flowing || re.size === re.remain
+       if (drainNow) {
+         if (!this[WRITING])
+-          this.emit('drain')
++          this[DRAIN]()
+       } else
+-        re.once('drain', _ => this.emit('drain'))
++        re.once('drain', _ => this[DRAIN]())
+     }
+   }
+ 
++  // feed any held-back compressed input to zlib, then tell the writer
++  // that it may write more if there is nothing left waiting.
++  [DRAIN] () {
++    if (this[ZPUMPING])
++      return
++    this[PUMPZ]()
++    if (!this[ZPUMPING] && !this[ZQUEUE].length)
++      this.emit('drain')
++  }
++
++  // true if the entry being consumed (or entries queued behind it) is not
++  // keeping up.  Small amounts are still buffered ahead of the consumer.
++  [ZBLOCKED] () {
++    return this[QUEUE].length > 0 ||
++      (this[READENTRY] !== null && !this[READENTRY].flowing)
++  }
++
++  [PUMPZ] () {
++    const unzip = this[UNZIP]
++    if (!unzip || this[ZPUMPING] || this[ABORTED])
++      return
++    this[ZPUMPING] = true
++    const writing = this[WRITING]
++    this[WRITING] = true
++    try {
++      while (!this[ABORTED] && this[ZQUEUE].length &&
++          !(this[HELDBYTES] >= MAX_HELD_BYTES && this[ZBLOCKED]())) {
++        let c = this[ZQUEUE][0]
++        if (c.length > ZLIB_SLICE_SIZE) {
++          this[ZQUEUE][0] = c.slice(ZLIB_SLICE_SIZE)
++          c = c.slice(0, ZLIB_SLICE_SIZE)
++        } else
++          this[ZQUEUE].shift()
++        unzip.write(c)
++      }
++      if (!this[ABORTED] && this[ZENDING] && !this[ZENDED] &&
++          !this[ZQUEUE].length) {
++        this[ZENDED] = true
++        unzip.end()
++      }
++    } finally {
++      this[WRITING] = writing
++      this[ZPUMPING] = false
++    }
++
++    // still holding input because the current entry isn't flowing, so
++    // wait for it to ask for more.
++    if (!this[ABORTED] && this[ZQUEUE].length && !this[QUEUE].length &&
++        this[READENTRY] && !this[ZWAITING]) {
++      this[ZWAITING] = true
++      this[READENTRY].once('drain', _ => {
++        this[ZWAITING] = false
++        this[DRAIN]()
++      })
++    }
++  }
++
+   [CONSUMEBODY] (chunk, position) {
+     // write up to but no  more than writeEntry.blockRemain
+     const entry = this[WRITEENTRY]
+@@ -329,6 +419,7 @@
+     if (this[ABORTED])
+       return
+     this[ABORTED] = true
++    this[ZQUEUE].length = 0
+     this.emit('abort', error)
+     // always throws, even in non-strict mode
+     this.warn('TAR_ABORT', error, { recoverable: false })
+@@ -369,6 +460,11 @@
+         this[ENDED] = false
+         this[UNZIP] = new zlib.Unzip()
+         this[UNZIP].on('data', chunk => {
++          // track how much has piled up behind an entry nobody is reading
++          if (this[ZBLOCKED]())
++            this[HELDBYTES] += chunk.length
++          else
++            this[HELDBYTES] = 0
+           if (this[CHECKDECOMPRESSIONRATIO](chunk))
+             this[CONSUMECHUNK](chunk)
+         })
+@@ -380,31 +476,29 @@
+           this[ENDED] = true
+           this[CONSUMECHUNK]()
+         })
+-        this[WRITING] = true
+-        this[COMPRESSEDBYTESREAD] += chunk.length
+-        const ret = this[UNZIP][ended ? 'end' : 'write'](chunk)
+-        this[WRITING] = false
+-        return ret
++        this[ZENDING] = ended
+       }
+     }
+ 
+     this[WRITING] = true
+     if (this[UNZIP]) {
+       this[COMPRESSEDBYTESREAD] += chunk.length
+-      this[UNZIP].write(chunk)
++      this[ZQUEUE].push(chunk)
++      this[PUMPZ]()
+     } else
+       this[CONSUMECHUNK](chunk)
+     this[WRITING] = false
+ 
+     // return false if there's a queue, or if the current entry isn't flowing
+     const ret =
++      this[ZQUEUE].length ? false :
+       this[QUEUE].length ? false :
+       this[READENTRY] ? this[READENTRY].flowing :
+       true
+ 
+     // if we have no queue, then that means a clogged READENTRY
+-    if (!ret && !this[QUEUE].length)
+-      this[READENTRY].once('drain', _ => this.emit('drain'))
++    if (!ret && !this[QUEUE].length && this[READENTRY])
++      this[READENTRY].once('drain', _ => this[DRAIN]())
+ 
+     return ret
+   }
+@@ -418,6 +512,7 @@
+     if (this[ENDED] &&
+         !this[EMITTEDEND] &&
+         !this[ABORTED] &&
++        !this[STALLED] &&
+         !this[CONSUMING]) {
+       this[EMITTEDEND] = true
+       const entry = this[WRITEENTRY]
+@@ -435,7 +530,7 @@
+   }
+ 
+   [CONSUMECHUNK] (chunk) {
+-    if (this[CONSUMING])
++    if (this[CONSUMING] || this[STALLED])
+       this[BUFFERCONCAT](chunk)
+     else if (!chunk && !this[BUFFER])
+       this[MAYBEEND]()
+@@ -452,6 +547,7 @@
+       while (this[BUFFER] &&
+           this[BUFFER].length >= 512 &&
+           !this[ABORTED] &&
++          !this[STALLED] &&
+           !this[SAW_EOF]) {
+         const c = this[BUFFER]
+         this[BUFFER] = null
+@@ -469,7 +565,15 @@
+     // the buffer.  Advance the position and put any remainder in the buffer.
+     let position = 0
+     const length = chunk.length
++    this[STALLED] = false
+     while (position + 512 <= length && !this[ABORTED] && !this[SAW_EOF]) {
++      // too many entries are waiting to be consumed.  keep the rest of
++      // the chunk in the buffer until the queue has drained.
++      if ((this[STATE] === 'begin' || this[STATE] === 'header') &&
++          this[QUEUE].length >= MAX_QUEUED_ENTRIES) {
++        this[STALLED] = true
++        break
++      }
+       switch (this[STATE]) {
+         case 'begin':
+         case 'header':
+@@ -503,9 +607,12 @@
+   end (chunk) {
+     if (!this[ABORTED]) {
+       if (this[UNZIP]) {
+-        if (chunk)
++        if (chunk) {
+           this[COMPRESSEDBYTESREAD] += chunk.length
+-        this[UNZIP].end(chunk)
++          this[ZQUEUE].push(chunk)
++        }
++        this[ZENDING] = true
++        this[PUMPZ]()
+       } else {
+         this[ENDED] = true
+         this.write(chunk)
+--- /dev/null
++++ b/test/cve-2026-140231.test.js
+@@ -0,0 +1,92 @@
++'use strict'
++// Regression test for CVE-2026-140231:
++// 1. Compressed input was inflated one whole write() at a time, and the
++//    output was buffered in a paused ReadEntry, so peak memory was not
++//    bounded even when the decompression ratio limit was respected.  The
++//    parser now feeds zlib in small slices, and only while the entry that
++//    is being consumed is flowing.
++// 2. Zero-size entries were queued without limit.  The parser now stops
++//    parsing once too many entries are waiting, and resumes as they drain.
++const t = require('tap')
++const zlib = require('zlib')
++const Parser = require('../lib/parse.js')
++const makeTar = require('./make-tar.js')
++
++const queueOf = p => {
++  const sym = Object.getOwnPropertySymbols(p)
++    .find(s => s.toString() === 'Symbol(queue)')
++  return p[sym]
++}
++
++t.test('inflate is bounded by consumer backpressure', t => {
++  const size = 64 * 1024 * 1024
++  const payload = Buffer.alloc(size)
++  const gz = zlib.gzipSync(makeTar([
++    { path: 'bomb', size, type: 'File' },
++    payload,
++    '',
++    '',
++  ]))
++
++  let held = null
++  let bytes = 0
++  let ended = false
++  const p = new Parser({
++    maxDecompressionRatio: Infinity,
++    onentry: entry => {
++      held = entry
++    },
++  })
++  p.on('end', () => (ended = true))
++
++  p.end(gz)
++
++  t.ok(held, 'got the entry')
++  t.ok(held.bufferLength < 32 * 1024 * 1024,
++    'did not inflate everything into the paused entry')
++  t.notOk(ended, 'not finished while the entry is not consumed')
++
++  held.on('data', c => (bytes += c.length))
++  t.equal(bytes, size, 'all data delivered once the entry is consumed')
++  t.ok(ended, 'parser ended')
++  t.end()
++})
++
++t.test('queue of zero-size entries is bounded', t => {
++  const count = 5000
++  const chunks = []
++  for (let i = 0; i < count; i++)
++    chunks.push({ path: `file-${i}`, size: 0, type: 'File' })
++  chunks.push('', '')
++  const buf = makeTar(chunks)
++
++  for (const data of [buf, zlib.gzipSync(buf)]) {
++    let hold = true
++    let held = null
++    let seen = 0
++    let ended = false
++    const p = new Parser({
++      maxDecompressionRatio: Infinity,
++      onentry: entry => {
++        seen++
++        if (hold)
++          held = entry
++        else
++          entry.resume()
++      },
++    })
++    p.on('end', () => (ended = true))
++
++    const ret = p.write(data)
++    t.equal(ret, false, 'write returns false when entries pile up')
++    t.ok(queueOf(p).length <= 1024, 'queue is capped')
++    t.equal(seen, 1, 'only the first entry is emitted')
++
++    hold = false
++    p.end()
++    held.resume()
++    t.equal(seen, count, 'all entries delivered once consumption resumes')
++    t.ok(ended, 'parser ended')
++  }
++  t.end()
++})
+
+--- a/lib/list.js
++++ b/lib/list.js
+@@ -63,7 +63,6 @@
+   const MAX = 100
+   const mapHas = (file, r, depth = 0) => {
+     if (depth >= MAX) {
+-      map.set(file, false)
+       return false
+     }
+     const root = r || path.parse(file).root || '.'
+@@ -71,7 +70,8 @@
+       : map.has(file) ? map.get(file)
+       : mapHas(path.dirname(file), root, depth + 1)
+ 
+-    map.set(file, ret)
++    // do not memoize the result for each path prefix, because a
++    // small archive could make the map grow without bound
+     return ret
+   }
+ 
+--- a/lib/extract.js
++++ b/lib/extract.js
+@@ -50,7 +50,6 @@
+   const MAX = 100
+   const mapHas = (file, r, depth = 0) => {
+     if (depth >= MAX) {
+-      map.set(file, false)
+       return false
+     }
+     const root = r || path.parse(file).root || '.'
+@@ -58,7 +57,8 @@
+       : map.has(file) ? map.get(file)
+       : mapHas(path.dirname(file), root, depth + 1)
+ 
+-    map.set(file, ret)
++    // do not memoize the result for each path prefix, because a
++    // small archive could make the map grow without bound
+     return ret
+   }
+ 
+--- a/lib/normalize-unicode.js
++++ b/lib/normalize-unicode.js
+@@ -7,7 +7,16 @@
+ // Limit the size of this. Very low-sophistication LRU cache
+ const MAX = 10000
+ const cache = new Set()
++// A longer string is not cached. Long paths do not repeat, and the
++// cache would keep them for the life of the process.
++const MAX_LENGTH = 256
+ module.exports = s => {
++  if (s.length > MAX_LENGTH) {
++    return s
++      .normalize('NFD')
++      .toLocaleLowerCase('en')
++      .toLocaleUpperCase('en')
++  }
+   if (!cache.has(s)) {
+     // shake out identical accents and ligatures
+     normalizeCache[s] = s
+--- a/lib/path-reservations.js
++++ b/lib/path-reservations.js
+@@ -15,50 +15,40 @@
+ const isWindows = platform === 'win32'
+ 
+ module.exports = () => {
+-  // path => [function or Set]
++  // The queues are kept in a tree with one node for each part of a path,
++  // so that a path uses memory for its own parts only, and not for each
++  // of its parent paths.
++  //
++  // node.queue => [function or Set]
+   // A Set object means a directory reservation
+   // A fn is a direct reservation on that path
+-  const queues = new Map()
++  const root = { queue: [], name: '' }
+ 
+-  // fn => {paths:[path,...], dirs:[path, ...]}
++  // fn => {paths:Set<node>, dirs:Set<node>}
+   const reservations = new Map()
+ 
+-  // return a set of parent dirs for a given path
+-  // '/a/b/c/d' -> ['/', '/a', '/a/b', '/a/b/c', '/a/b/c/d']
+-  const getDirs = path => {
+-    const dirs = path.split('/').slice(0, -1).reduce((set, path) => {
+-      if (set.length)
+-        path = join(set[set.length - 1], path)
+-      set.push(path || '/')
+-      return set
+-    }, [])
+-    return dirs
+-  }
+-
+   // functions currently running
+   const running = new Set()
+ 
+-  // return the queues for each path the function cares about
+-  // fn => {paths, dirs}
+-  const getQueues = fn => {
++  // check if fn is first in line for all its paths, and is
++  // included in the first set for all its dir queues
++  const check = fn => {
+     const res = reservations.get(fn)
+     /* istanbul ignore if - unpossible */
+     if (!res)
+       throw new Error('function does not have any path reservations')
+-    return {
+-      paths: res.paths.map(path => queues.get(path)),
+-      dirs: [...res.dirs].map(path => queues.get(path)),
++    for (const node of res.paths) {
++      if (node.queue[0] !== fn)
++        return false
+     }
++    for (const node of res.dirs) {
++      const first = node.queue[0]
++      if (!(first instanceof Set) || !first.has(fn))
++        return false
++    }
++    return true
+   }
+ 
+-  // check if fn is first in line for all its paths, and is
+-  // included in the first set for all its dir queues
+-  const check = fn => {
+-    const {paths, dirs} = getQueues(fn)
+-    return paths.every(q => q[0] === fn) &&
+-      dirs.every(q => q[0] instanceof Set && q[0].has(fn))
+-  }
+-
+   // run the function if it's first in line and not already running
+   const run = fn => {
+     if (running.has(fn) || !check(fn))
+@@ -75,35 +65,41 @@
+     const { paths, dirs } = reservations.get(fn)
+     const next = new Set()
+ 
+-    paths.forEach(path => {
+-      const q = queues.get(path)
++    paths.forEach(node => {
++      const q = node.queue
+       assert.equal(q[0], fn)
+-      if (q.length === 1)
+-        queues.delete(path)
++      q.shift()
++      const after = q[0]
++      if (typeof after === 'function')
++        next.add(after)
++      else if (after)
++        after.forEach(fn => next.add(fn))
++    })
++
++    dirs.forEach(node => {
++      const q = node.queue
++      assert(q[0] instanceof Set)
++      if (q[0].size > 1)
++        q[0].delete(fn)
+       else {
+         q.shift()
+-        if (typeof q[0] === 'function')
++        // must be a function or else the Set would've been reused
++        if (q.length)
+           next.add(q[0])
+-        else
+-          q[0].forEach(fn => next.add(fn))
+       }
+     })
+ 
+-    dirs.forEach(dir => {
+-      const q = queues.get(dir)
+-      assert(q[0] instanceof Set)
+-      if (q[0].size === 1 && q.length === 1)
+-        queues.delete(dir)
+-      else if (q[0].size === 1) {
+-        q.shift()
+-
+-        // must be a function or else the Set would've been reused
+-        next.add(q[0])
+-      } else
+-        q[0].delete(fn)
++    // Remove each node that no task uses. Each directory of the task
++    // is above one of its paths.
++    paths.forEach(node => {
++      while (node.up && !node.queue.length && !(node.kids && node.kids.size)) {
++        node.up.kids.delete(node.name)
++        node = node.up
++      }
+     })
++
+     running.delete(fn)
+     reservations.delete(fn)
+ 
+     next.forEach(fn => run(fn))
+     return true
+@@ -116,33 +112,40 @@
+     // disk, without asking the kernel for a shortname.
+     // So, we just pretend that every path matches every other path here,
+     // effectively removing all parallelization on windows.
+-    paths = isWindows ? ['win32 parallelization disabled'] : [...new Set(
+-      paths.map(p => {
+-        // don't need normPath, because we skip this entirely for windows
+-        return normalize(stripSlashes(join(p)))
+-      })
+-    )]
++    const names = isWindows ? ['win32 parallelization disabled'] : paths
+ 
+-    const dirs = new Set(
+-      paths.map(path => getDirs(path)).reduce((a, b) => a.concat(b))
+-    )
+-    // A direct reservation on a path is exclusive, so it also covers
+-    // the use of that path as a parent directory of another path.
+-    paths.forEach(p => dirs.delete(p))
+-    reservations.set(fn, {dirs, paths})
+-    paths.forEach(path => {
+-      const q = queues.get(path)
+-      if (!q)
+-        queues.set(path, [fn])
+-      else
+-        q.push(fn)
+-    })
+-    dirs.forEach(dir => {
+-      const q = queues.get(dir)
+-      if (!q)
+-        queues.set(dir, [new Set([fn])])
+-      else if (q[q.length - 1] instanceof Set)
+-        q[q.length - 1].add(fn)
++    const pathNodes = new Set()
++    const dirNodes = new Set()
++    for (const name of names) {
++      // don't need normPath, because we skip this entirely for windows
++      const p = isWindows ? name : normalize(stripSlashes(join(name)))
++      let node = root
++      for (const part of p.split('/')) {
++        if (node !== root)
++          dirNodes.add(node)
++        if (!node.kids)
++          node.kids = new Map()
++        let kid = node.kids.get(part)
++        if (!kid) {
++          kid = { queue: [], name: part, up: node }
++          node.kids.set(part, kid)
++        }
++        node = kid
++      }
++      pathNodes.add(node)
++    }
++
++    // A path of the task is exclusive, so it also covers the use of
++    // that path as a parent directory of another path.
++    pathNodes.forEach(node => dirNodes.delete(node))
++
++    reservations.set(fn, { dirs: dirNodes, paths: pathNodes })
++    pathNodes.forEach(node => node.queue.push(fn))
++    dirNodes.forEach(node => {
++      const q = node.queue
++      const last = q[q.length - 1]
++      if (last instanceof Set)
++        last.add(fn)
+       else
+         q.push(new Set([fn]))
+     })
+--- /dev/null
++++ b/test/cve-2026-140240.test.js
+@@ -0,0 +1,109 @@
++'use strict'
++// Regression test for CVE-2026-140240 (GHSA-7c32-79xj-j3jp)
++// A small crafted archive could exhaust memory or CPU through the
++// path reservation bookkeeping of Unpack, the Unicode normalization
++// cache, and the file list filter.
++const t = require('tap')
++const normalize = require('../lib/normalize-unicode.js')
++const pathReservations = require('../lib/path-reservations.js')
++const list = require('../lib/list.js')
++const Unpack = require('../lib/unpack.js')
++
++const CHECKPATH = Object.getOwnPropertySymbols(Unpack.prototype)
++  .find(s => s.toString() === 'Symbol(checkPath)')
++
++t.test('normalize-unicode does not cache long strings', t => {
++  const long = 'é'.repeat(300)
++  const short = 'café'
++  t.equal(normalize(long), normalize('é'.repeat(300)), 'long strings normalize')
++  t.equal(normalize(short), normalize('café'), 'short strings normalize')
++  t.end()
++})
++
++t.test('path reservations are released and ordered', t => {
++  const { reserve } = pathReservations()
++  const order = []
++  let doneBelow
++  const below = done => {
++    order.push('below start')
++    doneBelow = done
++  }
++  const root = done => {
++    order.push('root start')
++    order.push('root end')
++    done()
++  }
++  const after = done => {
++    order.push('after start')
++    done()
++  }
++  t.equal(reserve(['/a/b'], below), true)
++  t.equal(reserve(['/'], root), false, 'root waits for the task below it')
++  t.equal(reserve(['/c'], after), false)
++  doneBelow()
++  t.same(order, ['below start', 'root start', 'root end', 'after start'])
++  t.end()
++})
++
++t.test('a path that is also its own parent does not deadlock', t => {
++  const { reserve } = pathReservations()
++  let ran = false
++  t.equal(reserve(['a/b', 'a/b/c', 'a/b'], done => {
++    ran = true
++    done()
++  }), true, 'runs right away')
++  t.equal(ran, true)
++  t.equal(reserve(['a/b/c'], done => done()), true, 'reservations were freed')
++  t.end()
++})
++
++t.test('long paths with many parts use little memory', t => {
++  const path = i =>
++    new Array(1024).fill(`${i}`.padEnd(31, 'b')).join('/')
++  const { reserve } = pathReservations()
++  let open
++  const waiting = []
++  const before = process.memoryUsage().heapUsed
++  for (let i = 0; i < 16; i++)
++    reserve([path(i)], done => waiting.push(done))
++  const used = process.memoryUsage().heapUsed - before
++  // a string for each parent path of each one would be > 250 MiB
++  t.ok(used < 64 * 1024 * 1024, `${used} bytes`)
++  waiting.forEach(done => done())
++  t.end()
++})
++
++t.test('list filter does not remember each path prefix', t => {
++  const parser = list(['wanted'])
++  t.equal(parser.filter('wanted/a/b/c', {}), true)
++  t.equal(parser.filter('other/a/b/c', {}), false)
++  t.end()
++})
++
++t.test('excessively deep or long linkpaths are refused', t => {
++  const warnings = []
++  const u = new Unpack({
++    cwd: t.testdir({}),
++    onwarn: (code, msg, data) => warnings.push([code, msg]),
++  })
++  const entry = (path, linkpath) => ({
++    path,
++    linkpath,
++    type: 'SymbolicLink',
++    absolute: '/x/' + path,
++    warn: () => {},
++  })
++  const deep = new Array(2000).fill('a').join('/')
++  t.equal(u.maxDepth, 1024)
++  t.equal(u[CHECKPATH](entry('x', deep)),
++    false, 'deep linkpath refused')
++  t.ok(warnings.some(w => w[1] === 'linkpath excessively deep'), 'warned')
++  const long = 'a'.repeat(40000)
++  t.equal(u[CHECKPATH](entry('x', long)),
++    false, 'long linkpath refused')
++  t.ok(warnings.some(w => w[1] === 'linkpath excessively long'), 'warned')
++  t.equal(u[CHECKPATH](entry(long)),
++    false, 'long path refused')
++  t.ok(warnings.some(w => w[1] === 'path excessively long'), 'warned')
++  t.end()
++})
+
+--- a/lib/parse.js
++++ b/lib/parse.js
+@@ -535,6 +535,12 @@
+   }
+ 
+   [CONSUMECHUNK] (chunk) {
++    // The parser does not read data after the end-of-archive marker, so
++    // do not buffer it.
++    if (this[SAW_EOF]) {
++      this[BUFFER] = null
++      chunk = undefined
++    }
+     if (this[CONSUMING] || this[STALLED])
+       this[BUFFERCONCAT](chunk)
+     else if (!chunk && !this[BUFFER])
+--- a/lib/unpack.js
++++ b/lib/unpack.js
+@@ -887,6 +887,10 @@
+   }
+ }
+ class UnpackSync extends Unpack {
++  // All work is done when the parser ends, so nothing is pending.
++  // This class never calls PEND, so UNPEND must not count.
++  [UNPEND] () {}
++
+   [MAKEFS] (er, entry) {
+     return super[MAKEFS](er, entry, () => {})
+   }
+--- /dev/null
++++ b/test/cve-2026-140229.test.js
+@@ -0,0 +1,140 @@
++'use strict'
++// Regression test for CVE-2026-140229:
++// a small archive could cause an unbounded amount of work or memory use.
++// - the parser buffered every chunk written after the end-of-archive marker
++// - Unpack accepted paths/linkpaths of unlimited length and linkpaths of
++//   unlimited depth
++// - an entry whose linkpath is its own path (or a parent) made path
++//   reservations wait forever, and reservations were never released
++// - UnpackSync did not emit 'end'/'close' after an entry was skipped
++// - the file list filter cached a result for each path in the archive
++const t = require('tap')
++const Parser = require('../lib/parse.js')
++const Unpack = require('../lib/unpack.js')
++const pathReservations = require('../lib/path-reservations.js')
++const list = require('../lib/list.js')
++const makeTar = require('./make-tar.js')
++const EOF = Buffer.alloc(1024)
++
++t.test('data after the end-of-archive marker is discarded', t => {
++  const p = new Parser()
++  const names = []
++  p.on('entry', e => {
++    names.push(e.path)
++    e.resume()
++  })
++  const tar = makeTar([
++    { path: 'a.txt', type: 'File', size: 1 },
++    'a'.padEnd(512, '\0'),
++    EOF,
++  ])
++  p.write(tar)
++  // lots of garbage after EOF must not accumulate in the buffer
++  const junk = Buffer.alloc(1024 * 1024, 1)
++  for (let i = 0; i < 20; i++)
++    p.write(junk)
++  const syms = Object.getOwnPropertySymbols(p)
++  const bufSym = syms.find(s => s.toString() === 'Symbol(buffer)')
++  t.notOk(p[bufSym], 'no data is buffered after the end of the archive')
++  let ended = false
++  p.on('end', () => ended = true)
++  p.end()
++  t.equal(ended, true, 'emitted end')
++  t.same(names, ['a.txt'])
++  t.end()
++})
++
++const Pax = require('../lib/pax.js')
++
++const paxArchive = (fields, entry) => Buffer.concat([
++  new Pax(fields).encode(),
++  makeTar([entry, EOF]),
++])
++
++for (const [field, entry] of [
++  ['path', { path: 'short', type: 'File', size: 0 }],
++  ['linkpath', { path: 'short', type: 'SymbolicLink', linkpath: 'x' }],
++]) {
++  t.test(`excessively long ${field} is refused`, t => {
++    const long = 'a'.repeat(32769)
++    const warnings = []
++    const data = paxArchive({ [field]: long }, entry)
++    const dir = t.testdir({})
++    const u = new Unpack.Sync({
++      cwd: dir,
++      onwarn: (code, msg) => warnings.push([code, msg]),
++    })
++    u.end(data)
++    t.equal(warnings.length, 1)
++    t.equal(warnings[0][0], 'TAR_ENTRY_ERROR')
++    t.match(warnings[0][1], `${field} excessively long`)
++    t.throws(() => require('fs').lstatSync(dir + '/short'), 'nothing created')
++    t.end()
++  })
++}
++
++t.test('excessively deep linkpath is refused', t => {
++  const warnings = []
++  const u = new Unpack.Sync({
++    cwd: t.testdir({}),
++    maxDepth: 10,
++    onwarn: (code, msg) => warnings.push([code, msg]),
++  })
++  u.end(paxArchive(
++    { linkpath: new Array(20).fill('a').join('/') },
++    { path: 'short', type: 'SymbolicLink', linkpath: 'x' }))
++  t.equal(warnings.length, 1)
++  t.match(warnings[0][1], 'linkpath excessively deep')
++  t.end()
++})
++
++t.test('UnpackSync emits end and close after a skipped entry', t => {
++  const dir = t.testdir({ a: 'existing' })
++  const u = new Unpack.Sync({ cwd: dir, keep: true })
++  const events = []
++  u.on('end', () => events.push('end'))
++  u.on('close', () => events.push('close'))
++  u.end(makeTar([{ path: 'a', type: 'File', size: 0 }, EOF]))
++  t.same(events, ['end', 'close'])
++  t.end()
++})
++
++t.test('path reservations: duplicates and parent paths do not hang', t => {
++  const { reserve } = pathReservations()
++  let ran = false
++  reserve(['a/b', 'a'], done => {
++    ran = true
++    done()
++  })
++  t.equal(ran, true, 'ran when path is a parent of another path')
++  ran = false
++  reserve(['a/b', 'a/b'], done => {
++    ran = true
++    done()
++  })
++  t.equal(ran, true, 'ran when the same path is listed twice')
++  t.end()
++})
++
++t.test('path reservations are released when cleared', t => {
++  const { reserve } = pathReservations()
++  let first
++  reserve(['x'], done => first = done)
++  let ran = false
++  reserve(['x'], done => {
++    ran = true
++    done()
++  })
++  t.equal(ran, false, 'waits for first')
++  first()
++  t.equal(ran, true, 'runs after first is cleared')
++  t.end()
++})
++
++t.test('file list filter does not cache each path', t => {
++  const parser = list(['wanted/'])
++  t.equal(parser.filter('wanted/a/b/c', {}), true)
++  t.equal(parser.filter('other/a/b/c', {}), false)
++  t.equal(parser.filter('wanted/a/b/c', {}), true, 'same result again')
 +  t.end()
 +})
