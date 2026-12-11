@@ -1,7 +1,7 @@
-# apache2 : 2.4.71-1~deb12u1.aikido.16
+# apache2 : 2.4.72-1~deb12u1.aikido.17
 
-This patch is based on apache2 version 2.4.71-1~deb12u1.aikido.16, which is available at:
-https://sources.debian.org/src/apache2/2.4.71-1~deb12u1/
+This patch is based on apache2 version 2.4.72-1~deb12u1.aikido.17, which is available at:
+https://sources.debian.org/src/apache2/2.4.72-1~deb12u1/
 
 ## Affected CVEs:
 - CVE-2007-0086
