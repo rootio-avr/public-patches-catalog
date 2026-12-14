@@ -1,6 +1,6 @@
-# mariadb : 1:10.11.19-0+deb12u1.aikido.15
+# mariadb : 1:10.11.19-0+deb12u1.aikido.16
 
-This patch is based on mariadb version 1:10.11.19-0+deb12u1.aikido.15, which is available at:
+This patch is based on mariadb version 1:10.11.19-0+deb12u1.aikido.16, which is available at:
 https://sources.debian.org/src/mariadb/1:10.11.19-0+deb12u1/
 
 ## Affected CVEs:
@@ -15,6 +15,7 @@ https://sources.debian.org/src/mariadb/1:10.11.19-0+deb12u1/
 - CVE-2026-92262
 - CVE-2026-97380
 - CVE-2026-144663
+- CVE-2026-101796
 
 ## How to Apply:
 1. Obtain the source package: `apt source mariadb`
