@@ -4,18 +4,16 @@ This patch is based on io.projectreactor.netty:reactor-netty version 1.2.8, whic
 unknown
 
 ## Affected CVEs:
-- CVE-2026-42581
-- CVE-2026-59901
-- CVE-2026-42585
-- CVE-2026-33870
-- CVE-2026-50010
-- CVE-2026-73508
-- CVE-2026-59898
-- CVE-2026-42579
-- CVE-2026-44893
-- CVE-2026-62380
-- CVE-2025-58057
-- CVE-2026-45416
+- CVE-2026-73507
+- CVE-2025-58056
+- CVE-2019-16869
+- CVE-2026-59902
+- CVE-2026-59899
+- CVE-2019-20445
+- CVE-2026-42587
+- CVE-2026-42578
+- CVE-2026-44249
+- CVE-2026-42584
 
 ## How to Apply:
 1. Clone or download the source code for io.projectreactor.netty:reactor-netty
