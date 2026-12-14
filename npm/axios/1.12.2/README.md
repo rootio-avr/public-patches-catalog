@@ -30,6 +30,7 @@ unknown
 - AIKIDO-2026-291630
 - AIKIDO-2026-10823
 - CVE-2026-67317
+- GHSA-6746-99mh-37fc
 
 ## How to Apply:
 1. Clone or download the source code for axios
