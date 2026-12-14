@@ -5,6 +5,12 @@ unknown
 
 ## Affected CVEs:
 - AIKIDO-2026-291630
+- GHSA-2m9r-3c99-8x45
+- GHSA-96x6-9jq2-jqcp
+- GHSA-g987-ghpm-49w8
+- GHSA-37m8-qm4g-gxcg
+- GHSA-hxh7-q3v4-r388
+- GHSA-wwgw-vggh-5g74
 
 ## How to Apply:
 1. Clone or download the source code for axios
