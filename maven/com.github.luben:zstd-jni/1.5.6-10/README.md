@@ -10,6 +10,11 @@ unknown
 - AIKIDO-2026-777190
 - AIKIDO-2026-932948
 - AIKIDO-2026-989226
+- GHSA-h5m7-4hv9-cvp3
+- GHSA-5p5w-hg9r-gx2p
+- GHSA-cxw8-j6xv-42hc
+- GHSA-825q-6m8w-vrfg
+- GHSA-8w96-r9r5-4j3r
 
 ## How to Apply:
 1. Clone or download the source code for com.github.luben:zstd-jni
