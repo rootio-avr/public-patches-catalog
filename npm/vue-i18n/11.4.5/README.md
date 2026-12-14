@@ -5,6 +5,7 @@ unknown
 
 ## Affected CVEs:
 - CVE-2026-118257
+- CVE-2026-144409
 - CVE-2026-144408
 
 ## How to Apply:
