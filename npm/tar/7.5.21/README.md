@@ -4,6 +4,7 @@ This patch is based on tar version 7.5.21, which is available at:
 unknown
 
 ## Affected CVEs:
+- CVE-2026-140118
 - CVE-2026-140230
 - CVE-2026-140231
 - CVE-2026-140234
@@ -19,6 +20,7 @@ unknown
 - CVE-2026-140247
 - CVE-2026-140249
 - CVE-2026-140250
+- CVE-2026-140229
 
 ## How to Apply:
 1. Clone or download the source code for tar
