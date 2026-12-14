@@ -1,0 +1,1458 @@
+--- a/lib/cache/sqlite-cache-store.js
++++ b/lib/cache/sqlite-cache-store.js
+@@ -5,7 +5,9 @@ const { assertCacheKey, assertCacheValue } = require('../util/cache.js')
+ 
+ let DatabaseSync
+ 
+-const VERSION = 3
++// Bump when entries written by an older cache policy are unsafe to reuse.
++// Version 4 invalidates entries that may have been poisoned through redirects.
++const VERSION = 4
+ 
+ // 2gb
+ const MAX_ENTRY_SIZE = 2 * 1000 * 1000 * 1000
+--- a/lib/handler/cache-handler.js
++++ b/lib/handler/cache-handler.js
+@@ -10,6 +10,17 @@ const {
+   isInvalidOrWildcardVaryHeader,
+   isEtagUsable
+ } = require('../util/cache')
++
++/**
++ * A suppressed redirect hop recorded by the redirect handler. Carried on
++ * {@link kRedirectCacheControl} and inspected by the cache handler before the
++ * final response is stored under the original request key.
++ *
++ * @typedef {object} RedirectHop
++ * @property {number} statusCode The hop's response status code (e.g. 302).
++ * @property {import('../../types/header.d.ts').IncomingHttpHeaders} headers The hop's response headers.
++ * @property {number} receivedAt The time the hop's response headers were received.
++ */
+ const { parseHttpDate } = require('../util/date.js')
+ 
+ function noop () {}
+@@ -57,6 +68,16 @@ function arrayIncludes (array, value) {
+   return false
+ }
+ 
++function appendVaryValues (target, varyValue) {
++  if (Array.isArray(varyValue)) {
++    for (let i = 0; i < varyValue.length; i++) {
++      target.push(varyValue[i])
++    }
++  } else if (varyValue != null) {
++    target.push(varyValue)
++  }
++}
++
+ function appendConnectionHeaderTokens (headersToRemove, connectionHeader) {
+   const values = Array.isArray(connectionHeader) ? connectionHeader : [connectionHeader]
+ 
+@@ -168,7 +189,7 @@ class CacheHandler {
+   /**
+    * The URLs visited while following redirects, shared by reference from the
+    * redirect handler through the request context. Carries the suppressed hops'
+-   * cache-control under {@link kRedirectCacheControl}.
++   * status/headers under {@link kRedirectCacheControl}.
+    * @type {URL[] | undefined}
+    */
+   #history
+@@ -231,29 +252,44 @@ class CacheHandler {
+       return downstreamOnHeaders()
+     }
+ 
+-    // Never store a response produced by a different origin under the original
+-    // request's cache key.
++    // A cross-origin redirect can change the origin that actually produced the
++    // final response. Keying that response on the original (trusted) origin
++    // would let a redirect target control an entry for a URL the application
++    // trusts. Every hop in the redirect chain must stay on the cache key's
++    // origin. An intermediate cross-origin hop can bounce back to the trusted
++    // origin (or to any cacheable asset there) even when the final response
++    // comes from the trusted origin, so checking only the final URL is not
++    // enough.
+     if (this.#history && this.#history.length > 0) {
+-      const finalUrl = this.#history[this.#history.length - 1]
+-      if (!sameOrigin(finalUrl.origin, this.#cacheKey.origin)) {
+-        return downstreamOnHeaders()
+-      }
+-    }
+-
+-    // Preserve restrictive cache policy from suppressed redirect responses.
+-    const redirectCacheControl = this.#history?.[kRedirectCacheControl]
+-    if (redirectCacheControl) {
+-      for (const hopCacheControl of redirectCacheControl) {
+-        const hopDirectives = hopCacheControl ? parseCacheControlHeader(hopCacheControl) : {}
+-        if (
+-          hopDirectives['no-store'] === true ||
+-          (this.#cacheType === 'shared' && hopDirectives.private === true)
+-        ) {
++      for (const hopUrl of this.#history) {
++        if (!sameOrigin(hopUrl.origin, this.#cacheKey.origin)) {
+           return downstreamOnHeaders()
+         }
+       }
+     }
+ 
++    // A redirect hop that is not forwarded can still carry a storage policy
++    // (for example `no-store`, `private` for a shared cache, `no-cache`,
++    // `must-revalidate`, zero freshness, or `Vary: *`) that the final response
++    // body does not inherit. Honor it, otherwise a redirect that must not be
++    // stored (or that selects a private/authenticated target) could be
++    // laundered into a cacheable final response under the original key.
++    const now = Date.now()
++    const redirectHopInfo = this.#history?.[kRedirectCacheControl]
++    const redirectPolicy = redirectHopInfo?.length > 0
++      ? getRedirectPolicy(
++        this.#cacheType,
++        this.#cacheKey.method,
++        redirectHopInfo,
++        this.#cacheKey.headers,
++        this.#cacheByDefault,
++        now
++      )
++      : undefined
++    if (redirectHopInfo?.length > 0 && redirectPolicy === undefined) {
++      return downstreamOnHeaders()
++    }
++
+     const cacheControlHeader = resHeaders['cache-control']
+     const cacheControlDirectives = cacheControlHeader ? parseCacheControlHeader(cacheControlHeader) : {}
+ 
+@@ -286,7 +322,6 @@ class CacheHandler {
+       return downstreamOnHeaders()
+     }
+ 
+-    const now = Date.now()
+     const resAge = Object.hasOwn(resHeaders, 'age') ? getAge(resHeaders.age) : undefined
+     if (resAge !== undefined && resAge >= MAX_RESPONSE_AGE) {
+       // Response considered stale
+@@ -303,10 +338,18 @@ class CacheHandler {
+     const apparentAge = resDate ? Math.max(0, now - resDate.getTime()) : 0
+     const currentAge = Math.max(apparentAge, resAge ?? 0)
+ 
++    const hasValidator =
++      (typeof resHeaders.etag === 'string' && isEtagUsable(resHeaders.etag)) ||
++      typeof resHeaders['last-modified'] === 'string'
++
+     const staleAt =
+-      determineStaleAt(this.#cacheType, now, resAge, resHeaders, resDate, cacheControlDirectives) ??
++      determineStaleAt(this.#cacheType, now, resAge, resHeaders, resDate, cacheControlDirectives, hasValidator) ??
+       this.#cacheByDefault
+-    if (staleAt === undefined || currentAge >= staleAt) {
++    // Zero freshness lifetime but a validator: stale from the start, yet still
++    // storable since each reuse is preceded by a revalidation request.
++    // https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2.2.4
++    const revalidationOnly = staleAt === 0 && hasValidator
++    if (staleAt === undefined || (currentAge >= staleAt && !revalidationOnly)) {
+       if (cacheControlHeader || staleAt !== undefined) {
+         deleteCachedValueIfNotModified(statusCode, this.#store, this.#cacheKey)
+       }
+@@ -315,24 +358,65 @@ class CacheHandler {
+     }
+ 
+     const baseTime = now - currentAge
+-    const absoluteStaleAt = staleAt + baseTime
+-    if (now >= absoluteStaleAt) {
++    let absoluteStaleAt = staleAt + baseTime
++    if (redirectPolicy !== undefined) {
++      absoluteStaleAt = Math.min(absoluteStaleAt, redirectPolicy.staleAt)
++    }
++    if (now >= absoluteStaleAt && !revalidationOnly) {
+       // Response is already stale
+       deleteCachedValueIfNotModified(statusCode, this.#store, this.#cacheKey)
+       return downstreamOnHeaders()
+     }
+ 
++    // Union the `Vary` of every suppressed redirect hop with the final
++    // response's `Vary`. A 3xx hop that negotiates its target on `Authorization`
++    // / `Cookie` (or any other header) must make the stored entry vary on those
++    // headers too, or an authenticated user's private response would be served
++    // to unrelated callers.
+     let varyDirectives
+-    if (this.#cacheKey.headers && resHeaders.vary) {
+-      varyDirectives = parseVaryHeader(resHeaders.vary, this.#cacheKey.headers)
+-      if (!varyDirectives) {
+-        // Parse error
+-        return downstreamOnHeaders()
++    const combinedVary = []
++    if (redirectHopInfo) {
++      for (const hop of redirectHopInfo) {
++        appendVaryValues(combinedVary, hop?.headers?.vary)
++      }
++    }
++    appendVaryValues(combinedVary, resHeaders.vary)
++    if (combinedVary.length > 0) {
++      for (const varyHeader of combinedVary) {
++        if (hasVaryStar(varyHeader)) {
++          // `Vary: *` means the response can never be reused (RFC 9111 §4.1)
++          return downstreamOnHeaders()
++        }
++      }
++      if (this.#cacheKey.headers) {
++        varyDirectives = parseVaryHeader(combinedVary, this.#cacheKey.headers)
++        if (!varyDirectives) {
++          // Parse error
++          return downstreamOnHeaders()
++        }
++      }
++    }
++
++    // When the entry was folded from a redirect chain, the final response's
++    // stale-serving directives (RFC 5861) must not outlive the hops' freshness.
++    // A hop that grants no `stale-while-revalidate` / `stale-if-error` caps
++    // stale serving at its freshness, so the final response cannot launder a
++    // stale-serving window past the hop-bounded `staleAt`. Drop those directives
++    // (and keep the `proxy-revalidate` the hop policy may require) so the entry
++    // revalidates at `staleAt` instead of being served stale for the final
++    // response's window.
++    let effectiveCacheControlDirectives = cacheControlDirectives
++    if (redirectPolicy !== undefined) {
++      effectiveCacheControlDirectives = { ...cacheControlDirectives }
++      delete effectiveCacheControlDirectives['stale-while-revalidate']
++      delete effectiveCacheControlDirectives['stale-if-error']
++      if (redirectPolicy.requiresRevalidation === true) {
++        effectiveCacheControlDirectives['proxy-revalidate'] = true
+       }
+     }
+ 
+     const cachedAt = baseTime
+-    const deleteAt = determineDeleteAt(baseTime, now, cacheControlDirectives, absoluteStaleAt)
++    const deleteAt = determineDeleteAt(baseTime, now, effectiveCacheControlDirectives, absoluteStaleAt)
+     const strippedHeaders = stripNecessaryHeaders(resHeaders, cacheControlDirectives)
+ 
+     /**
+@@ -343,7 +427,7 @@ class CacheHandler {
+       statusMessage,
+       headers: strippedHeaders,
+       vary: varyDirectives,
+-      cacheControlDirectives,
++      cacheControlDirectives: effectiveCacheControlDirectives,
+       cachedAt,
+       staleAt: absoluteStaleAt,
+       deleteAt
+@@ -604,6 +688,139 @@ function canCacheResponse (cacheType, method, statusCode, resHeaders, cacheContr
+   return true
+ }
+ 
++/**
++ * Determine the absolute freshness deadline imposed by all suppressed redirect
++ * hops. Returning `undefined` means at least one hop cannot safely be folded
++ * into the final response under the original request key.
++ *
++ * @param {import('../../types/cache-interceptor.d.ts').default.CacheOptions['type']} cacheType
++ * @param {string} method
++ * @param {RedirectHop[]} redirectHops
++ * @param {import('../../types/header.d.ts').IncomingHttpHeaders} reqHeaders
++ * @param {number | undefined} cacheByDefault
++ * @param {number} now
++ * @returns {{ staleAt: number, requiresRevalidation: boolean } | undefined}
++ */
++function getRedirectPolicy (cacheType, method, redirectHops, reqHeaders, cacheByDefault, now) {
++  let staleAt = Infinity
++  let requiresRevalidation = false
++
++  for (const hop of redirectHops) {
++    const hopPolicy = getRedirectHopPolicy(cacheType, method, hop, reqHeaders, cacheByDefault)
++    if (hopPolicy === undefined || hopPolicy.staleAt <= now) {
++      return undefined
++    }
++
++    staleAt = Math.min(staleAt, hopPolicy.staleAt)
++    requiresRevalidation ||= hopPolicy.requiresRevalidation
++  }
++
++  return { staleAt, requiresRevalidation }
++}
++
++/**
++ * Calculate one redirect hop's absolute freshness deadline using the same age,
++ * date, expiration, invalid-directive, and heuristic rules as a final response.
++ *
++ * @param {import('../../types/cache-interceptor.d.ts').default.CacheOptions['type']} cacheType
++ * @param {string} method
++ * @param {RedirectHop} hop
++ * @param {import('../../types/header.d.ts').IncomingHttpHeaders} reqHeaders
++ * @param {number | undefined} cacheByDefault
++ * @returns {{ staleAt: number, requiresRevalidation: boolean } | undefined}
++ */
++function getRedirectHopPolicy (cacheType, method, hop, reqHeaders, cacheByDefault) {
++  if (!Number.isInteger(hop?.statusCode) || !Number.isFinite(hop?.receivedAt)) {
++    return undefined
++  }
++
++  const hopHeaders = hop.headers ?? {}
++  const cacheControlHeader = hopHeaders['cache-control']
++  const hopCacheControl = cacheControlHeader
++    ? parseCacheControlHeader(cacheControlHeader)
++    : {}
++
++  // https://www.rfc-editor.org/rfc/rfc9111.html#section-4.1-5
++  if (hopHeaders.vary && hasVaryStar(hopHeaders.vary)) {
++    return undefined
++  }
++
++  if (hopCacheControl['no-store'] === true) {
++    return undefined
++  }
++
++  // A qualified `private` directive still marks the named fields as private.
++  // Folding a redirect that says `private="location"` would preserve the
++  // private target choice in the final body even though a shared cache is not
++  // allowed to store that Location field.
++  if (cacheType === 'shared' && Object.hasOwn(hopCacheControl, 'private')) {
++    return undefined
++  }
++
++  // These directives require the hop to be revalidated before reuse. Since the
++  // cache stores only the final response, it cannot independently validate the
++  // suppressed redirect response.
++  if (
++    Object.hasOwn(hopCacheControl, 'no-cache') ||
++    hopCacheControl['must-revalidate'] === true ||
++    (cacheType === 'shared' && hopCacheControl['proxy-revalidate'] === true)
++  ) {
++    return undefined
++  }
++
++  const heuristicallyCacheable =
++    hopHeaders['last-modified'] &&
++    arrayIncludes(HEURISTICALLY_CACHEABLE_STATUS_CODES, hop.statusCode)
++  if (
++    !cacheControlHeader &&
++    !hopHeaders.expires &&
++    !heuristicallyCacheable &&
++    !cacheByDefault
++  ) {
++    return undefined
++  }
++
++  if (!canCacheResponse(cacheType, method, hop.statusCode, hopHeaders, hopCacheControl, reqHeaders)) {
++    return undefined
++  }
++
++  const age = Object.hasOwn(hopHeaders, 'age') ? getAge(hopHeaders.age) : undefined
++  if (age !== undefined && age >= MAX_RESPONSE_AGE) {
++    return undefined
++  }
++
++  const responseDate = Object.hasOwn(hopHeaders, 'date') ? getDate(hopHeaders.date) : undefined
++  if (responseDate === null) {
++    return undefined
++  }
++
++  const apparentAge = responseDate ? Math.max(0, hop.receivedAt - responseDate.getTime()) : 0
++  const currentAge = Math.max(apparentAge, age ?? 0)
++  const hasValidator =
++    (typeof hopHeaders.etag === 'string' && isEtagUsable(hopHeaders.etag)) ||
++    typeof hopHeaders['last-modified'] === 'string'
++  const freshnessLifetime =
++    determineStaleAt(
++      cacheType,
++      hop.receivedAt,
++      age,
++      hopHeaders,
++      responseDate,
++      hopCacheControl,
++      hasValidator
++    ) ?? cacheByDefault
++
++  if (freshnessLifetime === undefined) {
++    return undefined
++  }
++
++  return {
++    staleAt: hop.receivedAt - currentAge + freshnessLifetime,
++    // RFC 9111 §5.2.2.10: s-maxage implies proxy-revalidate for shared caches.
++    requiresRevalidation: cacheType === 'shared' && Object.hasOwn(hopCacheControl, 's-maxage')
++  }
++}
++
+ /**
+  * @param {string | string[]} dateHeader
+  * @returns {Date | null | undefined}
+--- a/lib/handler/redirect-handler.js
++++ b/lib/handler/redirect-handler.js
+@@ -47,7 +47,12 @@ class RedirectHandler {
+     this.maxRedirections = maxRedirections
+     this.handler = handler
+     this.history = []
+-    // Retain cache-control from suppressed redirect hops for an outer cache.
++    // Per-hop metadata for each intermediate (suppressed) redirect hop: the
++    // hop's status code and response headers. An outer cache uses it to honor a
++    // hop's storage policy (e.g. `no-store`, `no-cache`, `Vary: *`) that would
++    // otherwise be lost because the hop's response is not forwarded. It travels
++    // as a non-enumerable property of the history array so it reaches the cache
++    // without becoming part of the public request/response context.
+     Object.defineProperty(this.history, kRedirectCacheControl, {
+       value: [],
+       enumerable: false
+@@ -135,7 +140,14 @@ class RedirectHandler {
+       return
+     }
+ 
+-    this.history[kRedirectCacheControl].push(headers['cache-control'])
++    // This hop's response is suppressed (only its Location is used). Record its
++    // status and headers so an outer cache can honor a restrictive policy that
++    // would otherwise be lost when the final response is stored.
++    this.history[kRedirectCacheControl].push({
++      statusCode,
++      headers: { ...headers },
++      receivedAt: Date.now()
++    })
+ 
+     const { origin, pathname, search } = util.parseURL(new URL(this.location, this.opts.origin && new URL(this.opts.path, this.opts.origin)))
+     const path = search ? `${pathname}${search}` : pathname
+
+diff --git a/lib/handler/redirect-handler.js b/lib/handler/redirect-handler.js
+--- a/lib/handler/redirect-handler.js
++++ b/lib/handler/redirect-handler.js
+@@ -131,8 +131,12 @@ class RedirectHandler {
+       ? null
+       : headers.location
+ 
+-    if (this.opts.origin) {
+-      this.history.push(new URL(this.opts.path, this.opts.origin))
++    const requestUrl = this.opts.origin
++      ? buildRequestUrl(this.opts.origin, this.opts.path)
++      : undefined
++
++    if (requestUrl) {
++      this.history.push(requestUrl)
+     }
+ 
+     if (!this.location) {
+@@ -149,7 +153,7 @@ class RedirectHandler {
+       receivedAt: Date.now()
+     })
+ 
+-    const { origin, pathname, search } = util.parseURL(new URL(this.location, this.opts.origin && new URL(this.opts.path, this.opts.origin)))
++    const { origin, pathname, search } = util.parseURL(new URL(this.location, requestUrl))
+     const path = search ? `${pathname}${search}` : pathname
+ 
+     // Check for redirect loops by seeing if we've already visited this URL in our history
+@@ -216,6 +220,18 @@ class RedirectHandler {
+   }
+ }
+ 
++// The URL a request was actually sent to. `new URL(path, origin)` is not
++// equivalent: a path such as `//other.example/x` is parsed as a
++// protocol-relative URL and replaces the origin's host, so a hop to one origin
++// would be recorded as a hop to another.
++function buildRequestUrl (origin, path) {
++  const base = new URL(origin)
++  if (typeof path === 'string' && path[0] === '/') {
++    return new URL(`${base.origin}${path}`)
++  }
++  return new URL(path, base)
++}
++
+ // https://tools.ietf.org/html/rfc7231#section-6.4.4
+ function shouldRemoveHeader (header, removeContent, unknownOrigin) {
+   if (header.length === 4) {
+diff --git a/test/interceptors/redirect-double-slash-path.js b/test/interceptors/redirect-double-slash-path.js
+new file mode 100644
+--- /dev/null
++++ b/test/interceptors/redirect-double-slash-path.js
+@@ -0,0 +1,139 @@
++'use strict'
++
++const { test } = require('node:test')
++const assert = require('node:assert/strict')
++const { createServer } = require('node:http')
++const { once } = require('node:events')
++const { Agent, interceptors } = require('../../')
++const { createDeferredPromise } = require('../../lib/util/promise')
++
++// A redirect to `http://target//other.example/x` sends a request to `target`
++// with the path `//other.example/x`. The redirect handler must record (and
++// resolve relative redirects against) `http://target//other.example/x`, not
++// the protocol-relative reading `http://other.example/x`.
++
++async function listen (server) {
++  server.listen(0, '127.0.0.1')
++  await once(server, 'listening')
++  return server
++}
++
++async function closeServer (server) {
++  server.close()
++  await once(server, 'close')
++}
++
++function originOf (server) {
++  return `http://127.0.0.1:${server.address().port}`
++}
++
++test('cache does not store a cross-origin hop whose path names the cache key origin', async (t) => {
++  const hits = { trusted: 0, attacker: 0 }
++
++  const attacker = await listen(createServer((_req, res) => {
++    hits.attacker++
++    res.writeHead(200, { 'cache-control': 'public, max-age=600' })
++    res.end('attacker-content')
++  }))
++  const trusted = await listen(createServer((req, res) => {
++    hits.trusted++
++    if (req.url === '/start') {
++      res.writeHead(301, {
++        'cache-control': 'public, max-age=600',
++        location: `${originOf(attacker)}//127.0.0.1:${trusted.address().port}/start`
++      })
++      res.end()
++      return
++    }
++    res.end('trusted-content')
++  }))
++
++  const agent = new Agent().compose(
++    interceptors.redirect({ maxRedirections: 3 }),
++    interceptors.cache()
++  )
++
++  t.after(async () => {
++    await agent.close()
++    await closeServer(trusted)
++    await closeServer(attacker)
++  })
++
++  for (let i = 0; i < 2; i++) {
++    const res = await agent.request({ origin: originOf(trusted), path: '/start', method: 'GET' })
++    assert.equal(await res.body.text(), 'attacker-content')
++  }
++
++  // Both requests reached the network: nothing was stored under the trusted key.
++  assert.deepEqual(hits, { trusted: 2, attacker: 2 })
++})
++
++test('redirect history records the origin a double-slash path was sent to', async (t) => {
++  const target = await listen(createServer((_req, res) => res.end('done')))
++  const first = await listen(createServer((_req, res) => {
++    res.writeHead(302, { location: `${originOf(target)}//example.com/x?q=1` })
++    res.end()
++  }))
++
++  const agent = new Agent().compose(interceptors.redirect({ maxRedirections: 2 }))
++
++  t.after(async () => {
++    await agent.close()
++    await closeServer(first)
++    await closeServer(target)
++  })
++
++  const { promise, resolve, reject } = createDeferredPromise()
++  let history
++  agent.dispatch({ origin: originOf(first), path: '/', method: 'GET' }, {
++    onRequestStart (_controller, context) { history = context.history },
++    onResponseStart () {},
++    onResponseData () {},
++    onResponseEnd () { resolve() },
++    onResponseError (_controller, err) { reject(err) }
++  })
++  await promise
++
++  assert.deepEqual(history.map(String), [
++    `${originOf(first)}/`,
++    `${originOf(target)}//example.com/x?q=1`
++  ])
++})
++
++test('a relative Location is resolved against the origin a double-slash path was sent to', async (t) => {
++  const seen = { first: [], target: [] }
++
++  const target = await listen(createServer((req, res) => {
++    seen.target.push(req.url)
++    if (req.url.startsWith('//')) {
++      res.writeHead(302, { location: '/landing' })
++      res.end()
++      return
++    }
++    res.end('target-landing')
++  }))
++  const first = await listen(createServer((req, res) => {
++    seen.first.push(req.url)
++    if (req.url === '/') {
++      res.writeHead(302, { location: `${originOf(target)}//127.0.0.1:${first.address().port}/x` })
++      res.end()
++      return
++    }
++    res.end('first-landing')
++  }))
++
++  const agent = new Agent().compose(interceptors.redirect({ maxRedirections: 3 }))
++
++  t.after(async () => {
++    await agent.close()
++    await closeServer(first)
++    await closeServer(target)
++  })
++
++  const res = await agent.request({ origin: originOf(first), path: '/', method: 'GET' })
++  assert.equal(await res.body.text(), 'target-landing')
++  assert.deepEqual(seen, {
++    first: ['/'],
++    target: [`//127.0.0.1:${first.address().port}/x`, '/landing']
++  })
++})
+
+--- a/lib/api/api-stream.js
++++ b/lib/api/api-stream.js
+@@ -56,6 +56,9 @@ class StreamHandler extends AsyncResource {
+     this.trailers = null
+     this.body = body
+     this.onInfo = onInfo || null
++    // Set once the factory's writable is tracked: from then on its lifecycle
++    // owns the callback, which must not be invoked from onError.
++    this.responseStarted = false
+ 
+     if (util.isStream(body)) {
+       body.on('error', (err) => {
+@@ -122,13 +125,17 @@ class StreamHandler extends AsyncResource {
+       }
+ 
+       this.callback = null
+-      this.runInAsyncScope(callback, null, err || null, { opaque, trailers })
++      if (callback) {
++        this.runInAsyncScope(callback, null, err || null, { opaque, trailers })
++      }
+ 
+       if (err) {
+         abort()
+       }
+     })
+ 
++    this.responseStarted = true
++
+     res.on('drain', resume)
+ 
+     this.res = res
+@@ -170,7 +177,7 @@ class StreamHandler extends AsyncResource {
+     if (res) {
+       this.res = null
+       util.destroy(res, err)
+-    } else if (callback) {
++    } else if (callback && !this.responseStarted) {
+       this.callback = null
+       queueMicrotask(() => {
+         this.runInAsyncScope(callback, null, err, { opaque })
+--- /dev/null
++++ b/test/client-stream-body-error.js
+@@ -0,0 +1,150 @@
++'use strict'
++
++const { test } = require('node:test')
++const assert = require('node:assert')
++const { once } = require('node:events')
++const { createServer } = require('node:http')
++const { createSecureServer } = require('node:http2')
++const { Readable, Writable } = require('node:stream')
++const pem = require('@metcoder95/https-pem')
++
++const { Client } = require('..')
++const { createDeferredPromise } = require('../lib/util/promise')
++
++function trackUncaught (t) {
++  const errors = []
++  const onUncaught = (err) => { errors.push(err) }
++  process.on('uncaughtException', onUncaught)
++  t.after(() => process.removeListener('uncaughtException', onUncaught))
++  return errors
++}
++
++async function setup (t, protocol, onRequest) {
++  let server
++  let client
++
++  if (protocol === 'h2') {
++    server = createSecureServer(await pem.generate({ opts: { keySize: 2048 } }))
++    server.on('stream', (stream) => {
++      // A client-side reset surfaces here as ECONNRESET; without a listener it
++      // would leak into the next test as an uncaught exception.
++      stream.on('error', () => {})
++      onRequest({
++        writeHead: (status) => stream.respond({ ':status': status }),
++        write: (chunk) => stream.write(chunk),
++        readBody: () => stream.resume(),
++        end: (chunk) => stream.end(chunk)
++      })
++    })
++  } else {
++    server = createServer((req, res) => onRequest({
++      writeHead: (status) => res.writeHead(status),
++      write: (chunk) => res.write(chunk),
++      readBody: () => req.resume(),
++      end: (chunk) => res.end(chunk)
++    }))
++  }
++
++  server.listen(0)
++  await once(server, 'listening')
++  t.after(() => server.close())
++
++  if (protocol === 'h2') {
++    client = new Client(`https://localhost:${server.address().port}`, {
++      allowH2: true,
++      connect: { rejectUnauthorized: false }
++    })
++  } else {
++    client = new Client(`http://localhost:${server.address().port}`)
++  }
++  t.after(() => client.destroy())
++
++  return client
++}
++
++for (const protocol of ['h1', 'h2']) {
++  test(`stream() invokes the callback once when the request body errors after the response started (${protocol})`, async (t) => {
++    const uncaught = trackUncaught(t)
++
++    const client = await setup(t, protocol, (res) => {
++      res.writeHead(200)
++      res.write('partial')
++    })
++
++    const uploadError = new Error('upload source failed')
++    let sentFirstChunk = false
++    // Sends one chunk, then stays pending until it is destroyed.
++    const body = new Readable({
++      read () {
++        if (!sentFirstChunk) {
++          sentFirstChunk = true
++          this.push(Buffer.alloc(1024, 'a'))
++        }
++      }
++    })
++
++    let writable
++    let calls = 0
++    const { promise: callbackCalled, resolve } = createDeferredPromise()
++
++    client.stream({ path: '/', method: 'POST', body }, ({ statusCode }) => {
++      assert.strictEqual(statusCode, 200)
++      writable = new Writable({
++        write (chunk, encoding, callback) {
++          // The response has started: the application's upload source now fails.
++          body.destroy(uploadError)
++          callback()
++        }
++      })
++      return writable
++    }, (err) => {
++      calls++
++      assert.strictEqual(err, uploadError)
++      resolve()
++    })
++
++    await callbackCalled
++    if (!writable.closed) {
++      await once(writable, 'close')
++    }
++    await new Promise((resolve) => setImmediate(resolve))
++
++    assert.deepStrictEqual(uncaught, [])
++    assert.strictEqual(calls, 1)
++  })
++
++  test(`stream() with a Readable request body completes normally (${protocol})`, async (t) => {
++    const uncaught = trackUncaught(t)
++
++    const client = await setup(t, protocol, (res) => {
++      res.readBody()
++      res.writeHead(200)
++      res.end('hello')
++    })
++
++    const chunks = []
++    let calls = 0
++    const { promise: callbackCalled, resolve } = createDeferredPromise()
++
++    client.stream({ path: '/', method: 'POST', body: Readable.from([Buffer.from('payload')]) }, ({ statusCode }) => {
++      assert.strictEqual(statusCode, 200)
++      return new Writable({
++        write (chunk, encoding, callback) {
++          chunks.push(chunk)
++          callback()
++        }
++      })
++    }, (err) => {
++      calls++
++      assert.ifError(err)
++      resolve()
++    })
++
++    await callbackCalled
++    await client.close()
++
++    assert.strictEqual(Buffer.concat(chunks).toString(), 'hello')
++    assert.deepStrictEqual(uncaught, [])
++    assert.strictEqual(calls, 1)
++  })
++}
+--- /dev/null
++++ b/test/http2-stream-session-destroy.js
+@@ -0,0 +1,77 @@
++'use strict'
++
++const { test } = require('node:test')
++const assert = require('node:assert')
++const { once } = require('node:events')
++const { createSecureServer } = require('node:http2')
++const { Readable, Writable } = require('node:stream')
++const pem = require('@metcoder95/https-pem')
++
++const { Client } = require('..')
++const { createDeferredPromise } = require('../lib/util/promise')
++
++test('stream() survives an h2 session destroy after a partial response while the Readable body is still uploading', async (t) => {
++  const uncaught = []
++  const onUncaught = (err) => { uncaught.push(err) }
++  process.on('uncaughtException', onUncaught)
++  t.after(() => process.removeListener('uncaughtException', onUncaught))
++
++  const server = createSecureServer(await pem.generate({ opts: { keySize: 2048 } }))
++  server.on('stream', (stream) => {
++    // Never read the request body: send headers and a few bytes, then kill the session.
++    stream.respond({ ':status': 200 })
++    stream.write('partial', () => {
++      stream.session.destroy()
++    })
++  })
++
++  server.listen(0)
++  await once(server, 'listening')
++  t.after(() => server.close())
++
++  const client = new Client(`https://localhost:${server.address().port}`, {
++    allowH2: true,
++    connect: { rejectUnauthorized: false }
++  })
++  t.after(() => client.destroy())
++
++  const total = 1024 * 1024
++  let sent = 0
++  const body = new Readable({
++    read () {
++      if (sent >= total) {
++        this.push(null)
++        return
++      }
++      sent += 16384
++      this.push(Buffer.alloc(16384, 'a'))
++    }
++  })
++
++  let writable
++  let calls = 0
++  const { promise: callbackCalled, resolve } = createDeferredPromise()
++
++  client.stream({ path: '/', method: 'POST', body }, ({ statusCode }) => {
++    assert.strictEqual(statusCode, 200)
++    writable = new Writable({
++      write (chunk, encoding, callback) {
++        callback()
++      }
++    })
++    return writable
++  }, (err) => {
++    calls++
++    assert.ok(err instanceof Error)
++    resolve()
++  })
++
++  await callbackCalled
++  if (!writable.closed) {
++    await once(writable, 'close')
++  }
++  await new Promise((resolve) => setImmediate(resolve))
++
++  assert.deepStrictEqual(uncaught, [])
++  assert.strictEqual(calls, 1)
++})
+
+--- a/docs/docs/api/EnvHttpProxyAgent.md
++++ b/docs/docs/api/EnvHttpProxyAgent.md
+@@ -24,6 +24,15 @@ Extends: [`AgentOptions`](/docs/docs/api/Agent.md#parameter-agentoptions)
+ * **httpsProxy** `string` (optional) - When set, it will override the `HTTPS_PROXY` environment variable.
+ * **noProxy** `string` (optional) - When set, it will override the `NO_PROXY` environment variable.
+ 
++The TLS options for the connection to the target server, given as `requestTls`
++or as a `connect` object, apply on every route: direct (no proxy configured),
++hosts matching `noProxy`, and proxied through an HTTP, HTTPS, or SOCKS5 proxy.
++When both are set they are merged key by key, and keys set in `connect` take
++precedence over `requestTls` on every route. `proxyTls` applies only to the connection to the
++proxy server, and the target TLS options are never applied to it. When `connect`
++is a function it is used as-is on direct routes, where `requestTls` is then not
++applied, and it is not used on proxied routes.
++
+ Examples:
+ 
+ ```js
+--- a/lib/dispatcher/env-http-proxy-agent.js
++++ b/lib/dispatcher/env-http-proxy-agent.js
+@@ -21,18 +21,36 @@ class EnvHttpProxyAgent extends DispatcherBase {
+ 
+     const { httpProxy, httpsProxy, noProxy, ...agentOpts } = opts
+ 
+-    this[kNoProxyAgent] = new Agent(agentOpts)
++    // The environment picks the route (direct, NO_PROXY or proxied), so the
++    // TLS options for the target must apply on every route, merged the same
++    // way: field by field, `connect` over `requestTls` over `tls`. The direct
++    // Agent reads them from `connect` and `tls`, a ProxyAgent from
++    // `requestTls`. A `connect` function is a custom connector: it is used
++    // as-is on direct routes and cannot be applied to the target of a proxy.
++    const { connect, tls, requestTls } = agentOpts
++    const connectOpts = typeof connect === 'function' ? undefined : connect
++    const tlsOpts = typeof tls === 'object' ? tls : undefined
++
++    this[kNoProxyAgent] = new Agent(
++      requestTls && typeof connect !== 'function'
++        ? { ...agentOpts, connect: { ...requestTls, ...connect } }
++        : agentOpts
++    )
++
++    const proxyOpts = connectOpts || tlsOpts
++      ? { ...agentOpts, requestTls: { ...tlsOpts, ...requestTls, ...connectOpts } }
++      : agentOpts
+ 
+     const HTTP_PROXY = httpProxy ?? process.env.http_proxy ?? process.env.HTTP_PROXY
+     if (HTTP_PROXY) {
+-      this[kHttpProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTP_PROXY })
++      this[kHttpProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTP_PROXY })
+     } else {
+       this[kHttpProxyAgent] = this[kNoProxyAgent]
+     }
+ 
+     const HTTPS_PROXY = httpsProxy ?? process.env.https_proxy ?? process.env.HTTPS_PROXY
+     if (HTTPS_PROXY) {
+-      this[kHttpsProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTPS_PROXY })
++      this[kHttpsProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTPS_PROXY })
+     } else {
+       this[kHttpsProxyAgent] = this[kHttpProxyAgent]
+     }
+--- /dev/null
++++ b/test/env-http-proxy-agent-request-tls.js
+@@ -0,0 +1,371 @@
++'use strict'
++
++const { test } = require('node:test')
++const assert = require('node:assert')
++const { once } = require('node:events')
++const { readFileSync } = require('node:fs')
++const { join } = require('node:path')
++const { createServer } = require('node:https')
++const { createServer: createHttpServer } = require('node:http')
++const { createProxy } = require('proxy')
++const { EnvHttpProxyAgent, request, buildConnector } = require('..')
++const { TestSocks5Server } = require('./fixtures/socks5-test-server')
++
++const ca = readFileSync(join(__dirname, 'fixtures', 'ca.pem'), 'utf8')
++const key = readFileSync(join(__dirname, 'fixtures', 'key.pem'), 'utf8')
++const cert = readFileSync(join(__dirname, 'fixtures', 'cert.pem'), 'utf8')
++
++const PROXY_ENV_VARS = ['HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy']
++
++function pinned () {
++  return new Error('pinned')
++}
++
++function accepted () {}
++
++function clearProxyEnv (t) {
++  const saved = {}
++  for (const name of PROXY_ENV_VARS) {
++    if (name in process.env) {
++      saved[name] = process.env[name]
++      delete process.env[name]
++    }
++  }
++  t.after(() => {
++    for (const name of PROXY_ENV_VARS) {
++      delete process.env[name]
++    }
++    Object.assign(process.env, saved)
++  })
++}
++
++async function startServer (t) {
++  const server = createServer({ key, cert }, (req, res) => {
++    res.end('ok')
++  })
++  // The SOCKS5 test server does not close its upstream socket when the client
++  // goes away, which would leave a TLS handshake pending on the target.
++  const sockets = new Set()
++  server.on('connection', (socket) => {
++    sockets.add(socket)
++    socket.on('close', () => sockets.delete(socket))
++  })
++  server.listen(0)
++  await once(server, 'listening')
++  t.after(() => {
++    server.close()
++    for (const socket of sockets) {
++      socket.destroy()
++    }
++  })
++  return `https://localhost:${server.address().port}`
++}
++
++async function startProxy (t) {
++  const proxy = createProxy(createHttpServer())
++  proxy.listen(0)
++  await once(proxy, 'listening')
++  t.after(() => proxy.close())
++  return proxy
++}
++
++async function startTlsProxy (t) {
++  const proxy = createProxy(createServer({ key, cert }))
++  proxy.listen(0)
++  await once(proxy, 'listening')
++  t.after(() => proxy.close())
++  return proxy
++}
++
++// Each proxied route returns the EnvHttpProxyAgent options that select it and
++// the number of tunnels the proxy has opened so far.
++const proxiedRoutes = {
++  async 'http:// proxy from HTTP_PROXY' (t) {
++    const proxy = await startProxy(t)
++    let tunnels = 0
++    proxy.on('connect', () => tunnels++)
++    process.env.HTTP_PROXY = `http://localhost:${proxy.address().port}`
++    return { opts: {}, tunnels: () => tunnels }
++  },
++  async 'https:// proxy from HTTPS_PROXY' (t) {
++    const proxy = await startTlsProxy(t)
++    let tunnels = 0
++    proxy.on('connect', () => tunnels++)
++    process.env.HTTPS_PROXY = `https://localhost:${proxy.address().port}`
++    return { opts: { proxyTls: { ca, servername: 'agent1' } }, tunnels: () => tunnels }
++  },
++  async 'socks5:// proxy from the httpsProxy option' (t) {
++    const proxy = new TestSocks5Server()
++    const { port } = await proxy.listen(0, '127.0.0.1')
++    t.after(() => proxy.close())
++    let tunnels = 0
++    proxy.server.on('connection', () => tunnels++)
++    return { opts: { httpsProxy: `socks5://127.0.0.1:${port}` }, tunnels: () => tunnels }
++  }
++}
++
++const routes = {
++  async direct () {
++    return { opts: {}, tunnels: () => 0 }
++  },
++  async 'NO_PROXY' (t) {
++    const proxy = await startProxy(t)
++    proxy.on('connect', () => assert.fail('NO_PROXY host must not be proxied'))
++    return { opts: { httpsProxy: `http://localhost:${proxy.address().port}`, noProxy: 'localhost' }, tunnels: () => 0 }
++  },
++  ...proxiedRoutes
++}
++
++test('requestTls.checkServerIdentity is applied when no proxy is configured', async (t) => {
++  clearProxyEnv(t)
++  const origin = await startServer(t)
++
++  const dispatcher = new EnvHttpProxyAgent({
++    requestTls: { ca, servername: 'agent1', checkServerIdentity: pinned }
++  })
++  t.after(() => dispatcher.close())
++
++  await assert.rejects(request(origin, { dispatcher }), { message: 'pinned' })
++})
++
++test('requestTls.ca is applied when no proxy is configured', async (t) => {
++  clearProxyEnv(t)
++  const origin = await startServer(t)
++
++  const dispatcher = new EnvHttpProxyAgent({
++    requestTls: { ca, servername: 'agent1' }
++  })
++  t.after(() => dispatcher.close())
++
++  const { statusCode, body } = await request(origin, { dispatcher })
++  assert.strictEqual(statusCode, 200)
++  assert.strictEqual(await body.text(), 'ok')
++})
++
++test('requestTls is applied to hosts matching noProxy', async (t) => {
++  const origin = await startServer(t)
++  const proxy = await startProxy(t)
++  proxy.on('connect', () => assert.fail('NO_PROXY host must not be proxied'))
++  const proxyUrl = `http://localhost:${proxy.address().port}`
++
++  const pinnedDispatcher = new EnvHttpProxyAgent({
++    httpProxy: proxyUrl,
++    httpsProxy: proxyUrl,
++    noProxy: 'localhost',
++    requestTls: { ca, servername: 'agent1', checkServerIdentity: pinned }
++  })
++  t.after(() => pinnedDispatcher.close())
++
++  await assert.rejects(request(origin, { dispatcher: pinnedDispatcher }), { message: 'pinned' })
++
++  const dispatcher = new EnvHttpProxyAgent({
++    httpProxy: proxyUrl,
++    httpsProxy: proxyUrl,
++    noProxy: 'localhost',
++    requestTls: { ca, servername: 'agent1' }
++  })
++  t.after(() => dispatcher.close())
++
++  const { statusCode, body } = await request(origin, { dispatcher })
++  assert.strictEqual(statusCode, 200)
++  assert.strictEqual(await body.text(), 'ok')
++})
++
++// Field by field, connect takes precedence over requestTls, which takes
++// precedence over the top-level tls option, whichever route a request takes.
++const precedenceCases = [
++  {
++    name: 'connect over requestTls',
++    opts: {
++      requestTls: { ca, servername: 'agent1', checkServerIdentity: accepted },
++      connect: { checkServerIdentity: pinned }
++    },
++    rejects: true
++  },
++  {
++    name: 'connect over requestTls (reversed)',
++    opts: {
++      requestTls: { ca, servername: 'agent1', checkServerIdentity: pinned },
++      connect: { checkServerIdentity: accepted }
++    },
++    rejects: false
++  },
++  {
++    name: 'requestTls over tls',
++    opts: {
++      tls: { ca, servername: 'agent1', checkServerIdentity: accepted },
++      requestTls: { checkServerIdentity: pinned }
++    },
++    rejects: true
++  },
++  {
++    name: 'requestTls over tls (reversed)',
++    opts: {
++      tls: { ca, servername: 'agent1', checkServerIdentity: pinned },
++      requestTls: { checkServerIdentity: accepted }
++    },
++    rejects: false
++  },
++  {
++    name: 'connect over tls',
++    opts: {
++      tls: { ca, servername: 'agent1', checkServerIdentity: accepted },
++      connect: { checkServerIdentity: pinned }
++    },
++    rejects: true
++  },
++  {
++    name: 'connect over tls (reversed)',
++    opts: {
++      tls: { ca, servername: 'agent1', checkServerIdentity: pinned },
++      connect: { checkServerIdentity: accepted }
++    },
++    rejects: false
++  }
++]
++
++for (const [routeName, startRoute] of Object.entries(routes)) {
++  test(`tls, connect and requestTls combine the same way on the ${routeName} route`, async (t) => {
++    clearProxyEnv(t)
++    const origin = await startServer(t)
++    const route = await startRoute(t)
++
++    for (const { name, opts, rejects } of precedenceCases) {
++      const dispatcher = new EnvHttpProxyAgent({ ...route.opts, ...opts })
++      t.after(() => dispatcher.close())
++
++      if (rejects) {
++        await assert.rejects(request(origin, { dispatcher }), { message: 'pinned' }, name)
++      } else {
++        const { statusCode, body } = await request(origin, { dispatcher })
++        assert.strictEqual(statusCode, 200, name)
++        assert.strictEqual(await body.text(), 'ok', name)
++      }
++    }
++
++    if (routeName in proxiedRoutes) {
++      assert.ok(route.tunnels() >= precedenceCases.length)
++    } else {
++      assert.strictEqual(route.tunnels(), 0)
++    }
++  })
++}
++
++test('a connect function is used as-is on direct routes', async (t) => {
++  clearProxyEnv(t)
++  const origin = await startServer(t)
++
++  const connector = buildConnector({ ca, servername: 'agent1' })
++  let calls = 0
++  const dispatcher = new EnvHttpProxyAgent({
++    requestTls: { checkServerIdentity: pinned },
++    connect (opts, cb) {
++      calls++
++      return connector(opts, cb)
++    }
++  })
++  t.after(() => dispatcher.close())
++
++  const { statusCode, body } = await request(origin, { dispatcher })
++  assert.strictEqual(statusCode, 200)
++  assert.strictEqual(await body.text(), 'ok')
++  assert.strictEqual(calls, 1)
++})
++
++test('requestTls is still applied to the target on proxied routes', async (t) => {
++  const origin = await startServer(t)
++  const proxy = await startProxy(t)
++  let tunnels = 0
++  proxy.on('connect', () => tunnels++)
++  const proxyUrl = `http://localhost:${proxy.address().port}`
++
++  const dispatcher = new EnvHttpProxyAgent({
++    httpProxy: proxyUrl,
++    httpsProxy: proxyUrl,
++    noProxy: '',
++    requestTls: { ca, servername: 'agent1' }
++  })
++  t.after(() => dispatcher.close())
++
++  const { statusCode, body } = await request(origin, { dispatcher })
++  assert.strictEqual(statusCode, 200)
++  assert.strictEqual(await body.text(), 'ok')
++  assert.strictEqual(tunnels, 1)
++})
++
++for (const [routeName, startRoute] of Object.entries(proxiedRoutes)) {
++  test(`connect TLS options are applied to the target through the ${routeName}`, async (t) => {
++    clearProxyEnv(t)
++    const origin = await startServer(t)
++    const route = await startRoute(t)
++
++    const pinnedDispatcher = new EnvHttpProxyAgent({
++      ...route.opts,
++      connect: { ca, servername: 'agent1', checkServerIdentity: pinned }
++    })
++    t.after(() => pinnedDispatcher.close())
++
++    await assert.rejects(request(origin, { dispatcher: pinnedDispatcher }), { message: 'pinned' })
++    assert.ok(route.tunnels() > 0)
++
++    const dispatcher = new EnvHttpProxyAgent({
++      ...route.opts,
++      connect: { ca, servername: 'agent1' }
++    })
++    t.after(() => dispatcher.close())
++
++    const { statusCode, body } = await request(origin, { dispatcher })
++    assert.strictEqual(statusCode, 200)
++    assert.strictEqual(await body.text(), 'ok')
++  })
++
++  test(`top-level tls options are applied to the target through the ${routeName}`, async (t) => {
++    clearProxyEnv(t)
++    const origin = await startServer(t)
++    const route = await startRoute(t)
++
++    const dispatcher = new EnvHttpProxyAgent({
++      ...route.opts,
++      tls: { ca, servername: 'agent1', checkServerIdentity: pinned }
++    })
++    t.after(() => dispatcher.close())
++
++    await assert.rejects(request(origin, { dispatcher }), { message: 'pinned' })
++    assert.ok(route.tunnels() > 0)
++  })
++}
++
++test('proxyTls and connect each apply only to their own connection', async (t) => {
++  clearProxyEnv(t)
++  const origin = await startServer(t)
++  const proxy = await startTlsProxy(t)
++  let tunnels = 0
++  proxy.on('connect', () => tunnels++)
++  const httpsProxy = `https://localhost:${proxy.address().port}`
++
++  const checked = []
++  const dispatcher = new EnvHttpProxyAgent({
++    httpsProxy,
++    proxyTls: { ca, servername: 'agent1', checkServerIdentity: () => { checked.push('proxy') } },
++    connect: { ca, servername: 'agent1', checkServerIdentity: () => { checked.push('target') } }
++  })
++  t.after(() => dispatcher.close())
++
++  const { statusCode, body } = await request(origin, { dispatcher })
++  assert.strictEqual(statusCode, 200)
++  assert.strictEqual(await body.text(), 'ok')
++  assert.deepStrictEqual(checked, ['proxy', 'target'])
++  assert.strictEqual(tunnels, 1)
++
++  // The CA trusted for the proxy is not trusted for the target...
++  const proxyOnly = new EnvHttpProxyAgent({ httpsProxy, proxyTls: { ca, servername: 'agent1' } })
++  t.after(() => proxyOnly.close())
++  await assert.rejects(request(origin, { dispatcher: proxyOnly }), { code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' })
++  assert.strictEqual(tunnels, 2)
++
++  // ...and the CA trusted for the target is not trusted for the proxy.
++  const targetOnly = new EnvHttpProxyAgent({ httpsProxy, connect: { ca, servername: 'agent1' } })
++  t.after(() => targetOnly.close())
++  await assert.rejects(request(origin, { dispatcher: targetOnly }), { code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' })
++  assert.strictEqual(tunnels, 2)
++})
+
+--- a/lib/handler/redirect-handler.js
++++ b/lib/handler/redirect-handler.js
+@@ -153,8 +153,17 @@ class RedirectHandler {
+     // Remove headers referring to the original URL.
+     // By default it is Host only, unless it's a 303 (see below), which removes also all Content-* headers.
+     // https://tools.ietf.org/html/rfc7231#section-6.4
+-    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, this.opts.origin !== origin)
++    // this.opts.origin may be a URL object or a non-canonical string, while
++    // origin is always URL.origin, so compare normalized origins.
++    const crossOrigin = !this.opts.origin || new URL(this.opts.origin).origin !== origin
++    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, crossOrigin)
+     this.opts.path = path
++    if (crossOrigin && this.opts.servername != null) {
++      // A TLS servername chosen for the original host must not be used to
++      // verify the certificate of another origin. Let the next request derive
++      // it from the new host instead.
++      this.opts.servername = null
++    }
+     this.opts.origin = origin
+     this.opts.query = null
+   }
+--- /dev/null
++++ b/test/interceptors/redirect-servername.js
+@@ -0,0 +1,92 @@
++'use strict'
++
++const { test, after } = require('node:test')
++const assert = require('node:assert/strict')
++const { once } = require('node:events')
++const { readFileSync } = require('node:fs')
++const { join } = require('node:path')
++const https = require('node:https')
++const { Agent, interceptors, request } = require('../..')
++
++// The fixture certificate is issued to `agent1` only. The redirect target is
++// reached as `b.test`, so a correct TLS check must reject its certificate.
++const key = readFileSync(join(__dirname, '..', 'fixtures', 'key.pem'))
++const cert = readFileSync(join(__dirname, '..', 'fixtures', 'cert.pem'))
++const ca = readFileSync(join(__dirname, '..', 'fixtures', 'ca.pem'))
++
++const lookup = (_hostname, opts, cb) => opts?.all
++  ? cb(null, [{ address: '127.0.0.1', family: 4 }])
++  : cb(null, '127.0.0.1', 4)
++const dnsLookup = (_origin, _opts, cb) => cb(null, [{ address: '127.0.0.1', family: 4, ttl: 1000 }])
++
++async function listen (handler) {
++  const server = https.createServer({ key, cert }, handler)
++  server.listen(0, '127.0.0.1')
++  await once(server, 'listening')
++  after(() => server.close())
++  return server
++}
++
++async function setup () {
++  const target = await listen((req, res) => res.end('target'))
++  const first = await listen((req, res) => {
++    if (req.url === '/same-origin') {
++      res.writeHead(302, { location: '/landing' })
++      res.end()
++      return
++    }
++    if (req.url === '/landing') {
++      res.end('landing')
++      return
++    }
++    res.writeHead(302, { location: `https://b.test:${target.address().port}/` })
++    res.end()
++  })
++  return { target, first }
++}
++
++function agent (...extra) {
++  const dispatcher = new Agent({ connect: { ca, lookup } })
++    .compose(interceptors.redirect({ maxRedirections: 2 }), ...extra)
++  after(() => dispatcher.close())
++  return dispatcher
++}
++
++test('a request servername is not used to verify a cross-origin redirect target', async () => {
++  const { first } = await setup()
++
++  await assert.rejects(
++    request(`https://127.0.0.1:${first.address().port}/`, { dispatcher: agent(), servername: 'agent1' }),
++    { code: 'ERR_TLS_CERT_ALTNAME_INVALID' }
++  )
++})
++
++test('the dns interceptor servername is not used to verify a cross-origin redirect target', async () => {
++  const { first } = await setup()
++
++  await assert.rejects(
++    request(`https://agent1:${first.address().port}/`, { dispatcher: agent(interceptors.dns({ lookup: dnsLookup })) }),
++    { code: 'ERR_TLS_CERT_ALTNAME_INVALID' }
++  )
++})
++
++test('a request servername is kept for a same-origin redirect', async () => {
++  const { first } = await setup()
++
++  const res = await request(`https://127.0.0.1:${first.address().port}/same-origin`, { dispatcher: agent(), servername: 'agent1' })
++  assert.equal(res.statusCode, 200)
++  assert.equal(await res.body.text(), 'landing')
++})
++
++test('a request servername is kept for a same-origin redirect when origin is a URL', async () => {
++  const { first } = await setup()
++
++  const res = await agent().request({
++    origin: new URL(`https://127.0.0.1:${first.address().port}`),
++    path: '/same-origin',
++    method: 'GET',
++    servername: 'agent1'
++  })
++  assert.equal(res.statusCode, 200)
++  assert.equal(await res.body.text(), 'landing')
++})
+
+--- a/lib/dispatcher/client-h1.js
++++ b/lib/dispatcher/client-h1.js
+@@ -371,9 +371,31 @@
+   finish () {
+     assert(currentParser === null)
+     assert(this.ptr != null)
+-    assert(!this.paused)
+ 
+     const { llhttp } = this
++
++    // The peer closed the connection. If the body parser was paused by
++    // backpressure we must finish parsing before signalling EOF, otherwise
++    // llhttp_finish() would crash (it used to assert !paused) or report a
++    // half-parsed message. Backpressure is advisory here: onData keeps buffering
++    // delivered bytes into the response stream, so resume across pauses and
++    // drain whatever is still buffered on the socket. A Content-Length/chunked
++    // body reaches on_message_complete during execute(); an EOF-delimited body
++    // stays paused (its length is unknown) and is completed by llhttp_finish().
++    if (this.paused) {
++      let data
++      do {
++        llhttp.llhttp_resume(this.ptr)
++        this.paused = false
++        data = this.socket.read() || EMPTY_BUF
++        this.execute(data)
++      } while (this.paused && data.length > 0)
++
++      if (this.paused) {
++        llhttp.llhttp_resume(this.ptr)
++        this.paused = false
++      }
++    }
+ 
+     let ret
+ 
