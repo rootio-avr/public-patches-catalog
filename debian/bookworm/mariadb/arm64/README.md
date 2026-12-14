@@ -15,6 +15,7 @@ https://sources.debian.org/src/mariadb/1:10.11.19-0+deb12u1/
 - CVE-2026-92262
 - CVE-2026-97380
 - CVE-2026-144663
+- CVE-2026-101796
 
 ## How to Apply:
 1. Obtain the source package: `apt source mariadb`
