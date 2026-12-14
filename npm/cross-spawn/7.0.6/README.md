@@ -6,6 +6,7 @@ unknown
 ## Affected CVEs:
 - CVE-2026-137199
 - CVE-2026-137198
+- CVE-2026-137197
 
 ## How to Apply:
 1. Clone or download the source code for cross-spawn
