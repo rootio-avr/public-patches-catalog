@@ -5,6 +5,7 @@ unknown
 
 ## Affected CVEs:
 - GHSA-6q48-6c7w-9gw2
+- CVE-2026-144304
 
 ## How to Apply:
 1. Clone or download the source code for certifi
