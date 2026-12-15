@@ -6,6 +6,7 @@ unknown
 ## Affected CVEs:
 - AIKIDO-2026-387556
 - AIKIDO-2026-826619
+- GHSA-qx2q-xxw7-587f
 
 ## How to Apply:
 1. Clone or download the source code for rich-rst
