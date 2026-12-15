@@ -1,0 +1,412 @@
+--- a/strawberry/extensions/max_aliases.py
++++ b/strawberry/extensions/max_aliases.py
+@@ -57,8 +57,14 @@
+                 for def_ in document.definitions
+                 if isinstance(def_, OperationDefinitionNode)
+             )
++            # A fragment selects the same fields wherever it is spread, so its
++            # alias count is computed once per document and reused by every
++            # spread (and every operation) that references it
++            fragment_counts: dict[str, int] = {}
+             total_aliases = sum(
+-                count_fields_with_alias(def_node, fragments)
++                count_fields_with_alias(
++                    def_node, fragments, fragment_counts=fragment_counts
++                )
+                 for def_node in def_that_can_contain_alias
+             )
+             if total_aliases > max_alias_count:
+@@ -79,13 +85,25 @@
+     ),
+     fragments: Mapping[str, FragmentDefinitionNode] | None = None,
+     visited_fragments: frozenset[str] | None = None,
++    fragment_counts: dict[str, int] | None = None,
+ ) -> int:
++    """Count the aliased fields selected by ``selection_set_owner``.
++
++    Fragment spreads are expanded, so an alias inside a fragment is counted once
++    per spread. ``visited_fragments`` holds the fragments on the current path and
++    stops cyclic documents from recursing forever; ``fragment_counts`` memoises
++    the count of every fragment walked so far, so a fragment that is spread many
++    times (or by many operations) is walked once instead of once per spread.
++    """
+     if selection_set_owner.selection_set is None:
+         return 0
+ 
+     if visited_fragments is None:
+         visited_fragments = frozenset()
+ 
++    if fragment_counts is None:
++        fragment_counts = {}
++
+     result = 0
+ 
+     for selection in selection_set_owner.selection_set.selections:
+@@ -95,18 +113,24 @@
+             isinstance(selection, (FieldNode, InlineFragmentNode))
+             and selection.selection_set
+         ):
+-            result += count_fields_with_alias(selection, fragments, visited_fragments)
++            result += count_fields_with_alias(
++                selection, fragments, visited_fragments, fragment_counts
++            )
+         if isinstance(selection, FragmentSpreadNode) and fragments:
+             fragment_name = selection.name.value
+             fragment = fragments.get(fragment_name)
+             if fragment is None or fragment_name in visited_fragments:
+                 continue
+ 
+-            result += count_fields_with_alias(
+-                fragment,
+-                fragments,
+-                visited_fragments | {fragment_name},
+-            )
++            if fragment_name not in fragment_counts:
++                fragment_counts[fragment_name] = count_fields_with_alias(
++                    fragment,
++                    fragments,
++                    visited_fragments | {fragment_name},
++                    fragment_counts,
++                )
++
++            result += fragment_counts[fragment_name]
+ 
+     return result
+ 
+--- a/strawberry/extensions/query_depth_limiter.py
++++ b/strawberry/extensions/query_depth_limiter.py
+@@ -29,7 +29,7 @@
+ 
+ import re
+ from collections.abc import Callable
+-from dataclasses import dataclass
++from dataclasses import dataclass, field
+ from typing import (
+     TYPE_CHECKING,
+     TypeAlias,
+@@ -84,6 +84,17 @@
+ ShouldIgnoreType = Callable[[IgnoreContext], bool]
+ 
+ 
++@dataclass
++class _FragmentDepths:
++    """The fragments measured so far in a document, by (name, depth spread at)."""
++
++    depths: dict[tuple[str, int], int] = field(default_factory=dict)
++    # the operation that was being measured when a fragment was found too deep
++    too_deep_in: dict[tuple[str, int], str] = field(default_factory=dict)
++    # how many times the limit was found exceeded so far
++    violations: int = 0
++
++
+ class QueryDepthLimiter(AddValidationRules):
+     """Add a validator to limit the query depth of GraphQL operations.
+ 
+@@ -137,6 +148,10 @@
+             fragments = get_fragments(definitions)
+             queries = get_queries_and_mutations(definitions)
+             query_depths = {}
++            # A fragment spread at a given depth always measures the same, so
++            # its depth is computed once per document and reused by every
++            # spread (and every operation) that reaches it at that depth
++            fragment_depths = _FragmentDepths()
+ 
+             for query in queries:
+                 query_depths[query] = determine_depth(
+@@ -147,6 +162,7 @@
+                     context=validation_context,
+                     operation_name=query,
+                     should_ignore=should_ignore,
++                    fragment_depths=fragment_depths,
+                 )
+ 
+             if callable(callback):
+@@ -224,11 +240,30 @@
+     operation_name: str,
+     should_ignore: ShouldIgnoreType | None,
+     visited_fragments: frozenset[str] | None = None,
++    fragment_depths: _FragmentDepths | None = None,
+ ) -> int:
++    """Measure the depth of ``node`` and report it when it exceeds ``max_depth``.
++
++    ``visited_fragments`` holds the fragments on the current path and stops
++    cyclic documents from recursing forever; ``fragment_depths`` memoises the
++    depth of every (fragment, depth) pair walked so far, so a fragment that is
++    spread many times at the same depth is walked once. A fragment that is too
++    deep is reported once for every operation that spreads it at that depth.
++
++    Fragments that spread each other in a cycle are measured up to the point
++    where the cycle closes, so the depth memoised for them depends on where
++    the walk entered the cycle. Such documents are invalid and are rejected by
++    graphql-core's ``NoFragmentCyclesRule``; the depths passed to the callback
++    for them are a lower bound.
++    """
+     if visited_fragments is None:
+         visited_fragments = frozenset()
+ 
++    if fragment_depths is None:
++        fragment_depths = _FragmentDepths()
++
+     if depth_so_far > max_depth:
++        fragment_depths.violations += 1
+         context.report_error(
+             GraphQLError(
+                 f"'{operation_name}' exceeds maximum operation depth of {max_depth}",
+@@ -266,6 +301,7 @@
+                 operation_name=operation_name,
+                 should_ignore=should_ignore,
+                 visited_fragments=visited_fragments,
++                fragment_depths=fragment_depths,
+             )
+             for selection in node.selection_set.selections
+         )
+@@ -274,16 +310,45 @@
+         if fragment_name in visited_fragments:
+             return 0
+ 
+-        return determine_depth(
+-            node=fragments[fragment_name],
+-            fragments=fragments,
+-            depth_so_far=depth_so_far,
+-            max_depth=max_depth,
+-            context=context,
+-            operation_name=operation_name,
+-            should_ignore=should_ignore,
+-            visited_fragments=visited_fragments | {fragment_name},
+-        )
++        fragment = fragments.get(fragment_name)
++        if fragment is None:
++            # Spreading an unknown fragment selects nothing; the
++            # KnownFragmentNamesRule reports it as a validation error
++            return 0
++
++        key = (fragment_name, depth_so_far)
++        if key not in fragment_depths.depths:
++            violations = fragment_depths.violations
++            fragment_depths.depths[key] = determine_depth(
++                node=fragment,
++                fragments=fragments,
++                depth_so_far=depth_so_far,
++                max_depth=max_depth,
++                context=context,
++                operation_name=operation_name,
++                should_ignore=should_ignore,
++                visited_fragments=visited_fragments | {fragment_name},
++                fragment_depths=fragment_depths,
++            )
++            if fragment_depths.violations > violations:
++                fragment_depths.too_deep_in[key] = operation_name
++        elif key in fragment_depths.too_deep_in:
++            # Counted again so that a fragment spreading this one is marked as
++            # too deep as well, wherever it is first walked from
++            fragment_depths.violations += 1
++            if fragment_depths.too_deep_in[key] != operation_name:
++                # The fragment was reported while measuring another operation:
++                # this one exceeds the limit through it just the same
++                fragment_depths.too_deep_in[key] = operation_name
++                context.report_error(
++                    GraphQLError(
++                        f"'{operation_name}' exceeds maximum operation depth "
++                        f"of {max_depth}",
++                        [node],
++                    )
++                )
++
++        return fragment_depths.depths[key]
+     if isinstance(
+         node, (InlineFragmentNode, FragmentDefinitionNode, OperationDefinitionNode)
+     ):
+@@ -297,6 +362,7 @@
+                 operation_name=operation_name,
+                 should_ignore=should_ignore,
+                 visited_fragments=visited_fragments,
++                fragment_depths=fragment_depths,
+             )
+             for selection in node.selection_set.selections
+         )
+--- a/strawberry/relay/utils.py
++++ b/strawberry/relay/utils.py
+@@ -6,10 +6,13 @@
+ from typing import TYPE_CHECKING, Any
+ from typing_extensions import Self, assert_never
+ 
++from graphql import FieldNode, FragmentSpreadNode, InlineFragmentNode
++
+ from strawberry.types.base import StrawberryObjectDefinition
+-from strawberry.types.nodes import InlineFragment
+ 
+ if TYPE_CHECKING:
++    from graphql import SelectionSetNode
++
+     import strawberry
+ 
+ 
+@@ -74,6 +77,14 @@
+ def should_resolve_list_connection_edges(info: strawberry.Info) -> bool:
+     """Check if the user requested to resolve the `edges` field of a connection.
+ 
++    Everything selected below the field is inspected directly on the document
++    nodes, at any depth, following inline fragments and fragment spreads (each
++    fragment once), so a connection built by hand and returned several levels
++    below the resolver is still found. The walk is linear in the size of the
++    selection and stops at the first match. `info.selected_fields` is not used:
++    it converts everything nested under the field, and would do so again for
++    every object the connection is resolved on.
++
+     Args:
+         info:
+             The strawberry execution info resolve the type name from
+@@ -83,19 +94,37 @@
+ 
+     """
+     resolve_for_field_names = {"edges", "pageInfo"}
+-    # Recursively inspect the selection to check if the user requested to resolve the `edges` field.
+-    stack = []
+-    for selection_field in info.selected_fields:
+-        stack.extend(selection_field.selections)
++    raw_info = info._raw_info
++
++    stack: list[SelectionSetNode | None] = [
++        field_node.selection_set for field_node in raw_info.field_nodes
++    ]
++    # A fragment selects the same fields wherever it is spread, so it is
++    # inspected once no matter how many times it is spread
++    visited_fragments: set[str] = set()
++
+     while stack:
+-        selection = stack.pop()
+-        if (
+-            not isinstance(selection, InlineFragment)
+-            and selection.name in resolve_for_field_names
+-        ):
+-            return True
+-        if nested_selections := getattr(selection, "selections", None):
+-            stack.extend(nested_selections)
++        selection_set = stack.pop()
++        if selection_set is None:
++            continue
++
++        for selection in selection_set.selections:
++            if isinstance(selection, FieldNode):
++                if selection.name.value in resolve_for_field_names:
++                    return True
++                stack.append(selection.selection_set)
++            elif isinstance(selection, InlineFragmentNode):
++                stack.append(selection.selection_set)
++            elif isinstance(selection, FragmentSpreadNode):
++                fragment_name = selection.name.value
++                if fragment_name in visited_fragments:
++                    continue
++                visited_fragments.add(fragment_name)
++
++                fragment = raw_info.fragments.get(fragment_name)
++                if fragment is not None:
++                    stack.append(fragment.selection_set)
++
+     return False
+ 
+ 
+--- a/strawberry/types/nodes.py
++++ b/strawberry/types/nodes.py
+@@ -64,18 +64,32 @@
+     }
+ 
+ 
++FragmentSelections = dict[str, list[Selection]]
++
++
+ def convert_selections(
+-    info: GraphQLResolveInfo, field_nodes: Collection[GQLFieldNode]
++    info: GraphQLResolveInfo,
++    field_nodes: Collection[GQLFieldNode],
++    fragments: FragmentSelections | None = None,
+ ) -> list[Selection]:
+-    """Return typed `Selection` based on node type."""
++    """Return typed `Selection` based on node type.
++
++    `fragments` memoises the converted selections of every named fragment met
++    so far, so a fragment is converted once per call and shared by all of its
++    spreads. Converting it again for every spread would take exponential time
++    on a document whose fragments spread each other more than once.
++    """
++    if fragments is None:
++        fragments = {}
++
+     selections: list[Selection] = []
+     for node in field_nodes:
+         if isinstance(node, GQLFieldNode):
+-            selections.append(SelectedField.from_node(info, node))
++            selections.append(SelectedField.from_node(info, node, fragments))
+         elif isinstance(node, GQLInlineFragmentNode):
+-            selections.append(InlineFragment.from_node(info, node))
++            selections.append(InlineFragment.from_node(info, node, fragments))
+         elif isinstance(node, GQLFragmentSpreadNode):
+-            selections.append(FragmentSpread.from_node(info, node))
++            selections.append(FragmentSpread.from_node(info, node, fragments))
+         else:
+             raise TypeError(f"Unknown node type: {node}")
+ 
+@@ -96,17 +110,24 @@
+         cls,
+         info: GraphQLResolveInfo,
+         node: GQLFragmentSpreadNode,
++        fragments: FragmentSelections | None = None,
+     ) -> FragmentSpread:
++        if fragments is None:
++            fragments = {}
++
+         # Look up fragment
+         name = node.name.value
+         fragment = info.fragments[name]
++        if name not in fragments:
++            # Validation rejects fragment cycles, so this recursion terminates
++            fragments[name] = convert_selections(
++                info, getattr(fragment.selection_set, "selections", []), fragments
++            )
+         return cls(
+             name=name,
+             directives=convert_directives(info, node.directives),
+             type_condition=fragment.type_condition.name.value,
+-            selections=convert_selections(
+-                info, getattr(fragment.selection_set, "selections", [])
+-            ),
++            selections=fragments[name],
+         )
+ 
+ 
+@@ -123,11 +144,12 @@
+         cls,
+         info: GraphQLResolveInfo,
+         node: GQLInlineFragmentNode,
++        fragments: FragmentSelections | None = None,
+     ) -> InlineFragment:
+         return cls(
+             type_condition=node.type_condition.name.value,
+             selections=convert_selections(
+-                info, getattr(node.selection_set, "selections", [])
++                info, getattr(node.selection_set, "selections", []), fragments
+             ),
+             directives=convert_directives(info, node.directives),
+         )
+@@ -144,14 +166,19 @@
+     alias: str | None = None
+ 
+     @classmethod
+-    def from_node(cls, info: GraphQLResolveInfo, node: GQLFieldNode) -> SelectedField:
++    def from_node(
++        cls,
++        info: GraphQLResolveInfo,
++        node: GQLFieldNode,
++        fragments: FragmentSelections | None = None,
++    ) -> SelectedField:
+         return cls(
+             name=node.name.value,
+             directives=convert_directives(info, node.directives),
+             alias=getattr(node.alias, "value", None),
+             arguments=convert_arguments(info, node.arguments),
+             selections=convert_selections(
+-                info, getattr(node.selection_set, "selections", [])
++                info, getattr(node.selection_set, "selections", []), fragments
+             ),
+         )
+ 
