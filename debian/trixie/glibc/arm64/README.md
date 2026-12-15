@@ -1,6 +1,6 @@
-# glibc : 2.41-12+deb13u6.aikido.16
+# glibc : 2.41-12+deb13u6.aikido.17
 
-This patch is based on glibc version 2.41-12+deb13u6.aikido.16, which is available at:
+This patch is based on glibc version 2.41-12+deb13u6.aikido.17, which is available at:
 https://sources.debian.org/src/glibc/2.41-12+deb13u6/
 
 ## Affected CVEs:
@@ -8,6 +8,7 @@ https://sources.debian.org/src/glibc/2.41-12+deb13u6/
 - CVE-2019-1010022
 - CVE-2019-1010023
 - CVE-2019-9192
+- CVE-2026-146838
 
 ## How to Apply:
 1. Obtain the source package: `apt source glibc`
