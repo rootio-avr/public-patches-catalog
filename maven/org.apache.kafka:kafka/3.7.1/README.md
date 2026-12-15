@@ -9,6 +9,9 @@ unknown
 - CVE-2025-27818
 - CVE-2026-33558
 - CVE-2026-35554
+- CVE-2026-111115
+- CVE-2026-111108
+- CVE-2026-111551
 
 ## How to Apply:
 1. Clone or download the source code for org.apache.kafka:kafka
