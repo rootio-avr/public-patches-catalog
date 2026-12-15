@@ -7,6 +7,9 @@ unknown
 - CVE-2026-93451
 - CVE-2026-108106
 - GHSA-94x4-5g3f-jjxp
+- GHSA-6gp7-6wmv-gxqw
+- GHSA-c73m-r934-8qvg
+- GHSA-38f5-hf66-x965
 
 ## How to Apply:
 1. Clone or download the source code for org.xerial.snappy:snappy-java
