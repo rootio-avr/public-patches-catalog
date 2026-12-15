@@ -10,6 +10,8 @@ unknown
 - CVE-2023-34455
 - GHSA-94x4-5g3f-jjxp
 - GHSA-38f5-hf66-x965
+- GHSA-6gp7-6wmv-gxqw
+- GHSA-c73m-r934-8qvg
 
 ## How to Apply:
 1. Clone or download the source code for org.xerial.snappy:snappy-java
