@@ -10,6 +10,7 @@ unknown
 - CVE-2026-84375
 - GHSA-5p4m-2wfm-xmqj
 - AIKIDO-2026-633502
+- GHSA-2xrw-5p2q-h55j
 
 ## How to Apply:
 1. Clone or download the source code for js-yaml
