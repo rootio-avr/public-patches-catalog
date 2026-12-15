@@ -1,6 +1,6 @@
-# glibc : 2.36-9+deb12u15.aikido.27
+# glibc : 2.36-9+deb12u15.aikido.28
 
-This patch is based on glibc version 2.36-9+deb12u15.aikido.27, which is available at:
+This patch is based on glibc version 2.36-9+deb12u15.aikido.28, which is available at:
 https://sources.debian.org/src/glibc/2.36-9+deb12u15/
 
 ## Affected CVEs:
@@ -16,6 +16,7 @@ https://sources.debian.org/src/glibc/2.36-9+deb12u15/
 - CVE-2026-84243
 - CVE-2026-86805
 - CVE-2026-6791
+- CVE-2026-146838
 
 ## How to Apply:
 1. Obtain the source package: `apt source glibc`
