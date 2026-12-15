@@ -8,6 +8,8 @@ unknown
 - CVE-2026-126190
 - AIKIDO-2026-552858
 - AIKIDO-2026-18287
+- GHSA-gcq2-p324-qj2v
+- GHSA-98qm-p6jx-5wj2
 
 ## How to Apply:
 1. Clone or download the source code for soupsieve
