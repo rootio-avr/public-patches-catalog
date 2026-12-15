@@ -850,6 +850,219 @@ index df42565..96875b9 100644
      map.set(file, ret)
      return ret
 
+--- a/lib/parse.js
++++ b/lib/parse.js
+@@ -62,6 +62,8 @@
+ const COMPRESSEDBYTESREAD = Symbol('compressedBytesRead')
+ const DECOMPRESSEDBYTESREAD = Symbol('decompressedBytesRead')
+ const CHECKDECOMPRESSIONRATIO = Symbol('checkDecompressionRatio')
++const NULLBLOCKS = Symbol('nullBlocks')
++const SAW_EOF = Symbol('sawEOF')
+ 
+ const noop = _ => true
+ 
+@@ -105,6 +107,8 @@
+     this[ABORTED] = false
+     this[COMPRESSEDBYTESREAD] = 0
+     this[DECOMPRESSEDBYTESREAD] = 0
++    this[NULLBLOCKS] = 0
++    this[SAW_EOF] = false
+     if (typeof opt.onwarn === 'function')
+       this.on('warn', opt.onwarn)
+     if (typeof opt.onentry === 'function')
+@@ -116,12 +120,28 @@
+     try {
+       header = new Header(chunk, position, this[EX], this[GEX])
+     } catch (er) {
++      // anything that follows the end-of-archive marker is not an entry
++      if (this[NULLBLOCKS] >= 2) {
++        this[SAW_EOF] = true
++        this[BUFFER] = null
++        return
++      }
+       return this.warn('invalid entry', er)
+     }
+ 
+-    if (header.nullBlock)
++    // two consecutive null blocks mark the end of the archive.  Padding
++    // made of more null blocks is still reported, but any other data that
++    // follows is discarded, rather than parsed and buffered.
++    if (!header.nullBlock && this[NULLBLOCKS] < 2)
++      this[NULLBLOCKS] = 0
++
++    if (header.nullBlock) {
++      this[NULLBLOCKS]++
+       this[EMIT]('nullBlock')
+-    else if (!header.cksumValid)
++    } else if (this[NULLBLOCKS] >= 2) {
++      this[SAW_EOF] = true
++      this[BUFFER] = null
++    } else if (!header.cksumValid)
+       this.warn('invalid entry', header)
+     else if (!header.path)
+       this.warn('invalid: path is required', header)
+@@ -319,7 +339,7 @@
+         this[ENDED] = false
+         this[UNZIP] = new zlib.Unzip()
+         this[UNZIP].on('data', chunk => {
+-          if (this[CHECKDECOMPRESSIONRATIO](chunk))
++          if (!this[ABORTED] && this[CHECKDECOMPRESSIONRATIO](chunk))
+             this[CONSUMECHUNK](chunk)
+         })
+         this[UNZIP].on('error', er => {
+@@ -360,7 +380,7 @@
+   }
+ 
+   [BUFFERCONCAT] (c) {
+-    if (c && !this[ABORTED])
++    if (c && !this[ABORTED] && !this[SAW_EOF])
+       this[BUFFER] = this[BUFFER] ? Buffer.concat([this[BUFFER], c]) : c
+   }
+ 
+@@ -384,6 +404,10 @@
+   }
+ 
+   [CONSUMECHUNK] (chunk) {
++    // nothing after the end of the archive is ever consumed or buffered
++    if (this[SAW_EOF])
++      chunk = undefined
++
+     if (this[CONSUMING]) {
+       this[BUFFERCONCAT](chunk)
+     } else if (!chunk && !this[BUFFER]) {
+@@ -416,7 +440,7 @@
+     // the buffer.  Advance the position and put any remainder in the buffer.
+     let position = 0
+     let length = chunk.length
+-    while (position + 512 <= length && !this[ABORTED]) {
++    while (position + 512 <= length && !this[ABORTED] && !this[SAW_EOF]) {
+       switch (this[STATE]) {
+         case 'begin':
+           this[CONSUMEHEADER](chunk, position)
+@@ -438,7 +462,7 @@
+       }
+     }
+ 
+-    if (position < length) {
++    if (position < length && !this[SAW_EOF]) {
+       if (this[BUFFER])
+         this[BUFFER] = Buffer.concat([chunk.slice(position), this[BUFFER]])
+       else
+--- /dev/null
++++ b/test/cve-2026-140229.test.js
+@@ -0,0 +1,111 @@
++'use strict'
++// Regression test for CVE-2026-140229 (GHSA-9239-v992-p74f): data that
++// follows the end-of-archive marker must be discarded, not parsed and
++// buffered, so that a small archive cannot cause unbounded work/memory.
++const t = require('tap')
++const Parse = require('../lib/parse.js')
++const Header = require('../lib/header.js')
++const zlib = require('zlib')
++
++const entry = (name, body) => {
++  const header = Buffer.alloc(512)
++  new Header({
++    path: name,
++    size: body.length,
++    type: 'File',
++    mode: 0o644,
++    mtime: new Date(0),
++  }).encode(header, 0)
++  const padded = Buffer.alloc(Math.ceil(body.length / 512) * 512)
++  body.copy(padded)
++  return Buffer.concat([header, padded])
++}
++
++const eof = Buffer.alloc(1024)
++
++const parse = (data, t, cb) => {
++  const p = new Parse({})
++  const seen = { entries: [], warnings: [], nullBlocks: 0 }
++  p.on('entry', e => {
++    seen.entries.push(e.path)
++    e.resume()
++  })
++  p.on('warn', (msg) => seen.warnings.push(msg))
++  p.on('nullBlock', () => seen.nullBlocks++)
++  p.on('error', er => seen.error = er)
++  p.on('end', () => cb(seen, p))
++  return p
++}
++
++t.test('entries after the end-of-archive marker are not parsed', t => {
++  const data = Buffer.concat([
++    entry('a', Buffer.from('a')),
++    eof,
++    entry('b', Buffer.from('b')),
++  ])
++  parse(data, t, seen => {
++    t.same(seen.entries, ['a'], 'only the entry before EOF is emitted')
++    t.same(seen.warnings, [], 'no warnings')
++    t.end()
++  }).end(data)
++})
++
++t.test('junk after the end-of-archive marker is discarded', t => {
++  const junk = Buffer.alloc(512 * 1024, 'x')
++  const chunks = [entry('a', Buffer.from('a')), eof]
++  for (let i = 0; i < 16; i++)
++    chunks.push(junk)
++  const p = parse(null, t, seen => {
++    t.same(seen.entries, ['a'], 'only the real entry is emitted')
++    t.same(seen.warnings, [], 'junk is not parsed into warnings')
++    t.notOk(seen.error, 'no error')
++    t.end()
++  })
++  // write in pieces, as a stream would, and make sure nothing piles up
++  for (const c of chunks)
++    p.write(c)
++  const syms = Object.getOwnPropertySymbols(p)
++  const buf = syms.find(s => s.toString() === 'Symbol(buffer)')
++  t.equal(p[buf], null, 'nothing is buffered after the end of the archive')
++  p.end()
++})
++
++t.test('extra null block padding is still reported', t => {
++  const data = Buffer.concat([
++    entry('a', Buffer.from('a')),
++    Buffer.alloc(512 * 6),
++  ])
++  parse(data, t, seen => {
++    t.same(seen.entries, ['a'])
++    t.equal(seen.nullBlocks, 6, 'every null block is reported')
++    t.same(seen.warnings, [])
++    t.end()
++  }).end(data)
++})
++
++t.test('a single null block between entries is not the end', t => {
++  const data = Buffer.concat([
++    entry('a', Buffer.from('a')),
++    Buffer.alloc(512),
++    entry('b', Buffer.from('b')),
++    eof,
++  ])
++  parse(data, t, seen => {
++    t.same(seen.entries, ['a', 'b'])
++    t.end()
++  }).end(data)
++})
++
++t.test('gzipped archive with trailing junk after EOF', t => {
++  const data = zlib.gzipSync(Buffer.concat([
++    entry('a', Buffer.from('a')),
++    eof,
++    entry('b', Buffer.from('b')),
++    Buffer.alloc(4096, 'x'),
++  ]))
++  parse(data, t, seen => {
++    t.same(seen.entries, ['a'])
++    t.same(seen.warnings, [])
++    t.end()
++  }).end(data)
++})
+
 --- a/lib/path-reservations.js
 +++ b/lib/path-reservations.js
 @@ -103,6 +103,7 @@
@@ -1066,10 +1279,10 @@ index df42565..96875b9 100644
 #
 --- a/lib/parse.js
 +++ b/lib/parse.js
-@@ -62,7 +62,32 @@
- const COMPRESSEDBYTESREAD = Symbol('compressedBytesRead')
- const DECOMPRESSEDBYTESREAD = Symbol('decompressedBytesRead')
+@@ -64,7 +64,32 @@
  const CHECKDECOMPRESSIONRATIO = Symbol('checkDecompressionRatio')
+ const NULLBLOCKS = Symbol('nullBlocks')
+ const SAW_EOF = Symbol('sawEOF')
 +const INPUT = Symbol('compressedInput')
 +const INPUTEND = Symbol('compressedInputEnd')
 +const INPUTSENTEND = Symbol('compressedInputSentEnd')
@@ -1223,7 +1436,7 @@ index df42565..96875b9 100644
 -        this[UNZIP] = new zlib.Unzip()
 +        this[UNZIP] = new zlib.Unzip({ maxOutputLength: MAX_OUTPUT_LENGTH })
          this[UNZIP].on('data', chunk => {
-           if (this[CHECKDECOMPRESSIONRATIO](chunk))
+           if (!this[ABORTED] && this[CHECKDECOMPRESSIONRATIO](chunk))
              this[CONSUMECHUNK](chunk)
 @@ -330,31 +443,32 @@
            this[ENDED] = true
@@ -1598,23 +1811,23 @@ index df42565..96875b9 100644
      this[INPUT] = []
      this[INPUTEND] = false
      this[INPUTSENTEND] = false
-@@ -149,6 +151,16 @@ module.exports = warner(class Parser extends EE {
+@@ -160,6 +162,16 @@ module.exports = warner(class Parser extends EE {
        return this.warn('invalid entry', er)
      }
  
 +    if (header.nullBlock)
 +      this[SAW_NULL_BLOCK] = true
 +    else {
-+      if (this[SAW_NULL_BLOCK] && header.cksumValid) {
++      if (this[SAW_NULL_BLOCK] && this[NULLBLOCKS] < 2 && header.cksumValid) {
 +        // Other tar programs stop reading at a lone null block.
 +        this.warn('entry after a lone null block', header)
 +      }
 +      this[SAW_NULL_BLOCK] = false
 +    }
 +
-     if (header.nullBlock)
-       this[EMIT]('nullBlock')
-     else if (!header.cksumValid)
+     // two consecutive null blocks mark the end of the archive.  Padding
+     // made of more null blocks is still reported, but any other data that
+     // follows is discarded, rather than parsed and buffered.
 @@ -374,12 +386,15 @@ module.exports = warner(class Parser extends EE {
        case 'NextFileHasLongPath':
        case 'OldGnuLongPath':
