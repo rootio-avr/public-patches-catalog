@@ -716,6 +716,220 @@ index 0000000..5f3797e
      map.set(file, ret)
      return ret
 
+--- a/lib/unpack.js
++++ b/lib/unpack.js
+@@ -51,6 +51,9 @@
+ const getFlag = require('./get-write-flag.js')
+ const platform = process.env.TESTING_TAR_FAKE_PLATFORM || process.platform
+ const isWindows = platform === 'win32'
++const DEFAULT_MAX_DEPTH = 1024
++// Longer than any path that a supported platform can create.
++const MAX_PATH_LENGTH = 32768
+ 
+ // Unlinks on Windows are not atomic.
+ //
+@@ -211,6 +214,9 @@
+ 
+     this.cwd = normPath(path.resolve(opt.cwd || process.cwd()))
+     this.strip = +opt.strip || 0
++    // maximum number of path portions of an entry path or linkpath
++    this.maxDepth = typeof opt.maxDepth === 'number' ?
++      opt.maxDepth : DEFAULT_MAX_DEPTH
+     // if we're not chmodding, then we don't need the process umask
+     this.processUmask = opt.noChmod ? 0 : process.umask()
+     this.umask = typeof opt.umask === 'number' ? opt.umask : this.processUmask
+@@ -289,6 +295,36 @@
+         } else {
+           return false
+         }
++      }
++    }
++
++    // The path reservation system does work for each parent
++    // directory of the path and of the linkpath.
++    for (const field of ['path', 'linkpath']) {
++      const value = entry[field]
++      if (!value) {
++        continue
++      }
++      if (
++        isFinite(this.maxDepth) &&
++        normPath(value).split('/').length > this.maxDepth
++      ) {
++        this.warn('TAR_ENTRY_ERROR', `${field} excessively deep`, {
++          entry,
++          path: normPath(entry.path),
++          [field]: value,
++          maxDepth: this.maxDepth,
++        })
++        return false
++      }
++      if (value.length > MAX_PATH_LENGTH) {
++        this.warn('TAR_ENTRY_ERROR', `${field} excessively long`, {
++          entry,
++          path: normPath(entry.path),
++          length: value.length,
++          maxLength: MAX_PATH_LENGTH,
++        })
++        return false
+       }
+     }
+ 
+--- a/lib/path-reservations.js
++++ b/lib/path-reservations.js
+@@ -109,6 +109,7 @@
+       }
+     })
+     running.delete(fn)
++    reservations.delete(fn)
+ 
+     next.forEach(fn => run(fn))
+     return true
+@@ -121,14 +122,21 @@
+     // disk, without asking the kernel for a shortname.
+     // So, we just pretend that every path matches every other path here,
+     // effectively removing all parallelization on windows.
+-    paths = isWindows ? ['win32 parallelization disabled'] : paths.map(p => {
+-      // don't need normPath, because we skip this entirely for windows
+-      return normalize(stripSlashes(join(p)))
+-    })
++    paths = isWindows ? ['win32 parallelization disabled'] : [...new Set(
++      paths.map(p => {
++        // don't need normPath, because we skip this entirely for windows
++        return normalize(stripSlashes(join(p)))
++      })
++    )]
+ 
+     const dirs = new Set(
+       paths.map(path => getDirs(path)).reduce((a, b) => a.concat(b))
+     )
++    // A direct reservation on a path is exclusive, so it also covers
++    // the use of that path as a parent directory of another path.
++    for (const p of paths) {
++      dirs.delete(p)
++    }
+     reservations.set(fn, { dirs, paths })
+     paths.forEach(path => {
+       const q = queues.get(path)
+--- /dev/null
++++ b/test/cve-2026-140118.js
+@@ -0,0 +1,115 @@
++'use strict'
++// Regression test for CVE-2026-140118 (GHSA-343g-5v7x-x325): a small archive
++// must not be able to cause unbounded work. The path reservation system does
++// work for each parent directory of an entry path and linkpath, so a
++// linkpath that is very deep (or very long) is refused, and an entry whose
++// linkpath is a parent or child of its path must not stall the extraction.
++const t = require('tap')
++const fs = require('fs')
++const path = require('path')
++const Unpack = require('../lib/unpack.js')
++const Header = require('../lib/header.js')
++const pathReservations = require('../lib/path-reservations.js')
++
++const ent = (h, body = '') => {
++  const data = Buffer.from(body)
++  const block = Buffer.alloc(512)
++  new Header(Object.assign({ mode: 0o644 }, h, { size: data.length }))
++    .encode(block, 0)
++  const pad = Buffer.alloc((512 - (data.length % 512)) % 512)
++  return Buffer.concat([block, data, pad])
++}
++const longLink = name =>
++  ent({ path: '././@LongLink', type: 'NextFileHasLongLinkpath' }, name + '\0')
++const longPath = name =>
++  ent({ path: '././@LongLink', type: 'NextFileHasLongPath' }, name + '\0')
++const EOA = Buffer.alloc(1024)
++
++const unpack = (t, chunks, sync, opt, cb) => {
++  const cwd = t.testdir({})
++  const warnings = []
++  const u = new (sync ? Unpack.Sync : Unpack)(Object.assign({
++    cwd,
++    onwarn: (code, message) => warnings.push([code, String(message)]),
++  }, opt))
++  const done = () => cb(cwd, warnings)
++  if (sync) {
++    u.end(Buffer.concat(chunks.concat([EOA])))
++    done()
++  } else {
++    u.on('close', done)
++    u.end(Buffer.concat(chunks.concat([EOA])))
++  }
++}
++
++for (const sync of [false, true]) {
++  t.test(sync ? 'sync' : 'async', t => {
++    t.test('reject a linkpath that is too deep', t => {
++      unpack(t, [
++        longLink('a/'.repeat(1024) + 'x'),
++        ent({ path: 'ln', type: 'SymbolicLink', linkpath: 'p' }),
++      ], sync, {}, (cwd, warnings) => {
++        t.same(warnings, [['TAR_ENTRY_ERROR', 'linkpath excessively deep']])
++        t.same(fs.readdirSync(cwd), [])
++        t.end()
++      })
++    })
++
++    t.test('maxDepth option applies to the path', t => {
++      unpack(t, [
++        ent({ path: 'a/b/c/d', type: 'File' }),
++      ], sync, { maxDepth: 3 }, (cwd, warnings) => {
++        t.same(warnings, [['TAR_ENTRY_ERROR', 'path excessively deep']])
++        t.same(fs.readdirSync(cwd), [])
++        t.end()
++      })
++    })
++
++    t.test('reject a linkpath that is too long', t => {
++      unpack(t, [
++        longLink('a'.repeat(32769)),
++        ent({ path: 'ln', type: 'SymbolicLink', linkpath: 'p' }),
++      ], sync, {}, (cwd, warnings) => {
++        t.same(warnings, [['TAR_ENTRY_ERROR', 'linkpath excessively long']])
++        t.same(fs.readdirSync(cwd), [])
++        t.end()
++      })
++    })
++
++    t.test('reject a path that is too long', t => {
++      unpack(t, [
++        longPath(('a'.repeat(99) + '/').repeat(400) + 'x'),
++        ent({ path: 'f', type: 'File' }),
++      ], sync, { maxDepth: Infinity }, (cwd, warnings) => {
++        t.same(warnings, [['TAR_ENTRY_ERROR', 'path excessively long']])
++        t.same(fs.readdirSync(cwd), [])
++        t.end()
++      })
++    })
++
++    t.test('linkpath that is a parent or child of the path finishes', t => {
++      unpack(t, [
++        ent({ path: 'a', type: 'Directory' }),
++        ent({ path: 'a/b', type: 'Link', linkpath: 'a' }),
++        ent({ path: 'c', type: 'SymbolicLink', linkpath: 'c/d' }),
++        ent({ path: 'f', type: 'File' }, 'ok'),
++      ], sync, {}, cwd => {
++        t.equal(fs.readFileSync(path.join(cwd, 'f'), 'utf8'), 'ok')
++        t.end()
++      })
++    })
++
++    t.end()
++  })
++}
++
++t.test('path reservations do not wait on a path that is its own parent', t => {
++  const r = pathReservations()
++  let ran = false
++  r.reserve(['a/b', 'a'], done => {
++    ran = true
++    done()
++  })
++  t.equal(ran, true, 'reservation ran immediately')
++  t.end()
++})
+
 Do not buffer or inflate data after the end-of-archive marker (CVE-2026-140229)
 
 Backport of the post-EOF handling from upstream node-tar commit
@@ -1188,80 +1402,6 @@ after a lone null block gives TAR_BAD_ARCHIVE.
 +  t.end()
 +})
 
---- a/lib/unpack.js
-+++ b/lib/unpack.js
-@@ -51,6 +51,9 @@
- const getFlag = require('./get-write-flag.js')
- const platform = process.env.TESTING_TAR_FAKE_PLATFORM || process.platform
- const isWindows = platform === 'win32'
-+const DEFAULT_MAX_DEPTH = 1024
-+// Longer than any path that a supported platform can create.
-+const MAX_PATH_LENGTH = 32768
- 
- // Unlinks on Windows are not atomic.
- //
-@@ -184,6 +187,12 @@
-     this.processGid = (this.preserveOwner || this.setOwner) && process.getgid ?
-       process.getgid() : null
- 
-+    // prevent excessively deep nesting of subfolders
-+    // set to `Infinity` to remove this restriction
-+    this.maxDepth = typeof opt.maxDepth === 'number'
-+      ? opt.maxDepth
-+      : DEFAULT_MAX_DEPTH
-+
-     // mostly just for testing, but useful in some cases.
-     // Forcibly trigger a chown on every entry, no matter what
-     this.forceChown = opt.forceChown === true
-@@ -289,6 +298,48 @@
-         } else {
-           return false
-         }
-+      }
-+    }
-+
-+    if (isFinite(this.maxDepth)) {
-+      const depth = normPath(entry.path).split('/').length
-+      if (depth > this.maxDepth) {
-+        this.warn('TAR_ENTRY_ERROR', 'path excessively deep', {
-+          entry,
-+          path: normPath(entry.path),
-+          depth,
-+          maxDepth: this.maxDepth,
-+        })
-+        return false
-+      }
-+    }
-+
-+    // The path reservation system does work for each parent
-+    // directory of the path and of the linkpath.
-+    const { linkpath } = entry
-+    if (
-+      linkpath &&
-+      isFinite(this.maxDepth) &&
-+      normPath(linkpath).split('/').length > this.maxDepth
-+    ) {
-+      this.warn('TAR_ENTRY_ERROR', 'linkpath excessively deep', {
-+        entry,
-+        path: normPath(entry.path),
-+        linkpath,
-+        maxDepth: this.maxDepth,
-+      })
-+      return false
-+    }
-+    for (const field of ['path', 'linkpath']) {
-+      const { length } = entry[field] || ''
-+      if (length > MAX_PATH_LENGTH) {
-+        this.warn('TAR_ENTRY_ERROR', `${field} excessively long`, {
-+          entry,
-+          path: normPath(entry.path),
-+          length,
-+          maxLength: MAX_PATH_LENGTH,
-+        })
-+        return false
-       }
-     }
- 
 --- /dev/null
 +++ b/test/cve-2026-140230.js
 @@ -0,0 +1,125 @@
@@ -1522,7 +1662,7 @@ after a lone null block gives TAR_BAD_ARCHIVE.
    // run the function if it's first in line and not already running
    const run = fn => {
      if (running.has(fn) || !check(fn)) {
-@@ -79,71 +69,93 @@
+@@ -79,79 +69,93 @@
      const { paths, dirs } = reservations.get(fn)
      const next = new Set()
  
@@ -1583,7 +1723,7 @@ after a lone null block gives TAR_BAD_ARCHIVE.
 +
      running.delete(fn)
 +    // the task is done, so do not keep it or its closure in memory
-+    reservations.delete(fn)
+     reservations.delete(fn)
  
      next.forEach(fn => run(fn))
      return true
@@ -1597,14 +1737,17 @@ after a lone null block gives TAR_BAD_ARCHIVE.
      // disk, without asking the kernel for a shortname.
      // So, we just pretend that every path matches every other path here,
      // effectively removing all parallelization on windows.
--    paths = isWindows ? ['win32 parallelization disabled'] : paths.map(p => {
+-    paths = isWindows ? ['win32 parallelization disabled'] : [...new Set(
+-      paths.map(p => {
+-        // don't need normPath, because we skip this entirely for windows
+-        return normalize(stripSlashes(join(p)))
+-      })
+-    )]
 +    const paths = new Set()
 +    const dirs = new Set()
 +    const list = isWindows ? ['win32 parallelization disabled'] : names
 +    for (const name of list) {
-       // don't need normPath, because we skip this entirely for windows
--      return normalize(stripSlashes(join(p)))
--    })
++      // don't need normPath, because we skip this entirely for windows
 +      const p = isWindows ? name : normalize(stripSlashes(join(name)))
 +      let node = root
 +      for (const part of p.split('/')) {
@@ -1627,6 +1770,11 @@ after a lone null block gives TAR_BAD_ARCHIVE.
 -    const dirs = new Set(
 -      paths.map(path => getDirs(path)).reduce((a, b) => a.concat(b))
 -    )
+-    // A direct reservation on a path is exclusive, so it also covers
+-    // the use of that path as a parent directory of another path.
+-    for (const p of paths) {
+-      dirs.delete(p)
+-    }
 +    // a direct reservation on a path is exclusive, so it also covers
 +    // the use of that path as a parent directory of another path.
 +    // Otherwise, a task whose paths are a parent and a child of each
@@ -2611,5 +2759,118 @@ upstream fix (GHSA-9hmx-4f52-v64x) exists only in the node-tar v8 rewrite.
 +    p2.end(tar2)
 +    t.equal(seen2[0].linkpath, 'good', `long linkpath cut at NUL before ${JSON.stringify(tail)}`)
 +  }
++  t.end()
++})
+
+--- /dev/null
++++ b/test/cve-2026-140119.js
+@@ -0,0 +1,109 @@
++'use strict'
++// Regression test for CVE-2026-140119: a small archive could make unpack
++// do an unbounded amount of work (one reservation per parent directory of
++// an arbitrarily deep or long linkpath), hang when the linkpath of an entry
++// was a parent or child of its path, or never emit 'end' in the sync
++// unpacker after an entry was skipped.
++const t = require('tap')
++const fs = require('fs')
++const Unpack = require('../lib/unpack.js')
++const Pax = require('../lib/pax.js')
++const makeTar = require('./make-tar.js')
++
++const linkWithLinkpath = (linkpath, type = 'SymbolicLink') => makeTar([
++  new Pax({ path: 'link', linkpath }).encode(),
++  { path: 'link', type, linkpath: 'x' },
++  '',
++  '',
++])
++
++const run = (t, data, opt, cb) => {
++  const warnings = []
++  const u = new Unpack({
++    cwd: t.testdir(),
++    ...opt,
++    onwarn: (code, msg, data) => warnings.push([code, msg, data]),
++  })
++  u.on('end', () => cb(warnings, u.cwd))
++  u.end(data)
++}
++
++t.test('excessively deep linkpath is refused', t => {
++  const linkpath = new Array(2000).fill('a').join('/')
++  run(t, linkWithLinkpath(linkpath), {}, (warnings, cwd) => {
++    t.equal(warnings.length, 1)
++    t.equal(warnings[0][0], 'TAR_ENTRY_ERROR')
++    t.equal(warnings[0][1], 'linkpath excessively deep')
++    t.throws(() => fs.lstatSync(cwd + '/link'), 'link was not created')
++    t.end()
++  })
++})
++
++t.test('maxDepth can be raised or disabled', t => {
++  const linkpath = new Array(2000).fill('a').join('/')
++  run(t, linkWithLinkpath(linkpath), { maxDepth: Infinity }, (warnings, cwd) => {
++    t.same(warnings.filter(w => /excessively/.test(w[1])), [])
++    t.ok(fs.lstatSync(cwd + '/link').isSymbolicLink())
++    t.end()
++  })
++})
++
++t.test('excessively long path or linkpath is refused', t => {
++  const long = new Array(100).fill('a'.repeat(400)).join('x')
++  t.plan(2)
++  t.test('linkpath', t => {
++    run(t, linkWithLinkpath(long), { maxDepth: Infinity }, warnings => {
++      t.equal(warnings.length, 1)
++      t.equal(warnings[0][1], 'linkpath excessively long')
++      t.end()
++    })
++  })
++  t.test('path', t => {
++    const data = makeTar([
++      new Pax({ path: long }).encode(),
++      { path: 'x', type: 'File', size: 0 },
++      '',
++      '',
++    ])
++    run(t, data, {}, warnings => {
++      t.equal(warnings.length, 1)
++      t.equal(warnings[0][1], 'path excessively long')
++      t.end()
++    })
++  })
++})
++
++t.test('linkpath that is a parent or child of the path does not hang', t => {
++  t.plan(2)
++  const entries = (path, linkpath) => makeTar([
++    { path: 'a', type: 'Directory' },
++    { path, type: 'SymbolicLink', linkpath },
++    '',
++    '',
++  ])
++  t.test('parent', t => {
++    run(t, entries('a/b', 'a'), {}, (warnings, cwd) => {
++      t.ok(fs.lstatSync(cwd + '/a/b').isSymbolicLink())
++      t.end()
++    })
++  })
++  t.test('child', t => {
++    run(t, entries('a', 'a/b'), {}, () => t.end())
++  })
++})
++
++t.test('sync unpack emits end after a skipped entry', t => {
++  const data = makeTar([
++    { path: 'file', type: 'File', size: 0 },
++    '',
++    '',
++  ])
++  const cwd = t.testdir({ file: 'existing' })
++  const u = new Unpack.Sync({ cwd, keep: true })
++  let ended = false
++  u.on('end', () => ended = true)
++  u.end(data)
++  t.equal(ended, true, 'emitted end')
++  t.equal(fs.readFileSync(cwd + '/file', 'utf8'), 'existing', 'kept file')
 +  t.end()
 +})
