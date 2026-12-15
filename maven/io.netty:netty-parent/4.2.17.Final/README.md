@@ -12,6 +12,12 @@ unknown
 - AIKIDO-2026-705617
 - AIKIDO-2026-464032
 - AIKIDO-2026-293657
+- CVE-2026-142450
+- CVE-2026-147423
+- CVE-2026-147431
+- CVE-2026-93567
+- CVE-2026-93568
+- CVE-2026-93569
 
 ## How to Apply:
 1. Clone or download the source code for io.netty:netty-parent
