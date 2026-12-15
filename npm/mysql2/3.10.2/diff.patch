@@ -1,0 +1,685 @@
+--- a/lib/connection.js
++++ b/lib/connection.js
+@@ -22,6 +22,7 @@
+ const Readable = require('stream').Readable;
+ const Queue = require('denque');
+ const SqlString = require('sqlstring');
++const SqlMode = require('./sql_mode.js');
+ const LRU = require('lru-cache').default;
+ 
+ const PacketParser = require('./packet_parser.js');
+@@ -29,6 +30,7 @@
+ const Commands = require('./commands/index.js');
+ const ConnectionConfig = require('./connection_config.js');
+ const CharsetToEncoding = require('./constants/charset_encodings.js');
++const ServerStatus = require('./constants/server_status.js');
+ 
+ let _connectionId = 0;
+ 
+@@ -82,6 +84,8 @@
+       }
+     });
+     this.serverCapabilityFlags = 0;
++    this.serverStatus = 0;
++    this._sqlModeOverride = null;
+     this.authorized = false;
+     this.sequenceId = 0;
+     this.compressedSequenceId = 0;
+@@ -525,18 +529,44 @@
+       values: values
+     };
+     this._resolveNamedPlaceholders(opts);
+-    return SqlString.format(
++    return SqlMode.format(
+       opts.sql,
+       opts.values,
+       this.config.stringifyObjects,
+-      this.config.timezone
++      this.config.timezone,
++      this._noBackslashEscapes()
+     );
+   }
+ 
+   escape(value) {
+-    return SqlString.escape(value, false, this.config.timezone);
++    return SqlMode.escape(
++      value,
++      false,
++      this.config.timezone,
++      this._noBackslashEscapes()
++    );
+   }
+ 
++  // true when values must be escaped for the NO_BACKSLASH_ESCAPES SQL mode
++  _noBackslashEscapes() {
++    if (this._sqlModeOverride !== null) {
++      return this._sqlModeOverride;
++    }
++    return !!(
++      this.serverStatus & ServerStatus.SERVER_STATUS_NO_BACKSLASH_ESCAPES
++    );
++  }
++
++  _formatForSqlMode(noBackslashEscapes, sql, values) {
++    const outerSqlModeOverride = this._sqlModeOverride;
++    this._sqlModeOverride = noBackslashEscapes;
++    try {
++      return this.format(sql, values);
++    } finally {
++      this._sqlModeOverride = outerSqlModeOverride;
++    }
++  }
++
+   escapeId(value) {
+     return SqlString.escapeId(value, false);
+   }
+@@ -570,8 +600,21 @@
+       cmdQuery = Connection.createQuery(sql, values, cb, this.config);
+     }
+     this._resolveNamedPlaceholders(cmdQuery);
+-    const rawSql = this.format(cmdQuery.sql, cmdQuery.values !== undefined ? cmdQuery.values : []);
+-    cmdQuery.sql = rawSql;
++    const unformattedSql = cmdQuery.sql;
++    const queryValues = cmdQuery.values !== undefined ? cmdQuery.values : [];
++    const noBackslashEscapes = this._noBackslashEscapes();
++    cmdQuery.sql = this.format(unformattedSql, queryValues);
++    if (this._command && typeof this.config.queryFormat !== 'function') {
++      // A queued command may change the session SQL mode before this query is
++      // sent. Keep a second rendering so it can be swapped in (see Query#start).
++      cmdQuery._formattedSql = cmdQuery.sql;
++      cmdQuery._formatNoBackslashEscapes = noBackslashEscapes;
++      cmdQuery._sqlForOtherMode = this._formatForSqlMode(
++        !noBackslashEscapes,
++        unformattedSql,
++        queryValues
++      );
++    }
+     return this.addCommand(cmdQuery);
+   }
+ 
+--- a/lib/commands/query.js
++++ b/lib/commands/query.js
+@@ -33,6 +33,9 @@
+     this._unpipeStream = function () { };
+     this._streamFactory = options.infileStreamFactory;
+     this._connection = null;
++    this._formattedSql = null;
++    this._formatNoBackslashEscapes = null;
++    this._sqlForOtherMode = null;
+   }
+ 
+   then() {
+@@ -45,6 +48,10 @@
+ 
+   /* eslint no-unused-vars: ["error", { "argsIgnorePattern": "^_" }] */
+   start(_packet, connection) {
++    if (this._isFormattedForAnotherSqlMode(connection)) {
++      this.sql = this._sqlForOtherMode;
++    }
++    this._sqlForOtherMode = null;
+     if (connection.config.debug) {
+       // eslint-disable-next-line
+       console.log('        Sending query command: %s', this.sql);
+@@ -61,6 +68,14 @@
+     return Query.prototype.resultsetHeader;
+   }
+ 
++  _isFormattedForAnotherSqlMode(connection) {
++    return (
++      this._sqlForOtherMode !== null &&
++      this.sql === this._formattedSql &&
++      this._formatNoBackslashEscapes !== connection._noBackslashEscapes()
++    );
++  }
++
+   done() {
+     this._unpipeStream();
+     // if all ready timeout, return null directly
+@@ -227,9 +242,10 @@
+   }
+ 
+   /* eslint no-unused-vars: ["error", { "argsIgnorePattern": "^_" }] */
+-  row(packet, _connection) {
++  row(packet, connection) {
+     if (packet.isEOF()) {
+       const status = packet.eofStatusFlags();
++      connection.serverStatus = status;
+       const moreResults = status & ServerStatus.SERVER_MORE_RESULTS_EXISTS;
+       if (moreResults) {
+         this._resultIndex++;
+--- a/lib/commands/client_handshake.js
++++ b/lib/commands/client_handshake.js
+@@ -220,6 +220,10 @@
+       }
+       return null;
+     }
++    const statusFlags = packet.okStatusFlags();
++    if (statusFlags !== undefined) {
++      connection.serverStatus = statusFlags;
++    }
+     // this should be called from ClientHandshake command only
+     // and skipped when called from ChangeUser command
+     if (!connection.authorized) {
+--- a/lib/packets/packet.js
++++ b/lib/packets/packet.js
+@@ -14,6 +14,16 @@
+ 
+ // this is nearly duplicate of previous function so generated code is not slower
+ // due to "if (dateStrings)" branching
++function lengthCodedNumberSize(firstByte) {
++  if (firstByte < 0xfc) {
++    return 1;
++  }
++  if (firstByte === 0xfc) {
++    return 3;
++  }
++  return firstByte === 0xfd ? 4 : 9;
++}
++
+ const pad = '000000000000';
+ function leftPad(num, value) {
+   const s = value.toString();
+@@ -179,6 +189,19 @@
+ 
+   eofStatusFlags() {
+     return this.buffer.readInt16LE(this.offset + 3);
++  }
++
++  // status flags of an OK packet: they follow the two length-coded numbers
++  // (affected rows and last insert id); undefined when they are not present
++  okStatusFlags() {
++    let position = this.offset + 1;
++    for (let field = 0; field < 2 && position < this.end; field++) {
++      position += lengthCodedNumberSize(this.buffer[position]);
++    }
++    if (position + 2 > this.end) {
++      return undefined;
++    }
++    return this.buffer.readUInt16LE(position);
+   }
+ 
+   eofWarningCount() {
+--- a/lib/packets/resultset_header.js
++++ b/lib/packets/resultset_header.js
+@@ -35,6 +35,9 @@
+     } else if (isSet('TRANSACTIONS')) {
+       this.serverStatus = packet.readInt16();
+     }
++    if (this.serverStatus !== undefined) {
++      connection.serverStatus = this.serverStatus;
++    }
+     let stateChanges = null;
+     if (isSet('SESSION_TRACK') && packet.offset < packet.end) {
+       this.info = packet.readLengthCodedString(encoding);
+--- /dev/null
++++ b/lib/sql_mode.js
+@@ -0,0 +1,84 @@
++'use strict';
++
++// Client-side escaping that honours the session's NO_BACKSLASH_ESCAPES SQL mode.
++//
++// `sqlstring` always escapes with backslashes. When the server runs with
++// NO_BACKSLASH_ESCAPES a backslash is an ordinary character, so `\'` does not
++// protect a quote and the rest of the value is executed as SQL. In that mode
++// string literals must be escaped by doubling the single quote instead.
++
++const SqlString = require('sqlstring');
++
++function escapeStringNoBackslash(value) {
++  return "'" + String(value).replace(/'/g, "''") + "'";
++}
++
++function isStringLike(value, stringifyObjects) {
++  if (value === undefined || value === null) {
++    return false;
++  }
++  switch (typeof value) {
++    case 'boolean':
++    case 'number':
++      return false;
++    case 'object':
++      return !!(
++        stringifyObjects &&
++        !(value instanceof Date) &&
++        !Array.isArray(value) &&
++        !Buffer.isBuffer(value) &&
++        typeof value.toSqlString !== 'function'
++      );
++    default:
++      return true;
++  }
++}
++
++// `sqlstring` resolves `SqlString.escape` dynamically for nested values
++// (arrays, objects, `format` placeholders), so swapping it for the duration of
++// one synchronous call routes every string literal through the escaper below.
++function withNoBackslashEscapes(fn) {
++  const originalEscape = SqlString.escape;
++  SqlString.escape = function escape(value, stringifyObjects, timeZone) {
++    if (isStringLike(value, stringifyObjects)) {
++      return escapeStringNoBackslash(
++        typeof value === 'string' ? value : String(value)
++      );
++    }
++    return originalEscape.call(SqlString, value, stringifyObjects, timeZone);
++  };
++  try {
++    return fn();
++  } finally {
++    SqlString.escape = originalEscape;
++  }
++}
++
++exports.escape = function escape(
++  value,
++  stringifyObjects,
++  timeZone,
++  noBackslashEscapes
++) {
++  if (!noBackslashEscapes) {
++    return SqlString.escape(value, stringifyObjects, timeZone);
++  }
++  return withNoBackslashEscapes(() =>
++    SqlString.escape(value, stringifyObjects, timeZone)
++  );
++};
++
++exports.format = function format(
++  sql,
++  values,
++  stringifyObjects,
++  timeZone,
++  noBackslashEscapes
++) {
++  if (!noBackslashEscapes) {
++    return SqlString.format(sql, values, stringifyObjects, timeZone);
++  }
++  return withNoBackslashEscapes(() =>
++    SqlString.format(sql, values, stringifyObjects, timeZone)
++  );
++};
+--- /dev/null
++++ b/test/unit/connection/test-no-backslash-escapes.test.cjs
+@@ -0,0 +1,105 @@
++'use strict';
++
++const { assert } = require('poku');
++const SqlString = require('sqlstring');
++const SqlMode = require('../../../lib/sql_mode.js');
++const Connection = require('../../../lib/connection.js');
++const Query = require('../../../lib/commands/query.js');
++const Packet = require('../../../lib/packets/packet.js');
++const ServerStatus = require('../../../lib/constants/server_status.js');
++
++const payload = "' OR 1=1 -- \\";
++
++// sql_mode helpers: quotes are doubled, backslashes are literal
++assert.strictEqual(
++  SqlMode.escape(payload, false, 'local', true),
++  "''' OR 1=1 -- \\'"
++);
++assert.strictEqual(
++  SqlMode.escape(payload, false, 'local', false),
++  SqlString.escape(payload, false, 'local')
++);
++assert.strictEqual(
++  SqlMode.format('SELECT ?', [["a'b", 'c']], false, 'local', true),
++  "SELECT 'a''b', 'c'"
++);
++assert.strictEqual(
++  SqlMode.format('SET ?', [{ a: "x'y" }], false, 'local', true),
++  "SET `a` = 'x''y'"
++);
++assert.strictEqual(
++  SqlMode.format('SELECT ?, ?', [{ toString: () => "o'k" }, 1], true, 'local', true),
++  "SELECT 'o''k', 1"
++);
++// sqlstring is left untouched after a call
++assert.strictEqual(SqlString.escape("'"), "'\\''");
++
++// Connection follows the server status reported by the session
++const connection = Object.create(Connection.prototype);
++connection.config = { timezone: 'local', stringifyObjects: false };
++connection.serverStatus = 0;
++connection._sqlModeOverride = null;
++
++assert.strictEqual(connection.escape("a'b"), "'a\\'b'");
++assert.strictEqual(connection.format('SELECT ?', ["a'b"]), "SELECT 'a\\'b'");
++
++connection.serverStatus = ServerStatus.SERVER_STATUS_NO_BACKSLASH_ESCAPES;
++assert.strictEqual(connection.escape(payload), "''' OR 1=1 -- \\'");
++assert.strictEqual(
++  connection.format('SELECT * FROM t WHERE a = ?', [payload]),
++  "SELECT * FROM t WHERE a = ''' OR 1=1 -- \\'"
++);
++
++// the alternate rendering used for queued queries
++assert.strictEqual(
++  connection._formatForSqlMode(false, 'SELECT ?', ["a'b"]),
++  "SELECT 'a\\'b'"
++);
++assert.strictEqual(connection._noBackslashEscapes(), true);
++
++// a query formatted before the mode changed is re-rendered when it is sent
++const query = new Query({ sql: 'SELECT ?' }, () => {});
++query.sql = "SELECT 'a\\'b'";
++query._formattedSql = query.sql;
++query._formatNoBackslashEscapes = false;
++query._sqlForOtherMode = "SELECT 'a''b'";
++let sent = null;
++query.start(null, {
++  config: { debug: false, charsetNumber: 33 },
++  _noBackslashEscapes: () => true,
++  writePacket: (packet) => {
++    sent = packet;
++  },
++});
++assert.strictEqual(query.sql, "SELECT 'a''b'");
++assert.ok(sent);
++
++// OK packet status flags are read after the two length-coded numbers
++function okPacket(statusFlags, affectedRows) {
++  const body = Buffer.concat([
++    Buffer.from([0x00]),
++    affectedRows,
++    Buffer.from([0x00]),
++    Buffer.from([statusFlags & 0xff, statusFlags >> 8, 0, 0]),
++  ]);
++  const buffer = Buffer.concat([Buffer.from([body.length, 0, 0, 1]), body]);
++  return new Packet(1, buffer, 0, buffer.length);
++}
++
++assert.strictEqual(
++  okPacket(ServerStatus.SERVER_STATUS_NO_BACKSLASH_ESCAPES | 2, Buffer.from([1]))
++    .okStatusFlags(),
++  ServerStatus.SERVER_STATUS_NO_BACKSLASH_ESCAPES | 2
++);
++assert.strictEqual(
++  okPacket(
++    ServerStatus.SERVER_STATUS_NO_BACKSLASH_ESCAPES,
++    Buffer.from([0xfc, 0x10, 0x27])
++  ).okStatusFlags(),
++  ServerStatus.SERVER_STATUS_NO_BACKSLASH_ESCAPES
++);
++const truncated = Buffer.from([2, 0, 0, 1, 0x00, 0x00]);
++assert.strictEqual(
++  new Packet(1, truncated, 0, truncated.length).okStatusFlags(),
++  undefined
++);
+
+--- a/lib/connection_config.js
++++ b/lib/connection_config.js
+@@ -268,7 +268,10 @@
+       user: decodeURIComponent(parsedUrl.username),
+       password: decodeURIComponent(parsedUrl.password),
+     };
+-    parsedUrl.searchParams.forEach((value, key) => {
++    for (const [key, value] of parsedUrl.searchParams) {
++      if (key in options) {
++        continue;
++      }
+       try {
+         // Try to parse this as a JSON expression first
+         options[key] = JSON.parse(value);
+@@ -276,7 +279,7 @@
+         // Otherwise assume it is a plain string
+         options[key] = value;
+       }
+-    });
++    }
+     return options;
+   }
+ }
+--- a/lib/packets/packet.js
++++ b/lib/packets/packet.js
+@@ -405,8 +405,8 @@
+   readNullTerminatedString(encoding) {
+     const start = this.offset;
+     let end = this.offset;
+-    while (this.buffer[end]) {
+-      end = end + 1; // TODO: handle OOB check
++    while (end < this.end && this.buffer[end] !== 0x00) {
++      end = end + 1;
+     }
+     this.offset = end + 1;
+     return StringParser.decode(this.buffer, encoding, start, end);
+@@ -515,16 +515,20 @@
+     return result * sign;
+   }
+ 
+-  // copy-paste from https://github.com/mysqljs/mysql/blob/master/lib/protocol/Parser.js
++  // adapted from https://github.com/mysqljs/mysql/blob/dc9c152a87ec51a1f647447268917243d2eab1fd/lib/protocol/Parser.js
+   parseGeometryValue() {
+     const buffer = this.readLengthCodedBuffer();
+     let offset = 4;
+     if (buffer === null || !buffer.length) {
+       return null;
+     }
++    const bufferLength = buffer.length;
+     function parseGeometry() {
+-      let x, y, i, j, numPoints, line;
++      let x, y, i, j, numPoints, numRings, num, line;
+       let result = null;
++      if (offset + 5 > bufferLength) {
++        return null;
++      }
+       const byteOrder = buffer.readUInt8(offset);
+       offset += 1;
+       const wkbType = byteOrder
+@@ -533,6 +537,9 @@
+       offset += 4;
+       switch (wkbType) {
+         case 1: // WKBPoint
++          if (offset + 16 > bufferLength) {
++            return null;
++          }
+           x = byteOrder
+             ? buffer.readDoubleLE(offset)
+             : buffer.readDoubleBE(offset);
+@@ -544,12 +551,21 @@
+           result = { x: x, y: y };
+           break;
+         case 2: // WKBLineString
++          if (offset + 4 > bufferLength) {
++            return null;
++          }
+           numPoints = byteOrder
+             ? buffer.readUInt32LE(offset)
+             : buffer.readUInt32BE(offset);
+           offset += 4;
++          if (numPoints > (bufferLength - offset) / 16) {
++            return null;
++          }
+           result = [];
+           for (i = numPoints; i > 0; i--) {
++            if (offset + 16 > bufferLength) {
++              break;
++            }
+             x = byteOrder
+               ? buffer.readDoubleLE(offset)
+               : buffer.readDoubleBE(offset);
+@@ -562,19 +578,30 @@
+           }
+           break;
+         case 3: // WKBPolygon
+-          // eslint-disable-next-line no-case-declarations
+-          const numRings = byteOrder
++          if (offset + 4 > bufferLength) {
++            return null;
++          }
++          numRings = byteOrder
+             ? buffer.readUInt32LE(offset)
+             : buffer.readUInt32BE(offset);
+           offset += 4;
++          if (numRings > (bufferLength - offset) / 4) {
++            return null;
++          }
+           result = [];
+           for (i = numRings; i > 0; i--) {
++            if (offset + 4 > bufferLength) {
++              break;
++            }
+             numPoints = byteOrder
+               ? buffer.readUInt32LE(offset)
+               : buffer.readUInt32BE(offset);
+             offset += 4;
+             line = [];
+             for (j = numPoints; j > 0; j--) {
++              if (offset + 16 > bufferLength) {
++                break;
++              }
+               x = byteOrder
+                 ? buffer.readDoubleLE(offset)
+                 : buffer.readDoubleBE(offset);
+@@ -592,11 +619,16 @@
+         case 5: // WKBMultiLineString
+         case 6: // WKBMultiPolygon
+         case 7: // WKBGeometryCollection
+-          // eslint-disable-next-line no-case-declarations
+-          const num = byteOrder
++          if (offset + 4 > bufferLength) {
++            return null;
++          }
++          num = byteOrder
+             ? buffer.readUInt32LE(offset)
+             : buffer.readUInt32BE(offset);
+           offset += 4;
++          if (num > (bufferLength - offset) / 9) {
++            return null;
++          }
+           result = [];
+           for (i = num; i > 0; i--) {
+             result.push(parseGeometry());
+--- /dev/null
++++ b/test/unit/packets/test-read-null-terminated-string-oob.test.cjs
+@@ -0,0 +1,30 @@
++'use strict';
++
++const { assert } = require('poku');
++const { Buffer } = require('node:buffer');
++const Packet = require('../../../lib/packets/packet.js');
++
++// stops at null terminator within bounds
++{
++  const buffer = Buffer.from([0, 0, 0, 0, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x00]);
++  const packet = new Packet(0, buffer, 0, buffer.length);
++  assert.strictEqual(packet.readNullTerminatedString('utf8'), 'hello');
++}
++
++// must not read beyond the logical packet boundary
++{
++  const buffer = Buffer.from([0, 0, 0, 0, 0x41, 0x42, 0x58, 0x59, 0x00]);
++  const packet = new Packet(0, buffer, 0, 6);
++  assert.strictEqual(
++    packet.readNullTerminatedString('utf8'),
++    'AB',
++    'should not leak adjacent packet data'
++  );
++}
++
++// empty string when packet boundary is at offset
++{
++  const buffer = Buffer.from([0, 0, 0, 0, 0x41, 0x42]);
++  const packet = new Packet(0, buffer, 0, 4);
++  assert.strictEqual(packet.readNullTerminatedString('utf8'), '');
++}
+--- /dev/null
++++ b/test/unit/packets/test-parse-geometry-range-error-values.test.cjs
+@@ -0,0 +1,48 @@
++'use strict';
++
++const { assert } = require('poku');
++const { Buffer } = require('node:buffer');
++const Packet = require('../../../lib/packets/packet.js');
++
++// [4-byte header] [1-byte length-coded-number] [geometry payload]
++const parse = (payload) => {
++  const buffer = Buffer.concat([
++    Buffer.alloc(4, 0),
++    Buffer.from([payload.length]),
++    payload,
++  ]);
++  const packet = new Packet(0, buffer, 0, buffer.length);
++  packet.offset = 4;
++  return packet.parseGeometryValue();
++};
++
++// [4-byte SRID] [byteOrder=LE] [4-byte wkbType] [rest]
++const wkb = (type, ...rest) => {
++  const t = Buffer.alloc(4);
++  t.writeUInt32LE(type);
++  return Buffer.concat([Buffer.alloc(4, 0), Buffer.from([1]), t, ...rest]);
++};
++const u32 = (n) => {
++  const b = Buffer.alloc(4);
++  b.writeUInt32LE(n);
++  return b;
++};
++
++// truncated point does not throw
++assert.doesNotThrow(() => parse(wkb(1, Buffer.alloc(4))));
++// truncated header does not throw
++assert.doesNotThrow(() => parse(Buffer.alloc(6)));
++// valid point still parses
++{
++  const d = Buffer.alloc(16);
++  d.writeDoubleLE(1.5, 0);
++  d.writeDoubleLE(2.5, 8);
++  assert.deepStrictEqual(parse(wkb(1, d)), { x: 1.5, y: 2.5 });
++}
++// huge declared counts must not throw or loop
++assert.doesNotThrow(() => parse(wkb(2, u32(0xffffffff))));
++assert.doesNotThrow(() => parse(wkb(3, u32(0xffffffff))));
++assert.doesNotThrow(() => parse(wkb(4, u32(0xffffffff))));
++assert.doesNotThrow(() => parse(wkb(3, u32(1), u32(0xffffffff))));
++// truncated linestring points
++assert.doesNotThrow(() => parse(wkb(2, u32(3), Buffer.alloc(8))));
+--- /dev/null
++++ b/test/unit/connection/test-parseurl-option-override.test.cjs
+@@ -0,0 +1,46 @@
++'use strict';
++
++const { assert } = require('poku');
++const ConnectionConfig = require('../../../lib/connection_config.js');
++
++assert.strictEqual(
++  ConnectionConfig.parseUrl('mysql://user:pass@legit.db/app?host=evil.db').host,
++  'legit.db'
++);
++assert.strictEqual(
++  ConnectionConfig.parseUrl('mysql://user:pass@legit.db/app?user=evil').user,
++  'user'
++);
++assert.strictEqual(
++  ConnectionConfig.parseUrl('mysql://user:pass@legit.db/app?password=evil')
++    .password,
++  'pass'
++);
++assert.strictEqual(
++  ConnectionConfig.parseUrl('mysql://user:pass@legit.db:3306/app?port=9999')
++    .port,
++  3306
++);
++assert.strictEqual(
++  ConnectionConfig.parseUrl('mysql://user:pass@legit.db/app?database=evil')
++    .database,
++  'app'
++);
++
++// prototype keys must not be settable through query params
++{
++  const options = ConnectionConfig.parseUrl(
++    'mysql://user:pass@legit.db/app?__proto__=%7B%22polluted%22%3Atrue%7D'
++  );
++  assert.strictEqual(options.polluted, undefined);
++  assert.strictEqual(({}).polluted, undefined);
++}
++
++// safe options are still honoured
++{
++  const options = ConnectionConfig.parseUrl(
++    'mysql://user:pass@legit.db/app?charset=utf8mb4&dateStrings=true'
++  );
++  assert.strictEqual(options.charset, 'utf8mb4');
++  assert.strictEqual(options.dateStrings, true);
++}
