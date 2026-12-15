@@ -4,6 +4,7 @@ This patch is based on zod version 3.22.4, which is available at:
 unknown
 
 ## Affected CVEs:
+- AIKIDO-2026-10707
 - CVE-2023-54404
 
 ## How to Apply:
