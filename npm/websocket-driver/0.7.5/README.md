@@ -4,11 +4,14 @@ This patch is based on websocket-driver version 0.7.5, which is available at:
 unknown
 
 ## Affected CVEs:
-- CVE-2026-140005
-- CVE-2026-140004
-- CVE-2026-140003
-- CVE-2026-140002
+- CVE-2026-140000
 - CVE-2026-140001
+- CVE-2026-140002
+- CVE-2026-140003
+- CVE-2026-140004
+- CVE-2026-140005
+- CVE-2026-144302
+- CVE-2026-144303
 
 ## How to Apply:
 1. Clone or download the source code for websocket-driver
