@@ -1,0 +1,458 @@
+--- a/src/connection_string.ts
++++ b/src/connection_string.ts
+@@ -24,19 +24,46 @@ import { resolveRuntimeAdapters } from './runtime_adapters';
+ import { ServerMonitoringMode } from './sdam/monitor';
+ import type { TagSet } from './sdam/server_description';
+ import {
+-  checkParentDomainMatch,
+   DEFAULT_PK_FACTORY,
++  dnsNameToASCII,
+   emitWarning,
+   HostAddress,
+   isRecord,
++  normalizeDnsName,
+   parseInteger,
+   setDifference,
+-  squashError
++  squashError,
++  verifySrvHost
+ } from './utils';
+ import { type W, WriteConcern } from './write_concern';
+ 
+ const VALID_TXT_RECORDS = ['authSource', 'replicaSet', 'loadBalanced'];
+ 
++/** Options that only apply to SRV resolution, and so are invalid with a non-SRV connection string */
++const SRV_ONLY_OPTIONS = [
++  'srvMaxHosts',
++  'srvServiceName',
++  'srvAllowedHostsSuffix',
++  'srvHostValidator'
++] as const;
++
++/** Single labels that srvAllowedHostsSuffix may be, as they are reserved for private or special use */
++const VALID_SINGLE_LABEL_SUFFIXES = new Set([
++  // RFC 6761 special use names
++  'test',
++  'localhost',
++  'invalid',
++  'example',
++  // RFC 6762 multicast DNS
++  'local',
++  // Reserved by ICANN for private use
++  'internal',
++  // Not officially reserved by ICANN, but commonly used privately
++  'corp',
++  'home',
++  'mail'
++]);
++
+ const LB_SINGLE_HOST_ERROR = 'loadBalanced option only supported with a single host in the URI';
+ const LB_REPLICA_SET_ERROR = 'loadBalanced option not supported with a replicaSet option';
+ const LB_DIRECT_CONNECTION_ERROR =
+@@ -73,6 +100,9 @@ const resolveTxt = retryDNSTimeoutFor('TXT');
+  *
+  * @param uri - The connection string to parse
+  * @param options - Optional user provided connection string options
++ * @throws MongoAPIError if the SRV lookup returns no hosts, or a returned host fails verification
++ * @throws MongoParseError if the TXT record is invalid, or conflicts with the provided options
++ * @throws Error the error from the DNS lookup, if it fails
+  */
+ export async function resolveSRVRecord(options: MongoOptions): Promise<HostAddress[]> {
+   if (typeof options.srvHost !== 'string') {
+@@ -94,11 +124,11 @@ export async function resolveSRVRecord(options: MongoOptions): Promise<HostAddre
+     throw new MongoAPIError('No addresses found at host');
+   }
+ 
+-  for (const { name } of addresses) {
+-    checkParentDomainMatch(name, lookupAddress);
+-  }
+-
+-  const hostAddresses = addresses.map(r => HostAddress.fromString(`${r.name}:${r.port ?? 27017}`));
++  const hostAddresses = addresses.map(({ name, port }) => {
++    const host = normalizeDnsName(name);
++    verifySrvHost(host, lookupAddress, options);
++    return HostAddress.fromString(`${host}:${port ?? 27017}`);
++  });
+ 
+   validateLoadBalancedOptions(hostAddresses, options, true);
+ 
+@@ -315,6 +345,12 @@ export function parseOptions(
+     );
+   }
+ 
++  if (urlOptions.has('srvHostValidator')) {
++    throw new MongoParseError(
++      'URI cannot contain `srvHostValidator`, it can only be passed to the client'
++    );
++  }
++
+   const uriMechanismProperties = urlOptions.get('authMechanismProperties');
+   if (uriMechanismProperties) {
+     for (const property of uriMechanismProperties) {
+@@ -477,6 +513,10 @@ export function parseOptions(
+       throw new MongoParseError('Cannot use srvMaxHosts option with replicaSet');
+     }
+ 
++    if (mongoOptions.srvAllowedHostsSuffix != null && mongoOptions.srvHostValidator != null) {
++      throw new MongoParseError('Cannot use srvAllowedHostsSuffix together with srvHostValidator');
++    }
++
+     // SRV turns on TLS by default, but users can override and turn it off
+     const noUserSpecifiedTLS = !objectOptions.has('tls') && !urlOptions.has('tls');
+     const noUserSpecifiedSSL = !objectOptions.has('ssl') && !urlOptions.has('ssl');
+@@ -484,15 +524,13 @@ export function parseOptions(
+       mongoOptions.tls = true;
+     }
+   } else {
+-    const userSpecifiedSrvOptions =
+-      urlOptions.has('srvMaxHosts') ||
+-      objectOptions.has('srvMaxHosts') ||
+-      urlOptions.has('srvServiceName') ||
+-      objectOptions.has('srvServiceName');
++    const userSpecifiedSrvOptions = SRV_ONLY_OPTIONS.filter(
++      option => urlOptions.has(option) || objectOptions.has(option)
++    );
+ 
+-    if (userSpecifiedSrvOptions) {
++    if (userSpecifiedSrvOptions.length > 0) {
+       throw new MongoParseError(
+-        'Cannot use srvMaxHosts or srvServiceName with a non-srv connection string'
++        `Cannot use ${userSpecifiedSrvOptions.join(', ')} with a non-srv connection string`
+       );
+     }
+   }
+@@ -584,6 +622,43 @@ function validateLoadBalancedOptions(
+   return;
+ }
+ 
++/**
++ * Validates and normalizes an `srvAllowedHostsSuffix` value, following the steps in the Initial DNS
++ * Seedlist Discovery specification.
++ *
++ * @returns the suffix in lowercase A-label (Punycode) form, beginning with `.`
++ * @throws MongoParseError if the value is not a valid suffix
++ */
++function normalizeSrvAllowedHostsSuffix(value: string): string {
++  // 1. Strip leading and trailing dots
++  const stripped = value.replace(/^\.+|\.+$/g, '');
++  if (stripped === '') {
++    throw new MongoParseError('srvAllowedHostsSuffix must contain at least one domain label');
++  }
++
++  // 2 and 3. Convert to lowercase A-label form, using the WHATWG URL Standard's domain parser, the
++  // same conversion applied to the host names returned by the SRV lookup
++  const suffix = dnsNameToASCII(stripped);
++  if (suffix == null) {
++    throw new MongoParseError(`srvAllowedHostsSuffix "${value}" is not a valid domain name`);
++  }
++
++  // 4. Require at least two labels, unless the value is a reserved single label
++  if (!suffix.includes('.') && !VALID_SINGLE_LABEL_SUFFIXES.has(suffix)) {
++    throw new MongoParseError(
++      `srvAllowedHostsSuffix "${value}" must contain at least two domain labels, or be one of: ${[
++        ...VALID_SINGLE_LABEL_SUFFIXES
++      ].join(', ')}`
++    );
++  }
++
++  // 5. Rejecting public suffixes via the Public Suffix List is a SHOULD that is intentionally not
++  // implemented by the Node Driver. Skipping.
++
++  // 6. Prepend a dot so the suffix only matches whole labels
++  return `.${suffix}`;
++}
++
+ function setOption(
+   mongoOptions: any,
+   key: string,
+@@ -1109,6 +1184,37 @@ export const OPTIONS = {
+     default: 0,
+     type: 'uint'
+   },
++  srvAllowedHostsSuffix: {
++    transform({ values: [value] }): string {
++      if (typeof value !== 'string') {
++        throw new MongoParseError('srvAllowedHostsSuffix must be a string');
++      }
++      return normalizeSrvAllowedHostsSuffix(value);
++    }
++  },
++  srvHostValidator: {
++    transform({ values: [value] }): (host: string) => boolean {
++      if (typeof value !== 'function') {
++        throw new MongoParseError('srvHostValidator must be a function');
++      }
++      // Wrap the validator so that every caller gets a boolean or a MongoAPIError
++      return (host: string): boolean => {
++        let isValid: unknown;
++        try {
++          isValid = value(host);
++        } catch (error) {
++          throw new MongoAPIError('srvHostValidator threw an error', { cause: error });
++        }
++        // A Promise (e.g. from an async validator) is truthy, so accepting it would silently allow every host
++        if (typeof isValid !== 'boolean') {
++          throw new MongoAPIError(
++            `srvHostValidator must return a boolean, received ${typeof isValid}`
++          );
++        }
++        return isValid;
++      };
++    }
++  },
+   srvMaxHosts: {
+     type: 'uint',
+     default: 0
+--- a/src/mongo_client.ts
++++ b/src/mongo_client.ts
+@@ -183,6 +183,46 @@ export interface MongoClientOptions extends BSONSerializeOptions, SupportedNodeC
+    * Querying this DNS URI is expected to respond with SRV records
+    */
+   srvServiceName?: string;
++  /**
++   * A host name suffix that every host returned by the SRV lookup must end with. It replaces the
++   * default verification, which requires returned hosts to share the parent domain of the SRV host
++   * name (the SRV host name without its leftmost label). Only valid with a `mongodb+srv` connection
++   * string, and cannot be combined with `srvHostValidator`.
++   *
++   * For example, with `mongodb+srv://cluster.mongodb.mydomain.net`, the default verification
++   * rejects `host1.us-east-1.mydomain.net`, while `srvAllowedHostsSuffix: '.mydomain.net'` accepts
++   * it. A leading `.` is optional. Internationalized domain names may be given in Unicode or in
++   * A-label (`xn--`) form: the value is converted to lowercase A-label form, and a value that cannot
++   * be converted is an error. The value must contain at least two labels, unless it is one of the
++   * names reserved for private or special use: `test`, `localhost`, `invalid`, `example`, `local`,
++   * `internal`, `corp`, `home`, or `mail`.
++   *
++   * **WARNING: Modifying the default SRV domain name validation can create vulnerabilities.**
++   * SRV host verification prevents a spoofed DNS response from directing the driver to arbitrary
++   * hosts, and this option widens the set of hosts such a response can direct it to. Configure the
++   * narrowest suffix that covers your deployment: for a seed of
++   * `cluster.test.internal.example.com`, prefer `.internal.example.com` over `.example.com`.
++   */
++  srvAllowedHostsSuffix?: string;
++  /**
++   * A synchronous function that decides whether a host returned by the SRV lookup may be used. It
++   * receives the host name, normalized to lowercase A-label (Punycode) form without a trailing `.`,
++   * and must return `true` to accept the host or `false` to reject it. Its return value replaces the
++   * default verification entirely: the driver applies no other checks to the host. Only valid with a
++   * `mongodb+srv` connection string, cannot be combined with `srvAllowedHostsSuffix`, and cannot be
++   * set in the connection string.
++   *
++   * The function runs synchronously during SRV resolution and SRV polling, so it must not block.
++   *
++   * If the function throws during the initial SRV lookup, `connect()` rejects with a
++   * `MongoAPIError` whose `cause` is the thrown error. During SRV polling, the host is rejected
++   * instead and no error is raised.
++   *
++   * **WARNING: Modifying the default SRV domain name validation can create vulnerabilities.**
++   * SRV host verification prevents a spoofed DNS response from directing the driver to arbitrary
++   * hosts, and a validator that accepts too broadly removes that protection.
++   */
++  srvHostValidator?: (host: string) => boolean;
+   /** The maximum number of connections in the connection pool. */
+   maxPoolSize?: number;
+   /** The minimum number of connections in the connection pool. */
+@@ -1092,6 +1132,8 @@ export interface MongoOptions
+   appName?: string;
+   hosts: HostAddress[];
+   srvHost?: string;
++  srvAllowedHostsSuffix?: string;
++  srvHostValidator?: (host: string) => boolean;
+   credentials?: MongoCredentials;
+   readPreference: ReadPreference;
+   readConcern: ReadConcern;
+--- a/src/sdam/srv_polling.ts
++++ b/src/sdam/srv_polling.ts
+@@ -3,7 +3,7 @@ import { clearTimeout, setTimeout } from 'timers';
+ 
+ import { MongoRuntimeError } from '../error';
+ import { TypedEventEmitter } from '../mongo_types';
+-import { checkParentDomainMatch, HostAddress, noop, squashError } from '../utils';
++import { HostAddress, noop, normalizeDnsName, squashError, verifySrvHost } from '../utils';
+ 
+ /**
+  * @internal
+@@ -25,6 +25,8 @@ export interface SrvPollerOptions {
+   srvServiceName: string;
+   srvMaxHosts: number;
+   srvHost: string;
++  srvAllowedHostsSuffix?: string;
++  srvHostValidator?: (host: string) => boolean;
+   heartbeatFrequencyMS: number;
+ }
+ 
+@@ -42,6 +44,8 @@ export class SrvPoller extends TypedEventEmitter<SrvPollerEvents> {
+   generation: number;
+   srvMaxHosts: number;
+   srvServiceName: string;
++  srvAllowedHostsSuffix?: string;
++  srvHostValidator?: (host: string) => boolean;
+   _timeout?: NodeJS.Timeout;
+ 
+   /** @event */
+@@ -58,6 +62,8 @@ export class SrvPoller extends TypedEventEmitter<SrvPollerEvents> {
+     this.srvHost = options.srvHost;
+     this.srvMaxHosts = options.srvMaxHosts ?? 0;
+     this.srvServiceName = options.srvServiceName ?? 'mongodb';
++    this.srvAllowedHostsSuffix = options.srvAllowedHostsSuffix;
++    this.srvHostValidator = options.srvHostValidator;
+     this.rescanSrvIntervalMS = 60000;
+     this.heartbeatFrequencyMS = options.heartbeatFrequencyMS ?? 10000;
+ 
+@@ -129,9 +135,12 @@ export class SrvPoller extends TypedEventEmitter<SrvPollerEvents> {
+     const finalAddresses: dns.SrvRecord[] = [];
+     for (const record of srvRecords) {
+       try {
+-        checkParentDomainMatch(record.name, this.srvHost);
+-        finalAddresses.push(record);
++        const name = normalizeDnsName(record.name);
++        // A validator that throws is treated as rejecting the host, so polling continues
++        verifySrvHost(name, this.srvHost, this);
++        finalAddresses.push({ ...record, name });
+       } catch (error) {
++        // TODO(NODE-4994): log the rejected host name, as the polling spec recommends
+         squashError(error);
+       }
+     }
+--- a/src/sdam/topology.ts
++++ b/src/sdam/topology.ts
+@@ -152,6 +152,8 @@ export interface TopologyOptions extends BSONSerializeOptions, ServerOptions {
+   /** The name of the replica set to connect to */
+   replicaSet?: string;
+   srvHost?: string;
++  srvAllowedHostsSuffix?: string;
++  srvHostValidator?: (host: string) => boolean;
+   srvPoller?: SrvPoller;
+   /** Indicates that a client should directly connect to a node without attempting to discover its topology type */
+   directConnection: boolean;
+@@ -334,7 +336,9 @@ export class Topology extends TypedEventEmitter<TopologyEvents> {
+           heartbeatFrequencyMS: this.s.heartbeatFrequencyMS,
+           srvHost: options.srvHost,
+           srvMaxHosts: options.srvMaxHosts,
+-          srvServiceName: options.srvServiceName
++          srvServiceName: options.srvServiceName,
++          srvAllowedHostsSuffix: options.srvAllowedHostsSuffix,
++          srvHostValidator: options.srvHostValidator
+         });
+ 
+       this.on(Topology.TOPOLOGY_DESCRIPTION_CHANGED, this.s.detectShardedTopology);
+--- a/src/utils.ts
++++ b/src/utils.ts
+@@ -4,6 +4,7 @@ import { promises as fs } from 'fs';
+ import * as http from 'http';
+ import * as process from 'process';
+ import { clearTimeout, setTimeout } from 'timers';
++import { domainToASCII } from 'url';
+ 
+ import {
+   ByteUtils,
+@@ -29,7 +30,7 @@ import {
+   MongoParseError,
+   MongoRuntimeError
+ } from './error';
+-import type { MongoClient } from './mongo_client';
++import type { MongoClient, MongoOptions } from './mongo_client';
+ import { type Abortable } from './mongo_types';
+ import type { CommandOperationOptions, OperationParent } from './operations/command';
+ import type { Hint, OperationOptions } from './operations/operation';
+@@ -1151,14 +1152,12 @@ export function parseUnsignedInteger(value: unknown): number | null {
+  * If a DNS server were to become compromised SRV records would still need to
+  * advertise addresses that are under the same domain as the srvHost.
+  *
+- * @param address - The address to check against a domain
++ * @param address - The address to check against a domain, already normalized with {@link normalizeDnsName}
+  * @param srvHost - The domain to check the provided address against
+  * @returns void
+  */
+-export function checkParentDomainMatch(address: string, srvHost: string): void {
+-  // Remove trailing dot if exists on either the resolved address or the srv hostname
+-  const normalizedAddress = address.endsWith('.') ? address.slice(0, address.length - 1) : address;
+-  const normalizedSrvHost = srvHost.endsWith('.') ? srvHost.slice(0, srvHost.length - 1) : srvHost;
++export function checkParentDomainMatch(normalizedAddress: string, srvHost: string): void {
++  const normalizedSrvHost = normalizeDnsName(srvHost);
+ 
+   const allCharacterBeforeFirstDot = /^.*?\./;
+   const srvIsLessThanThreeParts = normalizedSrvHost.split('.').length < 3;
+@@ -1187,6 +1186,82 @@ export function checkParentDomainMatch(address: string, srvHost: string): void {
+   }
+ }
+ 
++/**
++ * Forbidden domain code points, per the WHATWG URL Standard. `domainToASCII` parses its input as
++ * URL text, so names containing these characters are rejected before conversion.
++ */
++// eslint-disable-next-line no-control-regex
++const FORBIDDEN_DOMAIN_CODE_POINTS = /[\u0000-\u0020\u007F#%/:<>?@[\\\]^|]/;
++
++/**
++ * Converts a DNS name to its lowercase A-label (Punycode) form, using the WHATWG URL Standard's
++ * domain parser (with beStrict false).
++ *
++ * @returns the converted name, or `null` if the name cannot be converted
++ */
++export function dnsNameToASCII(name: string): string | null {
++  if (FORBIDDEN_DOMAIN_CODE_POINTS.test(name)) {
++    return null;
++  }
++  // The standard returns an ASCII name lowercased, even if its `xn--` labels are not valid A-labels
++  // (https://github.com/whatwg/url/commit/a8d5ca3716c3). Node.js only does so from 24.20.0, which
++  // updated Ada to 4.0.0, so it is done here to behave the same on every Node.js version.
++  const ascii = /^\p{ASCII}*$/u.test(name) ? name.toLowerCase() : domainToASCII(name);
++  return ascii === '' ? null : ascii;
++}
++
++/**
++ * Normalizes a DNS host name so it can be compared against another normalized host name, as
++ * required by the Initial DNS Seedlist Discovery specification: a trailing `.` is removed, and the
++ * name is converted to its lowercase A-label (Punycode) form.
++ *
++ * @throws MongoAPIError if the name is not a valid DNS host name
++ */
++export function normalizeDnsName(name: string): string {
++  const withoutTrailingDot = name.endsWith('.') ? name.slice(0, -1) : name;
++  const normalized = dnsNameToASCII(withoutTrailingDot);
++  if (normalized == null) {
++    throw new MongoAPIError('Invalid DNS host name');
++  }
++  return normalized;
++}
++
++/**
++ * Verifies a host name returned by an SRV lookup. Exactly one verification applies:
++ * - with `srvHostValidator`, the validator's return value is the complete verdict
++ * - with `srvAllowedHostsSuffix`, the host must end with the (already normalized) suffix
++ * - otherwise, the host must share the parent domain of `srvHost`, see {@link checkParentDomainMatch}
++ *
++ * @param host - A host name returned by an SRV lookup, already normalized with {@link normalizeDnsName}
++ * @param srvHost - The host from the `mongodb+srv` connection string
++ * @throws MongoAPIError if the host fails verification, or the validator throws or returns a
++ * non-boolean value (the `srvHostValidator` option transform wraps the validator to throw in those
++ * cases)
++ */
++export function verifySrvHost(
++  host: string,
++  srvHost: string,
++  options: Pick<MongoOptions, 'srvAllowedHostsSuffix' | 'srvHostValidator'>
++): void {
++  const { srvAllowedHostsSuffix, srvHostValidator } = options;
++
++  if (srvHostValidator != null) {
++    if (!srvHostValidator(host)) {
++      throw new MongoAPIError('Server record was rejected by srvHostValidator');
++    }
++    return;
++  }
++
++  if (srvAllowedHostsSuffix != null) {
++    if (!host.endsWith(srvAllowedHostsSuffix)) {
++      throw new MongoAPIError('Server record does not end with srvAllowedHostsSuffix');
++    }
++    return;
++  }
++
++  checkParentDomainMatch(host, srvHost);
++}
++
+ /**
+  * Perform a get request that returns status and body.
+  * @internal
