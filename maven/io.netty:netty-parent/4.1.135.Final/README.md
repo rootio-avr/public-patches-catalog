@@ -16,6 +16,9 @@ unknown
 - CVE-2026-73508
 - CVE-2026-73507
 - CVE-2026-59898
+- CVE-2026-147423
+- CVE-2026-147431
+- CVE-2026-93569
 
 ## How to Apply:
 1. Clone or download the source code for io.netty:netty-parent
