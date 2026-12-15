@@ -26,6 +26,11 @@ unknown
 - CVE-2026-59903
 - CVE-2026-62380
 - CVE-2026-73507
+- CVE-2015-2156
+- CVE-2019-20444
+- CVE-2022-41881
+- CVE-2026-44248
+- CVE-2026-56816
 
 ## How to Apply:
 1. Clone or download the source code for io.grpc.netty:grpc-netty
