@@ -842,3 +842,397 @@
 +        }
 +    }
 +}
+
+--- a/src/main/java/org/xerial/snappy/Snappy.java
++++ b/src/main/java/org/xerial/snappy/Snappy.java
+@@ -408,6 +408,10 @@
+ 
+     /**
+      * Zero-copy compress using memory addresses.
++     * <p/>
++     * <b>Unsafe:</b> this method cannot check memory bounds. The caller must ensure that destAddr points to at
++     * least {@link #maxCompressedLength(int)} bytes of writable memory; otherwise memory after it is overwritten.
++     * Use {@link #compress(ByteBuffer, ByteBuffer)} for bounds-checked compression of off-heap data.
+      *
+      * @param inputAddr input memory address
+      * @param inputSize input byte size
+@@ -423,6 +427,11 @@
+ 
+     /**
+      * Zero-copy decompress using memory addresses.
++     * <p/>
++     * <b>Unsafe:</b> this method cannot check memory bounds, and the output size is read from the compressed
++     * data. The caller must check {@link #uncompressedLength(long, long)} against the capacity at destAddr before
++     * calling this method; otherwise untrusted input can overwrite memory after it. Use
++     * {@link #uncompress(ByteBuffer, ByteBuffer)} for bounds-checked decompression of off-heap data.
+      *
+      * @param inputAddr input memory address
+      * @param inputSize input byte size
+--- a/src/main/java/org/xerial/snappy/SnappyFramedInputStream.java
++++ b/src/main/java/org/xerial/snappy/SnappyFramedInputStream.java
+@@ -241,16 +241,21 @@
+      */
+     private void allocateBuffersBasedOnSize(int size)
+     {
++        // Clear each released buffer so that close() does not release it to the pool again if an allocation below
++        // fails, which would let two streams share the same buffer
+         if (input != null) {
+             bufferPool.releaseDirect(input);
++            input = null;
+         }
+ 
+         if (uncompressedDirect != null) {
+             bufferPool.releaseDirect(uncompressedDirect);
++            uncompressedDirect = null;
+         }
+ 
+         if (buffer != null) {
+             bufferPool.releaseArray(buffer);
++            buffer = null;
+         }
+ 
+         input = bufferPool.allocateDirect(size);
+@@ -554,6 +559,10 @@
+             if (uncompressedLength > uncompressedDirect.capacity()) {
+                 bufferPool.releaseDirect(uncompressedDirect);
+                 bufferPool.releaseArray(buffer);
++                // Clear the released buffers first so that close() does not release them to the pool again if the
++                // allocation below fails, which would let two streams share the same buffer
++                uncompressedDirect = null;
++                buffer = null;
+                 uncompressedDirect = bufferPool.allocateDirect(uncompressedLength);
+                 buffer = bufferPool.allocateArray(uncompressedLength);
+             }
+--- a/src/main/java/org/xerial/snappy/SnappyInputStream.java
++++ b/src/main/java/org/xerial/snappy/SnappyInputStream.java
+@@ -27,6 +27,7 @@
+ import java.io.ByteArrayInputStream;
+ import java.io.IOException;
+ import java.io.InputStream;
++import java.util.Arrays;
+ 
+ /**
+  * A stream filter for reading data compressed by {@link SnappyOutputStream}.
+@@ -37,6 +38,7 @@
+         extends InputStream
+ {
+     public static final int MAX_CHUNK_SIZE = 512 * 1024 * 1024; // 512 MiB
++    private static final int INITIAL_CHUNK_BUFFER_SIZE = 64 * 1024;
+ 
+     private boolean finishedReading = false;
+     protected final InputStream in;
+@@ -413,13 +415,20 @@
+         uncompressedCursor = 0;
+         uncompressedLimit = 0;
+ 
+-        int readBytes = readNext(header, 0, 4);
+-        if (readBytes < 4) {
+-            return false;
+-        }
++        int readBytes;
++        int chunkSize;
++        // Skip the headers of concatenated streams in a loop rather than recursively, since a long run of 16-byte
++        // headers would otherwise exhaust the stack
++        while (true) {
++            readBytes = readNext(header, 0, 4);
++            if (readBytes < 4) {
++                return false;
++            }
+ 
+-        int chunkSize = SnappyOutputStream.readInt(header, 0);
+-        if (chunkSize == SnappyCodec.MAGIC_HEADER_HEAD) {
++            chunkSize = SnappyOutputStream.readInt(header, 0);
++            if (chunkSize != SnappyCodec.MAGIC_HEADER_HEAD) {
++                break;
++            }
+             // Concatenated data
+             int remainingHeaderSize = SnappyCodec.headerSize() - 4;
+             readBytes = readNext(header, 4, remainingHeaderSize);
+@@ -427,10 +436,7 @@
+                 throw new SnappyIOException(SnappyErrorCode.FAILED_TO_UNCOMPRESS, String.format("Insufficient header size in a concatenated block"));
+             }
+ 
+-            if (isValidHeader(header)) {
+-                return hasNextChunk();
+-            }
+-            else {
++            if (!isValidHeader(header)) {
+                 return false;
+             }
+         }
+@@ -445,19 +451,23 @@
+             throw new SnappyError(SnappyErrorCode.FAILED_TO_UNCOMPRESS, String.format("Received chunkSize %,d is greater than max configured chunk size %,d", chunkSize, maxChunkSize));
+         }
+ 
+-        // extend the compressed data buffer size
+-        if (compressed == null || chunkSize > compressed.length) {
+-            // chunkSize exceeds limit
+-            try {
+-                compressed = new byte[chunkSize];
+-            }
+-            catch (java.lang.OutOfMemoryError e) {
+-                throw new SnappyError(SnappyErrorCode.INVALID_CHUNK_SIZE, e.getMessage());
+-            }
++        if (compressed == null) {
++            compressed = new byte[Math.min(chunkSize, INITIAL_CHUNK_BUFFER_SIZE)];
+         }
+         readBytes = 0;
+         while (readBytes < chunkSize) {
+-            int ret = in.read(compressed, readBytes, chunkSize - readBytes);
++            if (readBytes == compressed.length) {
++                // Extend the compressed data buffer as the chunk data arrives, so that a chunk header alone cannot
++                // force a large allocation
++                try {
++                    compressed = Arrays.copyOf(compressed,
++                            (int) Math.min(chunkSize, Math.max(compressed.length * 2L, INITIAL_CHUNK_BUFFER_SIZE)));
++                }
++                catch (java.lang.OutOfMemoryError e) {
++                    throw new SnappyError(SnappyErrorCode.INVALID_CHUNK_SIZE, e.getMessage());
++                }
++            }
++            int ret = in.read(compressed, readBytes, Math.min(chunkSize, compressed.length) - readBytes);
+             if (ret == -1) {
+                 break;
+             }
+--- /dev/null
++++ b/src/test/java/org/xerial/snappy/SnappyStreamHardeningTest.java
+@@ -0,0 +1,154 @@
++package org.xerial.snappy;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertNull;
++import static org.junit.Assert.assertTrue;
++import static org.junit.Assert.fail;
++
++import java.io.ByteArrayInputStream;
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.nio.ByteBuffer;
++import java.nio.channels.Channels;
++import java.util.Arrays;
++import java.util.IdentityHashMap;
++
++import org.junit.Test;
++import org.xerial.snappy.pool.BufferPool;
++
++/**
++ * Regression tests for GHSA-6gp7-6wmv-gxqw (and GHSA-c73m-r934-8qvg): unbounded recursion on concatenated stream
++ * headers, eager allocation of the declared chunk size, and double release of framed stream buffers.
++ */
++public class SnappyStreamHardeningTest
++{
++    private static byte[] readAll(InputStream in)
++            throws IOException
++    {
++        ByteArrayOutputStream out = new ByteArrayOutputStream();
++        byte[] buf = new byte[8192];
++        int n;
++        while ((n = in.read(buf)) != -1) {
++            out.write(buf, 0, n);
++        }
++        return out.toByteArray();
++    }
++
++    private static long usedHeap()
++    {
++        Runtime rt = Runtime.getRuntime();
++        return rt.totalMemory() - rt.freeMemory();
++    }
++
++    @Test
++    public void inputStreamWithManyConcatenatedHeaders()
++            throws Exception
++    {
++        ByteArrayOutputStream single = new ByteArrayOutputStream();
++        SnappyOutputStream out = new SnappyOutputStream(single);
++        out.write("hello".getBytes("UTF-8"));
++        out.close();
++        byte[] stream = single.toByteArray();
++        byte[] header = Arrays.copyOf(stream, SnappyCodec.headerSize());
++
++        ByteArrayOutputStream data = new ByteArrayOutputStream();
++        data.write(stream);
++        for (int i = 0; i < 100000; i++) {
++            data.write(header);
++        }
++        data.write(stream, header.length, stream.length - header.length);
++
++        byte[] result = readAll(new SnappyInputStream(new ByteArrayInputStream(data.toByteArray())));
++        assertEquals("hellohello", new String(result, "UTF-8"));
++    }
++
++    @Test
++    public void inputStreamWithTruncatedLargeChunk()
++            throws Exception
++    {
++        ByteArrayOutputStream single = new ByteArrayOutputStream();
++        new SnappyOutputStream(single).close();
++        ByteArrayOutputStream data = new ByteArrayOutputStream();
++        data.write(Arrays.copyOf(single.toByteArray(), SnappyCodec.headerSize()));
++        // declare a 500 MiB chunk followed by only a few bytes
++        int chunkSize = 500 * 1024 * 1024;
++        data.write(new byte[] {(byte) (chunkSize >>> 24), (byte) (chunkSize >>> 16), (byte) (chunkSize >>> 8),
++                (byte) chunkSize, 1, 2, 3});
++
++        long before = usedHeap();
++        try {
++            readAll(new SnappyInputStream(new ByteArrayInputStream(data.toByteArray())));
++            fail("expected IOException");
++        }
++        catch (IOException e) {
++            // expected: the chunk is truncated
++        }
++        assertTrue("allocated too much memory for a truncated chunk", usedHeap() - before < 100L * 1024 * 1024);
++    }
++
++    @Test
++    public void framedStreamDoesNotReleaseBuffersTwiceWhenAllocationFails()
++            throws Exception
++    {
++        final IdentityHashMap<Object, Boolean> released = new IdentityHashMap<Object, Boolean>();
++        BufferPool pool = new BufferPool()
++        {
++            @Override
++            public byte[] allocateArray(int size)
++            {
++                return new byte[size];
++            }
++
++            @Override
++            public void releaseArray(byte[] buffer)
++            {
++                assertNull("array released twice", released.put(buffer, Boolean.TRUE));
++            }
++
++            @Override
++            public ByteBuffer allocateDirect(int size)
++            {
++                if (size > 1024 * 1024) {
++                    throw new OutOfMemoryError("simulated");
++                }
++                return ByteBuffer.allocateDirect(size);
++            }
++
++            @Override
++            public void releaseDirect(ByteBuffer buffer)
++            {
++                assertNull("direct buffer released twice", released.put(buffer, Boolean.TRUE));
++            }
++        };
++
++        // a valid frame whose uncompressed size (2 MiB) exceeds the initial buffers
++        byte[] raw = new byte[2 * 1024 * 1024];
++        for (int i = 0; i < raw.length; i++) {
++            raw[i] = (byte) (i % 251);
++        }
++        byte[] compressed = Snappy.compress(raw);
++        int frameLength = 4 + compressed.length;
++        ByteArrayOutputStream stream = new ByteArrayOutputStream();
++        stream.write(SnappyFramed.HEADER_BYTES);
++        stream.write(0x00);
++        stream.write(frameLength & 0xFF);
++        stream.write((frameLength >>> 8) & 0xFF);
++        stream.write((frameLength >>> 16) & 0xFF);
++        stream.write(new byte[4]); // checksum, not verified
++        stream.write(compressed);
++
++        SnappyFramedInputStream in = new SnappyFramedInputStream(
++                Channels.newChannel(new ByteArrayInputStream(stream.toByteArray())), false, pool);
++        try {
++            in.read();
++            fail("expected OutOfMemoryError");
++        }
++        catch (OutOfMemoryError e) {
++            // expected
++        }
++        finally {
++            in.close();
++        }
++    }
++}
+
+diff --git a/src/test/java/org/xerial/snappy/SnappyFramedBufferReleaseTest.java b/src/test/java/org/xerial/snappy/SnappyFramedBufferReleaseTest.java
+new file mode 100644
+index 0000000..6a9be9f
+--- /dev/null
++++ b/src/test/java/org/xerial/snappy/SnappyFramedBufferReleaseTest.java
+@@ -0,0 +1,78 @@
++package org.xerial.snappy;
++
++import static org.junit.Assert.assertNull;
++import static org.junit.Assert.fail;
++
++import java.io.ByteArrayInputStream;
++import java.io.ByteArrayOutputStream;
++import java.nio.ByteBuffer;
++import java.nio.channels.Channels;
++import java.util.IdentityHashMap;
++
++import org.junit.Test;
++import org.xerial.snappy.pool.BufferPool;
++
++public class SnappyFramedBufferReleaseTest
++{
++    // GHSA-c73m-r934-8qvg: a failed buffer allocation must not lead to releasing the same buffer twice
++    @Test
++    public void framedStreamDoesNotReleaseBuffersTwiceWhenAllocationFails()
++            throws Exception
++    {
++        final IdentityHashMap<Object, Boolean> released = new IdentityHashMap<Object, Boolean>();
++        BufferPool pool = new BufferPool()
++        {
++            @Override
++            public byte[] allocateArray(int size)
++            {
++                return new byte[size];
++            }
++
++            @Override
++            public void releaseArray(byte[] buffer)
++            {
++                assertNull("array released twice", released.put(buffer, Boolean.TRUE));
++            }
++
++            @Override
++            public ByteBuffer allocateDirect(int size)
++            {
++                if (size > 1024 * 1024) {
++                    throw new OutOfMemoryError("simulated");
++                }
++                return ByteBuffer.allocateDirect(size);
++            }
++
++            @Override
++            public void releaseDirect(ByteBuffer buffer)
++            {
++                assertNull("direct buffer released twice", released.put(buffer, Boolean.TRUE));
++            }
++        };
++
++        // a valid frame whose uncompressed size (2 MiB) exceeds the initial buffers
++        byte[] compressed = Snappy.compress(new byte[2 * 1024 * 1024]);
++        int frameLength = 4 + compressed.length;
++        ByteArrayOutputStream stream = new ByteArrayOutputStream();
++        stream.write(SnappyFramed.HEADER_BYTES);
++        stream.write(SnappyFramed.COMPRESSED_DATA_FLAG);
++        stream.write(frameLength & 0xFF);
++        stream.write((frameLength >>> 8) & 0xFF);
++        stream.write((frameLength >>> 16) & 0xFF);
++        stream.write(new byte[4]); // checksum, not verified
++        stream.write(compressed);
++
++        SnappyFramedInputStream in = new SnappyFramedInputStream(
++                Channels.newChannel(new ByteArrayInputStream(stream.toByteArray())), false, pool);
++        try {
++            in.read();
++            fail("expected OutOfMemoryError");
++        }
++        catch (OutOfMemoryError e) {
++            // expected
++        }
++        finally {
++            in.close();
++        }
++    }
++}
