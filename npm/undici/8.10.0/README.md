@@ -17,6 +17,7 @@ unknown
 - CVE-2026-109841
 - CVE-2026-109932
 - CVE-2026-109924
+- CVE-2026-139829
 
 ## How to Apply:
 1. Clone or download the source code for undici
