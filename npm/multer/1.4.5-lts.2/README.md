@@ -4,6 +4,7 @@ This patch is based on multer version 1.4.5-lts.2, which is available at:
 unknown
 
 ## Affected CVEs:
+- AIKIDO-2026-18568
 - CVE-2025-7338
 - CVE-2025-47935
 - CVE-2025-47944
