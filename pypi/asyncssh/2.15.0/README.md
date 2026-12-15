@@ -25,6 +25,7 @@ unknown
 - GHSA-w3vw-hf9q-pm2p
 - GHSA-xw5f-qvpr-c3v6
 - GHSA-xx29-jph9-vq39
+- GHSA-gv85-2g9p-9j8x
 
 ## How to Apply:
 1. Clone or download the source code for asyncssh
