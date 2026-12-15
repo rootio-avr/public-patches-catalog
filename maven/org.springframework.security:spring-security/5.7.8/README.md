@@ -6,6 +6,11 @@ unknown
 ## Affected CVEs:
 - CVE-2024-22257
 - CVE-2025-22228
+- CVE-2026-22732
+- CVE-2026-40988
+- CVE-2026-59270
+- CVE-2023-34034
+- CVE-2026-47838
 
 ## How to Apply:
 1. Clone or download the source code for org.springframework.security:spring-security
