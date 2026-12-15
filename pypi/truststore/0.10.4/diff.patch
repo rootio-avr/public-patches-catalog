@@ -1,52 +1,153 @@
 --- a/src/truststore/_api.py
 +++ b/src/truststore/_api.py
-@@ -1,4 +1,3 @@
--import contextlib
- import os
- import platform
- import socket
-@@ -86,18 +85,37 @@
+@@ -74,6 +74,107 @@
+         pass
+ 
+ 
++class _ContextSnapshot:
++    """The verification settings of a context when a connection was created.
++
++    ``_configure_context()`` temporarily relaxes the shared context while an
++    SSL object is created, so verification must never read ``check_hostname``
++    or ``verify_mode`` from the shared context: another thread may have it
++    relaxed at that moment. Every connection is verified against the settings
++    captured here, before the context was relaxed. Everything else (CRL
++    flags, custom CA certificates) is read from the real context.
++    """
++
++    def __init__(
++        self, ctx: ssl.SSLContext, check_hostname: bool, verify_mode: ssl.VerifyMode
++    ) -> None:
++        self._ctx = ctx
++        self.check_hostname = check_hostname
++        self.verify_mode = verify_mode
++
++    def __getattr__(self, name: str) -> typing.Any:
++        return getattr(self._ctx, name)
++
++
++class _TruststoreSSLObject(ssl.SSLObject):
++    # This object exists because wrap_bio() doesn't
++    # immediately do the handshake so we need to do
++    # certificate verifications after SSLObject.do_handshake()
++
++    _truststore_snapshot: _ContextSnapshot | None = None
++    _truststore_verified = False
++
++    def do_handshake(self) -> None:
++        ret = super().do_handshake()
++        if not self._truststore_verified:
++            _verify_peercerts(
++                self,
++                server_hostname=self.server_hostname,
++                ssl_context=self._truststore_snapshot,
++            )
++            self._truststore_verified = True
++        return ret
++
++    # The underlying SSL object was created with verification relaxed and
++    # starts a handshake implicitly on the first read or write, so no data may
++    # be exchanged before the peer certificates have been verified.
++    def read(self, len: int = 1024, buffer: typing.Any = None) -> typing.Any:
++        if not self._truststore_verified:
++            self.do_handshake()
++        return super().read(len, buffer)
++
++    def write(self, data: typing.Any) -> int:
++        if not self._truststore_verified:
++            self.do_handshake()
++        return super().write(data)
++
++
++class _TruststoreSSLSocket(ssl.SSLSocket):
++    # wrap_socket() creates the socket with do_handshake_on_connect=False and
++    # runs the handshake itself, so every handshake, explicit or implicit,
++    # ends up verified here.
++
++    _truststore_snapshot: _ContextSnapshot | None = None
++    _truststore_verified = False
++
++    def do_handshake(self, block: bool = False) -> None:
++        super().do_handshake(block)
++        # Sockets not created by wrap_socket() (e.g. from accept()) are left alone.
++        if self._truststore_snapshot is None or self._truststore_verified:
++            return
++        try:
++            _verify_peercerts(
++                self,
++                server_hostname=self.server_hostname,
++                ssl_context=self._truststore_snapshot,
++            )
++        except Exception:
++            self.close()
++            raise
++        self._truststore_verified = True
++
++    def _truststore_require_verified(self) -> None:
++        # The underlying SSL object was created with verification relaxed and
++        # starts a handshake implicitly on the first read or write, so no data
++        # may be exchanged before the peer certificates have been verified.
++        if self._truststore_snapshot is not None and not self._truststore_verified:
++            self.do_handshake()
++
++    # recv(), recv_into() and makefile().read() go through read();
++    # sendall() and sendfile() go through send().
++    def read(self, len: int = 1024, buffer: typing.Any = None) -> typing.Any:
++        self._truststore_require_verified()
++        return super().read(len, buffer)
++
++    def write(self, data: typing.Any) -> int:
++        self._truststore_require_verified()
++        return super().write(data)
++
++    def send(self, data: typing.Any, flags: int = 0) -> int:
++        self._truststore_require_verified()
++        return super().send(data, flags)
++
++
+ class SSLContext(_truststore_SSLContext_super_class):  # type: ignore[misc]
+     """SSLContext API that uses system certificates on all platforms"""
+ 
+@@ -86,19 +187,28 @@
  
      def __init__(self, protocol: int = None) -> None:  # type: ignore[assignment]
          self._ctx = _original_SSLContext(protocol)
 -        self._ctx_lock = threading.Lock()
 +        self._ctx_lock = threading.RLock()
  
-+        ctx_lock = self._ctx_lock  # Reference used by sslobject/sslsocket classes.
-+
-         class TruststoreSSLObject(ssl.SSLObject):
-             # This object exists because wrap_bio() doesn't
-             # immediately do the handshake so we need to do
-             # certificate verifications after SSLObject.do_handshake()
+-        class TruststoreSSLObject(ssl.SSLObject):
+-            # This object exists because wrap_bio() doesn't
+-            # immediately do the handshake so we need to do
+-            # certificate verifications after SSLObject.do_handshake()
++        self._ctx.sslsocket_class = _TruststoreSSLSocket
++        self._ctx.sslobject_class = _TruststoreSSLObject
  
-             def do_handshake(self) -> None:
+-            def do_handshake(self) -> None:
 -                ret = super().do_handshake()
 -                _verify_peercerts(self, server_hostname=self.server_hostname)
-+                with ctx_lock:
-+                    ret = super().do_handshake()
-+                    _verify_peercerts(self, server_hostname=self.server_hostname)
-+                    return ret
-+
-+        class TruststoreSSLSocket(ssl.SSLSocket):
-+            # Handles do_handshake_on_connect=False, explicit do_handshake()
-+            # calls, and the handshake that SSLSocket.connect() triggers.
-+            # Must never be called inside _configure_context(). wrap_socket()
-+            # guarantees this by always wrapping with do_handshake_on_connect=False.
-+            def do_handshake(self, block: bool = False) -> None:
-+                with ctx_lock:
-+                    ret = super().do_handshake(block)
-+                    try:
-+                        _verify_peercerts(self, server_hostname=self.server_hostname)
-+                    except Exception:
-+                        self.close()
-+                        raise
-                 return ret
+-                return ret
++    @contextlib.contextmanager
++    def _relaxed_context(self) -> typing.Iterator[_ContextSnapshot]:
++        """Relax the shared context so an SSL object can be created.
  
-+        self._ctx.sslsocket_class = TruststoreSSLSocket
-         self._ctx.sslobject_class = TruststoreSSLObject
+-        self._ctx.sslobject_class = TruststoreSSLObject
++        The lock is held for the whole time the context is relaxed, so other
++        threads never see (or save and restore) the relaxed settings, and it
++        must only ever cover creating the object: no handshake or other
++        network I/O may happen inside, or one slow peer would block every
++        thread sharing this context. The returned snapshot holds the real
++        settings the connection has to be verified against.
++        """
++        with self._ctx_lock:
++            snapshot = _ContextSnapshot(
++                self._ctx, self._ctx.check_hostname, self._ctx.verify_mode
++            )
++            with _configure_context(self._ctx):
++                yield snapshot
  
      def wrap_socket(
-@@ -110,27 +128,30 @@
+         self,
+@@ -110,27 +220,43 @@
          session: ssl.SSLSession | None = None,
      ) -> ssl.SSLSocket:
  
@@ -57,59 +158,70 @@
 -        with contextlib.ExitStack() as stack:
 -            with self._ctx_lock:
 -                stack.enter_context(_configure_context(self._ctx))
-+        with self._ctx_lock:
-+            with _configure_context(self._ctx):
-+                ssl_sock = self._ctx.wrap_socket(
-+                    sock,
-+                    server_side=server_side,
-+                    server_hostname=server_hostname,
-+                    do_handshake_on_connect=do_handshake_on_connect,
-+                    suppress_ragged_eofs=suppress_ragged_eofs,
-+                    session=session,
-+                )
++        try:
++            sock.getpeername()
++            connected = True
++        except OSError:
++            # Not connected yet: like the standard library, there is nothing
++            # to handshake until connect(). The SSL object is only created
++            # then, once the context is strict again, so on platforms where
++            # the OS verifies the chain (see _configure_context) this fails
++            # closed rather than working.
++            connected = False
  
--            ssl_sock = self._ctx.wrap_socket(
--                sock,
--                server_side=server_side,
--                server_hostname=server_hostname,
++        # The handshake is never done by the standard library here, it would
++        # run inside the lock. It is done below, and verified, without it.
++        with self._relaxed_context() as snapshot:
+             ssl_sock = self._ctx.wrap_socket(
+                 sock,
+                 server_side=server_side,
+                 server_hostname=server_hostname,
 -                do_handshake_on_connect=do_handshake_on_connect,
--                suppress_ragged_eofs=suppress_ragged_eofs,
--                session=session,
--            )
++                do_handshake_on_connect=False,
+                 suppress_ragged_eofs=suppress_ragged_eofs,
+                 session=session,
+             )
 -        try:
 -            _verify_peercerts(ssl_sock, server_hostname=server_hostname)
 -        except Exception:
 -            ssl_sock.close()
 -            raise
-+            # NOTE: Below is still inside ctx_lock but not
-+            # inside the _configure_context().
++        ssl_sock._truststore_snapshot = snapshot  # type: ignore[attr-defined]
++        ssl_sock.do_handshake_on_connect = do_handshake_on_connect
 +
-+            # Indicates that a handshake completed and
-+            # we can verify now, otherwise verification
-+            # will happen in TruststoreSSLSocket.do_handshake()
-+            if ssl_sock.version() is not None:
-+                try:
-+                    _verify_peercerts(ssl_sock, server_hostname=server_hostname)
-+                except Exception:
-+                    ssl_sock.close()
-+                    raise
++        if do_handshake_on_connect and connected:
++            try:
++                if ssl_sock.gettimeout() == 0.0:
++                    raise ValueError(
++                        "do_handshake_on_connect should not be specified "
++                        "for non-blocking sockets"
++                    )
++                ssl_sock.do_handshake()
++            except BaseException:
++                ssl_sock.close()
++                raise
 +
          return ssl_sock
  
      def wrap_bio(
-@@ -141,7 +162,10 @@
+@@ -141,7 +267,7 @@
          server_hostname: str | None = None,
          session: ssl.SSLSession | None = None,
      ) -> ssl.SSLObject:
 -        with _configure_context(self._ctx):
-+        # Hold the context lock while the context is being
-+        # reconfigured so other threads never observe (or race
-+        # with) the temporarily relaxed verification settings.
-+        with self._ctx_lock, _configure_context(self._ctx):
++        with self._relaxed_context() as snapshot:
              ssl_obj = self._ctx.wrap_bio(
                  incoming,
                  outgoing,
-@@ -213,11 +237,13 @@
+@@ -149,6 +275,7 @@
+                 server_side=server_side,
+                 session=session,
+             )
++        ssl_obj._truststore_snapshot = snapshot  # type: ignore[attr-defined]
+         return ssl_obj
+ 
+     def load_verify_locations(
+@@ -213,11 +340,13 @@
  
      @property
      def check_hostname(self) -> bool:
@@ -125,7 +237,7 @@
  
      @property
      def hostname_checks_common_name(self) -> bool:
-@@ -293,13 +319,15 @@
+@@ -293,13 +422,15 @@
  
      @property
      def verify_mode(self) -> ssl.VerifyMode:
@@ -145,6 +257,34 @@
  
  
  # Python 3.13+ makes get_unverified_chain() a public API that only returns DER
+@@ -322,12 +453,17 @@
+ 
+ 
+ def _verify_peercerts(
+-    sock_or_sslobj: ssl.SSLSocket | ssl.SSLObject, server_hostname: str | None
++    sock_or_sslobj: ssl.SSLSocket | ssl.SSLObject,
++    server_hostname: str | None,
++    ssl_context: ssl.SSLContext | _ContextSnapshot | None = None,
+ ) -> None:
+     """
+     Verifies the peer certificates from an SSLSocket or SSLObject
+     against the certificates in the OS trust store.
+     """
++    if ssl_context is None:
++        ssl_context = sock_or_sslobj.context
++
+     sslobj: ssl.SSLObject = sock_or_sslobj  # type: ignore[assignment]
+     try:
+         while not hasattr(sslobj, "get_unverified_chain"):
+@@ -337,5 +473,7 @@
+ 
+     cert_bytes = _get_unverified_chain_bytes(sslobj)
+     _verify_peercerts_impl(
+-        sock_or_sslobj.context, cert_bytes, server_hostname=server_hostname
++        ssl_context,  # type: ignore[arg-type]
++        cert_bytes,
++        server_hostname=server_hostname,
+     )
 --- a/tests/conftest.py
 +++ b/tests/conftest.py
 @@ -8,6 +8,7 @@
@@ -155,26 +295,10 @@
  from aiohttp import web
  
  MKCERT_CA_NOT_INSTALLED = b"local CA is not installed in the system trust store"
-@@ -159,6 +160,38 @@
-         certfile=str(mkcert_certs.cert_file),
-         keyfile=str(mkcert_certs.key_file),
-     )
-+
-+    # we need keepalive_timeout=0
-+    # see https://github.com/aio-libs/aiohttp/issues/5426
-+    runner = web.AppRunner(app, keepalive_timeout=0)
-+    await runner.setup()
-+    port = 9999  # Arbitrary choice.
-+    site = web.TCPSite(runner, ssl_context=ctx, port=port)
-+
-+    await site.start()
-+    try:
-+        yield Server(host="localhost", port=port)
-+    finally:
-+        await site.stop()
-+        # Wait for the server to actually close.
-+        await site._server.wait_closed()
-+        await runner.cleanup()
+@@ -175,3 +176,35 @@
+         # Wait for the server to actually close.
+         await site._server.wait_closed()
+         await runner.cleanup()
 +
 +
 +@pytest_asyncio.fixture(scope="function")
@@ -191,9 +315,22 @@
 +    ctx = original_SSLContext(ssl.PROTOCOL_TLS_SERVER)
 +    ca = trustme.CA()  # Deliberately not installed in trust store.
 +    ca.issue_cert("localhost").configure_cert(ctx)
- 
-     # we need keepalive_timeout=0
-     # see https://github.com/aio-libs/aiohttp/issues/5426
++
++    # we need keepalive_timeout=0
++    # see https://github.com/aio-libs/aiohttp/issues/5426
++    runner = web.AppRunner(app, keepalive_timeout=0)
++    await runner.setup()
++    port = 9999  # Arbitrary choice.
++    site = web.TCPSite(runner, ssl_context=ctx, port=port)
++
++    await site.start()
++    try:
++        yield Server(host="localhost", port=port)
++    finally:
++        await site.stop()
++        # Wait for the server to actually close.
++        await site._server.wait_closed()
++        await runner.cleanup()
 --- a/tests/test_threading.py
 +++ b/tests/test_threading.py
 @@ -1,13 +1,22 @@
@@ -219,11 +356,10 @@
  def wrap_and_close_sockets(ctx: truststore.SSLContext, host: str, port: int) -> None:
      for _ in range(100):
          sock = None
-@@ -35,4 +44,229 @@
-             t.join()
+@@ -36,3 +45,228 @@
  
      thread = asyncio.to_thread(run_threads)
-+    await thread
+     await thread
 +
 +
 +def test_wrap_bio_configures_context_under_lock(monkeypatch):
@@ -448,4 +584,295 @@
 +            handshake(ctx, invalid_server)
 +
 +    thread = asyncio.to_thread(test_thread)
-     await thread
++    await thread
+--- /dev/null
++++ b/tests/test_lazy_handshake.py
+@@ -0,0 +1,210 @@
++import asyncio
++import socket
++import ssl
++import threading
++import time
++import typing
++
++import pytest
++
++import truststore
++from tests.conftest import Server
++from truststore import _api
++
++
++def lazy_recv(tls: ssl.SSLSocket) -> None:
++    tls.recv(10)
++
++
++def lazy_read(tls: ssl.SSLSocket) -> None:
++    tls.read(10)
++
++
++def lazy_send(tls: ssl.SSLSocket) -> None:
++    tls.send(b"x")
++
++
++def lazy_sendall(tls: ssl.SSLSocket) -> None:
++    tls.sendall(b"x")
++
++
++def lazy_makefile(tls: ssl.SSLSocket) -> None:
++    tls.makefile("rb").read(3)
++
++
++@pytest.mark.parametrize(
++    "operation",
++    [lazy_recv, lazy_read, lazy_send, lazy_sendall, lazy_makefile],
++    ids=["recv", "read", "send", "sendall", "makefile"],
++)
++@pytest.mark.asyncio
++async def test_implicit_handshake_is_verified(
++    operation: typing.Callable[[ssl.SSLSocket], None], invalid_server: Server
++) -> None:
++    """With do_handshake_on_connect=False the first read or write starts the
++    handshake without calling do_handshake(). It must still be verified
++    before any data is exchanged.
++    """
++
++    def test_thread():
++        ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
++        # The timeout turns a missing verification into a failure instead of a
++        # hang, as the server never sends anything on its own.
++        sock = socket.create_connection(
++            (invalid_server.host, invalid_server.port), timeout=5
++        )
++        try:
++            tls = ctx.wrap_socket(
++                sock,
++                server_hostname=invalid_server.host,
++                do_handshake_on_connect=False,
++            )
++            with pytest.raises(ssl.SSLCertVerificationError):
++                operation(tls)
++        finally:
++            sock.close()
++
++    await asyncio.to_thread(test_thread)
++
++
++def test_implicit_handshake_on_bio_is_verified() -> None:
++    """Reading from or writing to a wrap_bio() object that has not been
++    handshaken must not get past the handshake either.
++    """
++    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
++    obj = ctx.wrap_bio(ssl.MemoryBIO(), ssl.MemoryBIO(), server_hostname="localhost")
++
++    with pytest.raises(ssl.SSLWantReadError):
++        obj.read(10)
++    with pytest.raises(ssl.SSLWantReadError):
++        obj.write(b"x")
++
++
++def test_verification_uses_settings_from_before_the_context_was_relaxed() -> None:
++    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
++
++    with ctx._relaxed_context() as snapshot:
++        assert snapshot.check_hostname is True
++        assert snapshot.verify_mode == ssl.CERT_REQUIRED
++        # Everything else is read through from the real context.
++        assert snapshot.verify_flags == ctx._ctx.verify_flags
++
++    assert ctx.check_hostname is True
++    assert ctx.verify_mode == ssl.CERT_REQUIRED
++
++    ctx.check_hostname = False
++    ctx.verify_mode = ssl.CERT_OPTIONAL
++    with ctx._relaxed_context() as snapshot:
++        assert snapshot.check_hostname is False
++        assert snapshot.verify_mode == ssl.CERT_OPTIONAL
++    assert ctx.check_hostname is False
++    assert ctx.verify_mode == ssl.CERT_OPTIONAL
++
++
++def test_verification_does_not_read_the_shared_context(monkeypatch) -> None:
++    """_verify_peercerts() must pass the platform verifier the snapshot taken
++    when the connection was created, never the shared (possibly relaxed) context.
++    """
++    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
++    seen = []
++    monkeypatch.setattr(_api, "_get_unverified_chain_bytes", lambda sslobj: [])
++    monkeypatch.setattr(
++        _api,
++        "_verify_peercerts_impl",
++        lambda ssl_context, cert_chain, server_hostname=None: seen.append(ssl_context),
++    )
++
++    class FakeSSLObject:
++        context = ctx._ctx
++
++        def get_unverified_chain(self):
++            return []
++
++    with ctx._relaxed_context() as snapshot:
++        _api._verify_peercerts(
++            FakeSSLObject(),  # type: ignore[arg-type]
++            "localhost",
++            ssl_context=snapshot,
++        )
++
++    assert seen == [snapshot]
++    assert seen[0].check_hostname is True
++    assert seen[0].verify_mode == ssl.CERT_REQUIRED
++
++
++def test_slow_peer_does_not_block_other_threads_sharing_the_context() -> None:
++    """The context lock must only be held while the SSL object is created,
++    never during the handshake, or one stalled server would stall every
++    connection made with the same context.
++    """
++    stalled = socket.socket()
++    stalled.bind(("127.0.0.1", 0))
++    stalled.listen(5)
++    port = stalled.getsockname()[1]
++    accepted: list[socket.socket] = []
++
++    def accept() -> None:
++        try:
++            accepted.append(stalled.accept()[0])  # Accept, then never respond.
++        except OSError:
++            pass
++
++    threading.Thread(target=accept, daemon=True).start()
++
++    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
++    errors: list[BaseException] = []
++
++    def handshake_with_stalled_peer() -> None:
++        sock = socket.create_connection(("127.0.0.1", port), timeout=3)
++        try:
++            ctx.wrap_socket(sock, server_hostname="localhost")
++        except BaseException as e:
++            errors.append(e)
++        finally:
++            sock.close()
++
++    thread = threading.Thread(target=handshake_with_stalled_peer)
++    thread.start()
++    try:
++        time.sleep(0.5)  # The handshake is now stuck waiting for the peer.
++        assert thread.is_alive()
++
++        start = time.perf_counter()
++        assert ctx._ctx_lock.acquire(timeout=1)
++        ctx._ctx_lock.release()
++        assert ctx.verify_mode == ssl.CERT_REQUIRED
++        assert ctx.check_hostname is True
++        assert time.perf_counter() - start < 1
++    finally:
++        thread.join()
++        stalled.close()
++        for c in accepted:
++            c.close()
++
++    assert len(errors) == 1  # The handshake timed out, which is all we expect.
++
++
++def test_wrap_unconnected_socket_does_not_handshake() -> None:
++    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
++    sock = socket.socket()
++    try:
++        tls = ctx.wrap_socket(sock, server_hostname="localhost")
++        assert tls.do_handshake_on_connect is True
++        tls.close()
++    finally:
++        sock.close()
++
++
++def test_do_handshake_on_connect_rejects_non_blocking_sockets() -> None:
++    server = socket.socket()
++    server.bind(("127.0.0.1", 0))
++    server.listen(1)
++    sock = socket.create_connection(server.getsockname())
++    sock.setblocking(False)
++    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
++    try:
++        with pytest.raises(ValueError, match="non-blocking"):
++            ctx.wrap_socket(sock, server_hostname="localhost")
++    finally:
++        sock.close()
++        server.close()
+
+--- a/src/truststore/_api.py
++++ b/src/truststore/_api.py
+@@ -219,6 +219,9 @@
+         server_hostname: str | None = None,
+         session: ssl.SSLSession | None = None,
+     ) -> ssl.SSLSocket:
++
++        if self.check_hostname and not server_hostname:
++            raise ValueError("check_hostname requires server_hostname")
+ 
+         try:
+             sock.getpeername()
+@@ -267,6 +270,9 @@
+         server_hostname: str | None = None,
+         session: ssl.SSLSession | None = None,
+     ) -> ssl.SSLObject:
++        if self.check_hostname and not server_hostname:
++            raise ValueError("check_hostname requires server_hostname")
++
+         with self._relaxed_context() as snapshot:
+             ssl_obj = self._ctx.wrap_bio(
+                 incoming,
+@@ -464,6 +470,9 @@
+     if ssl_context is None:
+         ssl_context = sock_or_sslobj.context
+ 
++    if ssl_context.check_hostname and not server_hostname:
++        raise ValueError("check_hostname requires server_hostname")
++
+     sslobj: ssl.SSLObject = sock_or_sslobj  # type: ignore[assignment]
+     try:
+         while not hasattr(sslobj, "get_unverified_chain"):
+--- a/tests/test_api.py
++++ b/tests/test_api.py
+@@ -4,6 +4,7 @@
+ import socket
+ import ssl
+ import tempfile
++import typing
+ from dataclasses import dataclass
+ from operator import attrgetter
+ from unittest import mock
+@@ -452,3 +453,34 @@
+             importlib.reload(truststore._macos)
+ 
+         assert str(e.value) == "Only OS X 10.8 and newer are supported, not 10.7"
++
++
++empty_server_hostname_kwargs = pytest.mark.parametrize(
++    "server_hostname_kwargs", [{}, {"server_hostname": None}, {"server_hostname": ""}]
++)
++
++
++@empty_server_hostname_kwargs
++def test_wrap_socket_server_hostname_validation(
++    server_hostname_kwargs: dict[str, typing.Any],
++) -> None:
++    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
++    ctx.check_hostname = True
++    sock = mock.Mock()
++
++    with pytest.raises(ValueError) as e:
++        ctx.wrap_socket(sock, **server_hostname_kwargs)
++    assert str(e.value) == "check_hostname requires server_hostname"
++
++
++@empty_server_hostname_kwargs
++def test_wrap_bio_server_hostname_validation(
++    server_hostname_kwargs: dict[str, typing.Any],
++) -> None:
++    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
++    ctx.check_hostname = True
++    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
++
++    with pytest.raises(ValueError) as e:
++        ctx.wrap_bio(incoming, outgoing, **server_hostname_kwargs)
++    assert str(e.value) == "check_hostname requires server_hostname"

@@ -5,6 +5,7 @@ unknown
 
 ## Affected CVEs:
 - AIKIDO-2026-221830
+- GHSA-pmqj-r2x2-vx88
 
 ## How to Apply:
 1. Clone or download the source code for truststore
