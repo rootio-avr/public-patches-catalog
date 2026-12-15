@@ -41,6 +41,13 @@ unknown
 - CVE-2021-37136
 - CVE-2021-37137
 - CVE-2015-2156
+- CVE-2022-41881
+- CVE-2026-42586
+- CVE-2026-44248
+- CVE-2026-44893
+- CVE-2026-56816
+- CVE-2026-56820
+- CVE-2026-59902
 
 ## How to Apply:
 1. Clone or download the source code for io.grpc:grpc-java
