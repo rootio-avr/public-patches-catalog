@@ -6,6 +6,7 @@ unknown
 ## Affected CVEs:
 - GHSA-cg2g-xh64-v4q7
 - GHSA-mrv2-3pqr-j5jr
+- CVE-2026-144292
 
 ## How to Apply:
 1. Clone or download the source code for dompurify
