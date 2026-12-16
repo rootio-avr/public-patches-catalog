@@ -938,3 +938,218 @@
 +            ) as patched:
 +                self.assertEqual(len(sv.select(selector, soup)), matches, selector)
 +            self.assertLessEqual(patched.call_count, 8 * n, selector)
+
+--- a/soupsieve/css_match.py
++++ b/soupsieve/css_match.py
+@@ -546,7 +546,8 @@
+ 
+         self.assert_valid_input(scope)
+         self.tag = scope
+-        self.cached_meta_lang = []  # type: list[tuple[str, str]]
++        self.cached_meta_lang = {}  # type: dict[int, str]
++        self.lang_matches = {}  # type: dict[tuple[int, str], bool]
+         self.cached_default_forms = []  # type: list[tuple[bs4.Tag, bs4.Tag]]
+         self.cached_indeterminate_forms = []  # type: list[tuple[bs4.Tag, str, bool]]
+         self.nth_cache = {}  # type: dict[tuple[int, int, bool, str | None, str | None], tuple[int, dict[int, int]]]
+@@ -1237,10 +1238,10 @@
+                 break
+ 
+         # Use cached meta language.
+-        if found_lang is None and self.cached_meta_lang:
+-            for cache in self.cached_meta_lang:
+-                if root is cache[0]:
+-                    found_lang = cache[1]
++        # Each top level element of a fragment is its own root, so look it up by the root
++        # instead of searching every root seen so far.
++        if found_lang is None and root is not None and id(root) in self.cached_meta_lang:
++            found_lang = self.cached_meta_lang[id(root)]
+ 
+         # If we couldn't find a language, and the document is HTML, look to meta to determine language.
+         if found_lang is None and (not self.is_xml or (has_html_namespace and root and root.name == 'html')):
+@@ -1269,15 +1270,23 @@
+                                 content = v
+                             if c_lang and content:
+                                 found_lang = content
+-                                self.cached_meta_lang.append((cast(str, root), cast(str, found_lang)))
++                                self.cached_meta_lang[id(root)] = cast(str, found_lang)
+                                 break
+                     if found_lang is not None:
+                         break
+                 if found_lang is None:
+-                    self.cached_meta_lang.append((cast(str, root), ''))
++                    self.cached_meta_lang[id(root)] = ''
+ 
+         # If we determined a language, compare.
+         if found_lang is not None:
++            # The result only depends on the language, which elements usually inherit, so match each
++            # distinct language once per `:lang()`. Matching a long language tag for every element would
++            # take time quadratic in the size of the document.
++            match_key = (id(langs), cast(str, found_lang))
++            cached_match = self.lang_matches.get(match_key)
++            if cached_match is not None:
++                return cached_match
++
+             for patterns in langs:
+                 match = False
+                 for pattern in patterns:
+@@ -1285,6 +1294,8 @@
+                         match = True
+                 if not match:
+                     break
++
++            self.lang_matches[match_key] = match
+ 
+         return match
+ 
+--- a/tests/test_level4/test_lang.py
++++ b/tests/test_level4/test_lang.py
+@@ -1,4 +1,5 @@
+ """Test language selectors."""
++import soupsieve as sv
+ from .. import util
+ 
+ 
+@@ -401,3 +402,44 @@
+             [],
+             flags=util.XHTML
+         )
++
++    def test_language_in_header_of_each_root(self):
++        """Test that each detached top level element uses the language in its own header."""
++
++        from bs4 import BeautifulSoup
++
++        markup = (
++            '<div><html><head><meta http-equiv="content-language" content="{}"></head><body><p></p></body></html></div>',
++            '<div><html><head></head><body><p></p></body></html></div>'
++        )
++
++        for lang, selector, expected in (
++            ('en', 'p:lang(en)', True),
++            ('fr', 'p:lang(en)', False),
++            ('fr', 'p:lang(fr)', True),
++            (None, 'p:lang(en)', False)
++        ):
++            html = markup[0].format(lang) if lang else markup[1]
++            root = BeautifulSoup(html, 'html.parser').div.extract()
++            self.assertEqual(sv.match(selector, root.p), expected, (lang, selector))
++
++    def test_long_inherited_language(self):
++        """Test that a language shared by many elements is matched once per `:lang()`."""
++
++        from unittest import mock
++        from bs4 import BeautifulSoup
++
++        n = 32
++        tag = 'en-' + '-'.join(['abcdefgh'] * n)
++        filter_lang = sv.css_match.CSSMatch.extended_language_filter
++        soup = BeautifulSoup(f'<html lang="{tag}"><body>' + '<p>x</p>' * n, 'html.parser')
++        for selector, matches, ranges in (
++            ('p:lang(en)', n, 1),
++            ('p:not(:lang(en))', 0, 1),
++            ('p:lang("*-x", fr)', 0, 2)
++        ):
++            with mock.patch.object(
++                sv.css_match.CSSMatch, 'extended_language_filter', autospec=True, side_effect=filter_lang
++            ) as patched:
++                self.assertEqual(len(sv.select(selector, soup)), matches)
++            self.assertLessEqual(patched.call_count, ranges)
+
+--- a/soupsieve/css_match.py
++++ b/soupsieve/css_match.py
+@@ -555,6 +555,7 @@
+         self.flags = flags
+         self.iframe_restrict = False
+         self.anc_cache = {}  # type: dict[tuple[int, int, bool], bool]
++        self.sib_cache = {}  # type: dict[tuple[int, int, bool], bool]
+ 
+         # Find the root element for the whole tree
+         doc = scope
+@@ -891,10 +892,24 @@
+         elif relation[0].rel_type == REL_HAS_CLOSE_PARENT:
+             found = self.match_future_child(el, relation)
+         elif relation[0].rel_type == REL_HAS_SIBLING:
++            # Each element searches all of the siblings that follow it, which is quadratic in the number of siblings,
++            # and `nth` selectors in the relation are looked up repeatedly. Whether a sibling, or one of the siblings
++            # after it, matches the relation is shared by every sibling before it, so cache it.
++            iframe_restrict = self.iframe_restrict
++            relation_id = id(relation)
++            visited = []  # type: list[tuple[int, int, bool]]
+             sibling = self.get_next_tag(el)
+             while not found and sibling:
++                key = (id(sibling), relation_id, iframe_restrict)
++                cached = self.sib_cache.get(key)
++                if cached is not None:
++                    found = cached
++                    break
++                visited.append(key)
+                 found = self.match_selectors(sibling, relation)
+                 sibling = self.get_next_tag(sibling)
++            for key in visited:
++                self.sib_cache[key] = found
+         elif relation[0].rel_type == REL_HAS_CLOSE_SIBLING:
+             sibling = self.get_next_tag(el)
+             if sibling and self.is_tag(sibling):
+--- a/tests/test_level4/test_has.py
++++ b/tests/test_level4/test_has.py
+@@ -160,3 +160,60 @@
+         """Test `:has()` fails with trailing combinator."""
+ 
+         self.assert_raises(':has(> has >)', SelectorSyntaxError)
++
++    def test_has_sibling_nth_of_s(self):
++        """Test `nth` selectors inside `:has()` with a subsequent-sibling combinator."""
++
++        markup = """
++        <div>
++        <p id="0" class="x"></p>
++        <p id="1"></p>
++        <p id="2" class="x"></p>
++        <span id="3" class="x"></span>
++        <p id="4"></p>
++        <p id="5" class="x"></p>
++        <p id="6"></p>
++        </div>
++        """
++
++        self.assert_selector(
++            markup,
++            "p:has(~ :nth-child(2n of .x))",
++            ['0', '1', '2', '4'],
++            flags=util.HTML
++        )
++
++        self.assert_selector(
++            markup,
++            ":nth-child(odd of :has(~ :nth-child(n of p.x)))",
++            ['0', '2', '4'],
++            flags=util.HTML
++        )
++
++        self.assert_selector(
++            markup,
++            "p:not(:has(~ :nth-last-child(-n+2 of .x)))",
++            ['5', '6'],
++            flags=util.HTML
++        )
++
++    def test_has_sibling_nth_of_s_evaluates_siblings_once(self):
++        """Test that `nth` selectors inside `:has()` with a subsequent-sibling combinator evaluate each sibling once."""
++
++        import soupsieve as sv
++        from bs4 import BeautifulSoup
++        from unittest import mock
++
++        n = 50
++        soup = BeautifulSoup('<div>' + '<p></p>' * n + '</div>', 'html.parser')
++        match = sv.css_match.CSSMatch.match_selectors
++        for selector, matches in (
++            ('p:has(~ :nth-child(n of p.x))', 0),
++            ('p:not(:has(~ :nth-child(n of p.x)))', n),
++            (':nth-child(n of :has(~ :nth-child(n of p.x)))', 0)
++        ):
++            with mock.patch.object(
++                sv.css_match.CSSMatch, 'match_selectors', autospec=True, side_effect=match
++            ) as patched:
++                self.assertEqual(len(sv.select(selector, soup)), matches, selector)
++            self.assertLessEqual(patched.call_count, 8 * n, selector)
