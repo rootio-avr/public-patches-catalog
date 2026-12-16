@@ -5,6 +5,8 @@ unknown
 
 ## Affected CVEs:
 - AIKIDO-2026-325678
+- CVE-2026-126837
+- CVE-2026-119179
 
 ## How to Apply:
 1. Clone or download the source code for mongodb
