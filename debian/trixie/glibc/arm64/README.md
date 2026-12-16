@@ -1,6 +1,6 @@
-# glibc : 2.41-12+deb13u6.aikido.18
+# glibc : 2.41-12+deb13u6.aikido.19
 
-This patch is based on glibc version 2.41-12+deb13u6.aikido.18, which is available at:
+This patch is based on glibc version 2.41-12+deb13u6.aikido.19, which is available at:
 https://sources.debian.org/src/glibc/2.41-12+deb13u6/
 
 ## Affected CVEs:
