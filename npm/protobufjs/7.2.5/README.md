@@ -5,6 +5,7 @@ unknown
 
 ## Affected CVEs:
 - CVE-2026-137194
+- CVE-2026-44293
 
 ## How to Apply:
 1. Clone or download the source code for protobufjs
