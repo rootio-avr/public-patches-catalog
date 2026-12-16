@@ -10,6 +10,7 @@ unknown
 - CVE-2026-44291
 - CVE-2026-44293
 - CVE-2026-48712
+- CVE-2026-137194
 
 ## How to Apply:
 1. Clone or download the source code for protobufjs
