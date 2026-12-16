@@ -1,0 +1,244 @@
+--- a/compression.go
++++ b/compression.go
+@@ -36,10 +36,9 @@ type compressRoundTripper struct {
+ 	compressor        *compressor
+ }
+ 
+-var zstdReaderPool sync.Pool
+-
+ type pooledZstdReadCloser struct {
+ 	inner *zstd.Decoder
++	pool  *sync.Pool
+ }
+ 
+ func (pzrc *pooledZstdReadCloser) Read(dst []byte) (int, error) {
+@@ -55,26 +54,32 @@ func (pzrc *pooledZstdReadCloser) Close() error {
+ 		if err != nil {
+ 			return err
+ 		}
+-		zstdReaderPool.Put(pzrc.inner)
++		pzrc.pool.Put(pzrc.inner)
+ 		pzrc.inner = nil
+ 	}
+ 	return nil
+ }
+ 
+-var availableDecoders = map[string]func(body io.ReadCloser) (io.ReadCloser, error){
+-	"": func(io.ReadCloser) (io.ReadCloser, error) {
+-		// Not a compressed payload. Nothing to do.
+-		return nil, nil
+-	},
+-	"gzip": func(body io.ReadCloser) (io.ReadCloser, error) {
+-		gr, err := gzip.NewReader(body)
+-		if err != nil {
+-			return nil, err
+-		}
+-		return gr, nil
+-	},
+-	"zstd": func(body io.ReadCloser) (io.ReadCloser, error) {
+-		v := zstdReaderPool.Get()
++// zstdDefaultEncoderWindow is the largest window a zstd encoder with default
++// settings declares. An encoder that does not buffer the whole payload before
++// writing the frame header cannot shrink the window to the content size, so it
++// declares its configured window instead: klauspost/compress v1.20.3 declares
++// 8MiB for a 1MiB payload. Frames from such encoders must keep decoding, so the
++// decoder bound below never goes under this value.
++const zstdDefaultEncoderWindow = 8 * 1024 * 1024
++
++// newZstdHandler returns a factory for zstd decoders bounded by
++// maxRequestBodySize. A frame header declares its window before any output is
++// produced, and the library default allows windows up to 512MiB, so an
++// unbounded decoder lets a tiny crafted frame allocate hundreds of megabytes
++// before http.MaxBytesReader sees a single decoded byte.
++func newZstdHandler(maxRequestBodySize int64) func(io.ReadCloser) (io.ReadCloser, error) {
++	maxWindow := zstdWindowBound(maxRequestBodySize)
++	// Decoders are bound at creation, so each bound gets its own pool.
++	pool := &sync.Pool{}
++
++	return func(body io.ReadCloser) (io.ReadCloser, error) {
++		v := pool.Get()
+ 		var zr *zstd.Decoder
+ 		var err error
+ 		if v == nil {
+@@ -83,7 +88,7 @@ var availableDecoders = map[string]func(body io.ReadCloser) (io.ReadCloser, erro
+ 			// for our use-case (a server accepting decoding http requests).
+ 			// Disabling async improves performance (I benchmarked it previously when working
+ 			// on https://github.com/open-telemetry/opentelemetry-collector-contrib/pull/23257).
+-			zr, err = zstd.NewReader(body, zstd.WithDecoderConcurrency(1))
++			zr, err = zstd.NewReader(body, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(maxWindow))
+ 		} else {
+ 			zr = v.(*zstd.Decoder)
+ 			err = zr.Reset(body)
+@@ -91,7 +96,41 @@ var availableDecoders = map[string]func(body io.ReadCloser) (io.ReadCloser, erro
+ 		if err != nil {
+ 			return nil, err
+ 		}
+-		return &pooledZstdReadCloser{inner: zr}, nil
++		return &pooledZstdReadCloser{inner: zr, pool: pool}, nil
++	}
++}
++
++// zstdWindowBound returns the largest window a zstd decoder may allocate for a
++// server that accepts maxRequestBodySize bytes. It never goes below
++// zstdDefaultEncoderWindow, so frames from default encoders still decode, and
++// never above zstd.MaxWindowSize, so configuring a larger body size cannot make
++// the decoder allocate more than the library allows by default.
++func zstdWindowBound(maxRequestBodySize int64) uint64 {
++	bound := uint64(zstdDefaultEncoderWindow)
++	if maxRequestBodySize > int64(bound) {
++		bound = uint64(maxRequestBodySize)
++	}
++	return min(bound, uint64(zstd.MaxWindowSize))
++}
++
++var availableDecoders = map[string]func(body io.ReadCloser) (io.ReadCloser, error){
++	"": func(io.ReadCloser) (io.ReadCloser, error) {
++		// Not a compressed payload. Nothing to do.
++		return nil, nil
++	},
++	"gzip": func(body io.ReadCloser) (io.ReadCloser, error) {
++		gr, err := gzip.NewReader(body)
++		if err != nil {
++			return nil, err
++		}
++		return gr, nil
++	},
++	"zstd": func(body io.ReadCloser) (io.ReadCloser, error) {
++		// The window bound depends on the server's MaxRequestBodySize, so
++		// httpContentDecompressor installs a bound-aware factory instead of
++		// this default. Keep the default bounded as well: a nil or zero limit
++		// falls back to zstdDefaultEncoderWindow.
++		return newZstdHandler(0)(body)
+ 	},
+ 	"zlib": func(body io.ReadCloser) (io.ReadCloser, error) {
+ 		zr, err := zlib.NewReader(body)
+@@ -253,6 +292,9 @@ func httpContentDecompressor(h http.Handler, maxRequestBodySize int64, eh func(w
+ 		if dec == "snappy" {
+ 			enabled["snappy"] = newSnappyHandler(maxRequestBodySize)
+ 		}
++		if dec == "zstd" {
++			enabled["zstd"] = newZstdHandler(maxRequestBodySize)
++		}
+ 	}
+ 
+ 	d := &decompressor{
+--- a/compression_test.go
++++ b/compression_test.go
+@@ -14,6 +14,7 @@ import (
+ 	"io"
+ 	"net/http"
+ 	"net/http/httptest"
++	"runtime"
+ 	"strings"
+ 	"testing"
+ 	"testing/iotest"
+@@ -1069,6 +1070,109 @@ func TestPooledZstdReadCloserReadAfterClose(t *testing.T) {
+ 	assert.Empty(t, resp.Body.String(), "Must match the returned string")
+ }
+ 
++func TestZstdRejectsOversizedWindow(t *testing.T) {
++	// A 10-byte frame whose header declares a 512MiB window: the decoder
++	// allocates the window as soon as it parses the header, before it produces
++	// any output.
++	payload := []byte{
++		0x28, 0xb5, 0x2f, 0xfd, // frame magic
++		0x00,             // frame header descriptor: no content size, no checksum
++		19 << 3,          // window descriptor: 2^29 = 512MiB
++		0x09, 0x00, 0x00, // last block, raw, 1 byte
++		0x41, // block payload
++	}
++	var header zstd.Header
++	require.NoError(t, header.Decode(payload))
++	require.Equal(t, uint64(512*1024*1024), header.WindowSize)
++
++	var readErr error
++	h := httpContentDecompressor(
++		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			_, readErr = io.ReadAll(r.Body)
++			w.WriteHeader(http.StatusBadRequest)
++		}),
++		defaultMaxRequestBodySize,
++		defaultErrorHandler,
++		defaultCompressionAlgorithms(),
++		nil,
++	)
++
++	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(payload))
++	req.Header.Set(headerContentEncoding, "zstd")
++
++	resp := httptest.NewRecorder()
++	allocated := allocatedBytes(func() { h.ServeHTTP(resp, req) })
++
++	require.ErrorIs(t, readErr, zstd.ErrWindowSizeExceeded)
++	assert.Less(t, allocated, uint64(4*1024*1024), "decoder must not allocate the window the frame declares")
++}
++
++func TestZstdDecodesFrameFromDefaultEncoder(t *testing.T) {
++	// A default-configured encoder that does not buffer the whole payload
++	// declares its 8MiB window instead of the content size, so the window bound
++	// must stay above the configured max request body size for this frame to
++	// keep decoding.
++	body := bytes.Repeat([]byte("collector payload "), 64*1024)
++	var buf bytes.Buffer
++	zw, err := zstd.NewWriter(&buf)
++	require.NoError(t, err)
++	_, err = zw.Write(body)
++	require.NoError(t, err)
++	require.NoError(t, zw.Close())
++
++	var header zstd.Header
++	require.NoError(t, header.Decode(buf.Bytes()))
++	require.Greater(t, header.WindowSize, uint64(2*1024*1024), "frame must declare a window above the request body limit")
++
++	h := httpContentDecompressor(
++		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			got, readErr := io.ReadAll(r.Body)
++			assert.NoError(t, readErr)
++			assert.Equal(t, body, got)
++			w.WriteHeader(http.StatusOK)
++		}),
++		2*1024*1024,
++		defaultErrorHandler,
++		defaultCompressionAlgorithms(),
++		nil,
++	)
++
++	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(buf.Bytes()))
++	req.Header.Set(headerContentEncoding, "zstd")
++
++	resp := httptest.NewRecorder()
++	h.ServeHTTP(resp, req)
++
++	assert.Equal(t, http.StatusOK, resp.Code)
++}
++
++func TestZstdWindowBound(t *testing.T) {
++	for _, tc := range []struct {
++		name    string
++		maxBody int64
++		want    uint64
++	}{
++		{name: "unset", maxBody: 0, want: zstdDefaultEncoderWindow},
++		{name: "below default encoder window", maxBody: 1 << 20, want: zstdDefaultEncoderWindow},
++		{name: "above default encoder window", maxBody: 20 << 20, want: 20 << 20},
++		{name: "clamped to the library ceiling", maxBody: 1 << 30, want: zstd.MaxWindowSize},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			assert.Equal(t, tc.want, zstdWindowBound(tc.maxBody))
++		})
++	}
++}
++
++// allocatedBytes reports the bytes allocated while fn runs.
++func allocatedBytes(fn func()) uint64 {
++	var before, after runtime.MemStats
++	runtime.GC()
++	runtime.ReadMemStats(&before)
++	fn()
++	runtime.ReadMemStats(&after)
++	return after.TotalAlloc - before.TotalAlloc
++}
++
+ type closeTrackingReadCloser struct {
+ 	io.Reader
+ 	closed bool
