@@ -9,6 +9,7 @@ unknown
 - CVE-2026-49978
 - GHSA-76mc-f452-cxcm
 - GHSA-cmwh-pvxp-8882
+- CVE-2026-65898
 
 ## How to Apply:
 1. Clone or download the source code for dompurify
