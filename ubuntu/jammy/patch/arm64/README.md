@@ -1,7 +1,7 @@
-# patch : 2.7.6-7ubuntu0.22.04.1.aikido.4
+# patch : 2.7.6-7ubuntu0.22.04.2.aikido.5
 
-This patch is based on patch version 2.7.6-7ubuntu0.22.04.1.aikido.4, which is available at:
-https://sources.debian.org/src/patch/2.7.6-7ubuntu0.22.04.1/
+This patch is based on patch version 2.7.6-7ubuntu0.22.04.2.aikido.5, which is available at:
+https://sources.debian.org/src/patch/2.7.6-7ubuntu0.22.04.2/
 
 ## Affected CVEs:
 - CVE-2018-6952
