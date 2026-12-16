@@ -8,6 +8,7 @@ unknown
 - CVE-2026-140002
 - CVE-2026-144303
 - CVE-2026-144302
+- CVE-2026-140000
 
 ## How to Apply:
 1. Clone or download the source code for websocket-driver
