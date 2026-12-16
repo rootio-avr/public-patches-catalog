@@ -1,6 +1,6 @@
-# glibc : 2.36-9+deb12u15.aikido.28
+# glibc : 2.36-9+deb12u15.aikido.29
 
-This patch is based on glibc version 2.36-9+deb12u15.aikido.28, which is available at:
+This patch is based on glibc version 2.36-9+deb12u15.aikido.29, which is available at:
 https://sources.debian.org/src/glibc/2.36-9+deb12u15/
 
 ## Affected CVEs:
