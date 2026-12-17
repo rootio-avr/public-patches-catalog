@@ -28,6 +28,7 @@ unknown
 - CVE-2026-140231
 - CVE-2026-140239
 - CVE-2026-140119
+- GHSA-qm2x-gh7j-rqqf
 
 ## How to Apply:
 1. Clone or download the source code for tar
