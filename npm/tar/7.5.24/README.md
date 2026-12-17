@@ -24,6 +24,7 @@ unknown
 - CVE-2026-140251
 - CVE-2026-140118
 - CVE-2026-140119
+- CVE-2026-140229
 
 ## How to Apply:
 1. Clone or download the source code for tar
