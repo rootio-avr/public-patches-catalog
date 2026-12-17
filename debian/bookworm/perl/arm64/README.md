@@ -1,6 +1,6 @@
-# perl : 5.36.0-7+deb12u4.aikido.21
+# perl : 5.36.0-7+deb12u4.aikido.22
 
-This patch is based on perl version 5.36.0-7+deb12u4.aikido.21, which is available at:
+This patch is based on perl version 5.36.0-7+deb12u4.aikido.22, which is available at:
 https://sources.debian.org/src/perl/5.36.0-7+deb12u4/
 
 ## Affected CVEs:
@@ -8,6 +8,9 @@ https://sources.debian.org/src/perl/5.36.0-7+deb12u4/
 - CVE-2023-31486
 - CVE-2026-9538
 - CVE-2026-82560
+- CVE-2026-151129
+- CVE-2026-151128
+- CVE-2026-148636
 
 ## How to Apply:
 1. Obtain the source package: `apt source perl`
