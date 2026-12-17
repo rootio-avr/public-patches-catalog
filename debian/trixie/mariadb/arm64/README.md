@@ -1,6 +1,6 @@
-# mariadb : 1:11.8.9+ds-0+deb13u1.aikido.15
+# mariadb : 1:11.8.9+ds-0+deb13u1.aikido.16
 
-This patch is based on mariadb version 1:11.8.9+ds-0+deb13u1.aikido.15, which is available at:
+This patch is based on mariadb version 1:11.8.9+ds-0+deb13u1.aikido.16, which is available at:
 https://sources.debian.org/src/mariadb/1:11.8.9+ds-0+deb13u1/
 
 ## Affected CVEs:
