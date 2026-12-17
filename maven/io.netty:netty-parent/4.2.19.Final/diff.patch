@@ -479,3 +479,2521 @@
  
      @Test
      public void connectNoPath() throws Exception {
+
+--- a/buffer/src/main/java/io/netty/buffer/AdaptivePoolingAllocator.java
++++ b/buffer/src/main/java/io/netty/buffer/AdaptivePoolingAllocator.java
+@@ -1531,7 +1531,7 @@ final class AdaptivePoolingAllocator {
+ 
+             Chunk nextChunk = NEXT_IN_LINE.get(this);
+             if (nextChunk != null && nextChunk != MAGAZINE_FREED
+-                    && chunk.remainingCapacity() > nextChunk.remainingCapacity()) {
++                    && chunk.remainingCapacity() > nextChunk.peekRemainingCapacity()) {
+                 if (NEXT_IN_LINE.compareAndSet(this, nextChunk, chunk)) {
+                     nextChunk.releaseFromMagazine();
+                     return;
+@@ -1725,6 +1725,11 @@ final class AdaptivePoolingAllocator {
+             return capacity - allocatedBytes;
+         }
+ 
++        /** Like {@link #remainingCapacity()}, but never modifies this chunk: safe without exclusive access. */
++        public int peekRemainingCapacity() {
++            return remainingCapacity();
++        }
++
+         public boolean hasUnprocessedFreelistEntries() {
+             return false;
+         }
+@@ -1840,7 +1845,7 @@ final class AdaptivePoolingAllocator {
+             }
+             allocatedBytes += segmentSize;
+             try {
+-                buf.init(delegate, this, 0, 0, startIndex, size, startingCapacity, maxCapacity);
++                buf.init(delegate, this, 0, 0, startIndex, size, Math.min(startingCapacity, segmentSize), maxCapacity);
+             } catch (Throwable t) {
+                 allocatedBytes -= segmentSize;
+                 releaseSegmentOffsetIntoFreeList(startIndex);
+@@ -1888,23 +1893,37 @@ final class AdaptivePoolingAllocator {
+             return free == segments;
+         }
+ 
++        /**
++         * May update {@code allocatedBytes} from the free lists, so only the thread that holds this chunk may call
++         * it. Other threads use {@link #peekRemainingCapacity()}.
++         */
+         @Override
+         public int remainingCapacity() {
+             int remaining = super.remainingCapacity();
+             return remaining > segmentSize ? remaining : updateRemainingCapacity(remaining);
+         }
+ 
++        @Override
++        public int peekRemainingCapacity() {
++            int remaining = super.remainingCapacity();
++            return remaining > segmentSize ? remaining : freeSegments() * segmentSize;
++        }
++
+         private int updateRemainingCapacity(int snapshotted) {
++            int updated = freeSegments() * segmentSize;
++            if (updated != snapshotted) {
++                allocatedBytes = capacity() - updated;
++            }
++            return updated;
++        }
++
++        private int freeSegments() {
+             int freeSegments = externalFreeList.size();
+             IntStack localFreeList = this.localFreeList;
+             if (localFreeList != null) {
+                 freeSegments += localFreeList.size();
+             }
+-            int updated = freeSegments * segmentSize;
+-            if (updated != snapshotted) {
+-                allocatedBytes = capacity() - updated;
+-            }
+-            return updated;
++            return freeSegments;
+         }
+ 
+         private void releaseSegmentOffsetIntoFreeList(int startIndex) {
+--- /dev/null
++++ b/buffer/src/test/java/io/netty/buffer/Cve2026147409RegressionTest.java
+@@ -0,0 +1,216 @@
++/*
++ * Copyright 2024 The Netty Project
++ *
++ * The Netty Project licenses this file to you under the Apache License,
++ * version 2.0 (the "License"); you may not use this file except in compliance
++ * with the License. You may obtain a copy of the License at:
++ *
++ *   https://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
++ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
++ * License for the specific language governing permissions and limitations
++ * under the License.
++ */
++package io.netty.buffer;
++
++import io.netty.buffer.AdaptivePoolingAllocator.AdaptiveByteBuf;
++import io.netty.buffer.AdaptivePoolingAllocator.Chunk;
++import io.netty.buffer.AdaptivePoolingAllocator.SizeClassedChunk;
++import io.netty.util.Recycler;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.Timeout;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.concurrent.CopyOnWriteArrayList;
++import java.util.concurrent.CountDownLatch;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertInstanceOf;
++import static org.junit.jupiter.api.Assertions.assertNotSame;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class Cve2026147409RegressionTest {
++
++    private static final Recycler<AdaptiveByteBuf> RECYCLER = new Recycler<AdaptiveByteBuf>() {
++        @Override
++        protected AdaptiveByteBuf newObject(Handle<AdaptiveByteBuf> handle) {
++            return new AdaptiveByteBuf((EnhancedHandle<AdaptiveByteBuf>) handle);
++        }
++    };
++
++    @Test
++    void sizeClassedBufferCannotGrowInPlaceBeyondItsSegment() {
++        final int segmentSize = 16384;
++        AdaptiveByteBufAllocator allocator = new AdaptiveByteBufAllocator(false, false);
++        ByteBuf first = allocator.heapBuffer(segmentSize);
++        ByteBuf unwrapped = first instanceof SimpleLeakAwareByteBuf ? first.unwrap() : first;
++        Chunk chunk = ((AdaptiveByteBuf) unwrapped).chunk;
++        assertInstanceOf(SizeClassedChunk.class, chunk);
++        // The chunk has many free segments left, and Magazine.allocate() can pass its remaining capacity on as the
++        // starting capacity. The buffer still owns only one segment, so it must not be able to grow past it in place.
++        int remainingCapacity = chunk.remainingCapacity();
++        assertTrue(remainingCapacity > segmentSize, "remainingCapacity = " + remainingCapacity);
++
++        AdaptiveByteBuf buf = RECYCLER.get();
++        try {
++            assertTrue(chunk.readInitInto(buf, segmentSize, remainingCapacity, Integer.MAX_VALUE));
++            assertEquals(segmentSize, buf.capacity());
++            assertEquals(segmentSize, buf.maxFastWritableBytes());
++        } finally {
++            buf.release();
++            first.release();
++        }
++    }
++
++    @Test
++    @Timeout(30)
++    void onlyTheHolderOfASizeClassedChunkUpdatesItsAllocatedBytes() throws Exception {
++        final int segmentSize = 16384;
++        GatedHeapChunkAllocator chunkAllocator = new GatedHeapChunkAllocator();
++        AdaptivePoolingAllocator allocator = new AdaptivePoolingAllocator(chunkAllocator, false);
++        List<ByteBuf> buffers = new ArrayList<ByteBuf>();
++        AllocatingThread l = new AllocatingThread(allocator, segmentSize, chunkAllocator.gate());
++        AllocatingThread a = new AllocatingThread(allocator, segmentSize, chunkAllocator.gate());
++        try {
++            // Fill two chunks, then make a third the magazine's current chunk.
++            buffers.add(allocator.allocate(segmentSize, Integer.MAX_VALUE));
++            Chunk chunk1 = chunkOf(buffers.get(0));
++            int segments = chunk1.capacity() / segmentSize;
++            for (int i = 1; i <= 2 * segments; i++) {
++                buffers.add(allocator.allocate(segmentSize, Integer.MAX_VALUE));
++            }
++            Chunk chunk2 = chunkOf(buffers.get(segments));
++            assertNotSame(chunk1, chunk2);
++            assertNotSame(chunk2, chunkOf(buffers.get(2 * segments)));
++            // Free two segments of each full chunk. Both chunks are in the shared chunk cache.
++            release(buffers, 0, 1, segments, segments + 1);
++
++            // L allocates from the current chunk and stops inside the allocation, holding the magazine's lock, so
++            // the allocations below take chunks from the shared cache without the lock.
++            l.start();
++            l.gate.awaitReached();
++
++            // A takes one of the cached chunks and stops inside its allocation.
++            a.start();
++            a.gate.awaitReached();
++
++            // This thread takes the other cached chunk, allocates from it and leaves it next-in-line.
++            buffers.add(allocator.allocate(segmentSize, Integer.MAX_VALUE));
++            Chunk next = chunkOf(buffers.get(buffers.size() - 1));
++            assertTrue(next == chunk1 || next == chunk2);
++            // Two more of its segments come back, so its free lists hold more than allocatedBytes says.
++            int first = next == chunk1 ? 0 : segments;
++            release(buffers, first + 2, first + 3);
++            int allocatedBytes = next.allocatedBytes;
++            assertEquals((segments - 1) * segmentSize, allocatedBytes);
++
++            // A finishes its allocation and compares its chunk with the next-in-line chunk, which it does not hold.
++            // That comparison must not update the next-in-line chunk.
++            a.gate.open();
++            a.join();
++            assertNotSame(next, chunkOf(a.buf));
++            assertEquals(allocatedBytes, next.allocatedBytes);
++        } finally {
++            a.gate.open();
++            l.gate.open();
++            a.join();
++            l.join();
++            buffers.add(a.buf);
++            buffers.add(l.buf);
++            for (ByteBuf buf : buffers) {
++                if (buf != null) {
++                    buf.release();
++                }
++            }
++        }
++    }
++
++    private static Chunk chunkOf(ByteBuf buf) {
++        return ((AdaptiveByteBuf) buf).chunk;
++    }
++
++    private static void release(List<ByteBuf> buffers, int... indexes) {
++        for (int index : indexes) {
++            assertTrue(buffers.set(index, null).release());
++        }
++    }
++
++    private static final class AllocatingThread extends Thread {
++        private final AdaptivePoolingAllocator allocator;
++        private final int size;
++        final Gate gate;
++        volatile ByteBuf buf;
++
++        AllocatingThread(AdaptivePoolingAllocator allocator, int size, Gate gate) {
++            this.allocator = allocator;
++            this.size = size;
++            this.gate = gate;
++        }
++
++        @Override
++        public void run() {
++            gate.arm();
++            buf = allocator.allocate(size, Integer.MAX_VALUE);
++        }
++    }
++
++    /**
++     * Stops the thread that armed it in {@link AbstractByteBuf#hasArray()} of a chunk's root buffer, which
++     * {@link AdaptiveByteBuf} calls while it is initialised, after its segment has been taken from the chunk.
++     */
++    private static final class Gate {
++        private final CountDownLatch reached = new CountDownLatch(1);
++        private final CountDownLatch open = new CountDownLatch(1);
++        private volatile Thread thread;
++
++        void arm() {
++            thread = Thread.currentThread();
++        }
++
++        void stopIfArmed() {
++            if (thread == Thread.currentThread()) {
++                thread = null;
++                reached.countDown();
++                try {
++                    open.await();
++                } catch (InterruptedException e) {
++                    Thread.currentThread().interrupt();
++                }
++            }
++        }
++
++        void awaitReached() throws InterruptedException {
++            reached.await();
++        }
++
++        void open() {
++            open.countDown();
++        }
++    }
++
++    private static final class GatedHeapChunkAllocator implements AdaptivePoolingAllocator.ChunkAllocator {
++        private final List<Gate> gates = new CopyOnWriteArrayList<Gate>();
++
++        Gate gate() {
++            Gate gate = new Gate();
++            gates.add(gate);
++            return gate;
++        }
++
++        @Override
++        public AbstractByteBuf allocate(int initialCapacity, int maxCapacity) {
++            return new UnpooledHeapByteBuf(UnpooledByteBufAllocator.DEFAULT, initialCapacity, maxCapacity) {
++                @Override
++                public boolean hasArray() {
++                    for (Gate gate : gates) {
++                        gate.stopIfArmed();
++                    }
++                    return super.hasArray();
++                }
++            };
++        }
++    }
++}
+
+--- a/buffer/src/main/java/io/netty/buffer/UnpooledDirectByteBuf.java
++++ b/buffer/src/main/java/io/netty/buffer/UnpooledDirectByteBuf.java
+@@ -267,13 +267,13 @@ public class UnpooledDirectByteBuf extends AbstractReferenceCountedByteBuf {
+ 
+     @Override
+     public short getShortLE(int index) {
+-        ensureAccessible();
++        checkIndex(index, 2);
+         return _getShortLE(index);
+     }
+ 
+     @Override
+     public short getShort(int index) {
+-        ensureAccessible();
++        checkIndex(index, 2);
+         return _getShort(index);
+     }
+ 
+@@ -295,7 +295,7 @@ public class UnpooledDirectByteBuf extends AbstractReferenceCountedByteBuf {
+ 
+     @Override
+     public int getUnsignedMedium(int index) {
+-        ensureAccessible();
++        checkIndex(index, 3);
+         return _getUnsignedMedium(index);
+     }
+ 
+@@ -315,13 +315,13 @@ public class UnpooledDirectByteBuf extends AbstractReferenceCountedByteBuf {
+ 
+     @Override
+     public int getIntLE(int index) {
+-        ensureAccessible();
++        checkIndex(index, 4);
+         return _getIntLE(index);
+     }
+ 
+     @Override
+     public int getInt(int index) {
+-        ensureAccessible();
++        checkIndex(index, 4);
+         return _getInt(index);
+     }
+ 
+@@ -343,13 +343,13 @@ public class UnpooledDirectByteBuf extends AbstractReferenceCountedByteBuf {
+ 
+     @Override
+     public long getLongLE(int index) {
+-        ensureAccessible();
++        checkIndex(index, 8);
+         return _getLongLE(index);
+     }
+ 
+     @Override
+     public long getLong(int index) {
+-        ensureAccessible();
++        checkIndex(index, 8);
+         return _getLong(index);
+     }
+ 
+@@ -459,14 +459,14 @@ public class UnpooledDirectByteBuf extends AbstractReferenceCountedByteBuf {
+ 
+     @Override
+     public ByteBuf setShortLE(int index, int value) {
+-        ensureAccessible();
++        checkIndex(index, 2);
+         _setShortLE(index, value);
+         return this;
+     }
+ 
+     @Override
+     public ByteBuf setShort(int index, int value) {
+-        ensureAccessible();
++        checkIndex(index, 2);
+         _setShort(index, value);
+         return this;
+     }
+@@ -491,14 +491,14 @@ public class UnpooledDirectByteBuf extends AbstractReferenceCountedByteBuf {
+ 
+     @Override
+     public ByteBuf setMediumLE(int index, int value) {
+-        ensureAccessible();
++        checkIndex(index, 3);
+         _setMediumLE(index, value);
+         return this;
+     }
+ 
+     @Override
+     public ByteBuf setMedium(int index, int value) {
+-        ensureAccessible();
++        checkIndex(index, 3);
+         _setMedium(index, value);
+         return this;
+     }
+@@ -519,14 +519,14 @@ public class UnpooledDirectByteBuf extends AbstractReferenceCountedByteBuf {
+ 
+     @Override
+     public ByteBuf setIntLE(int index, int value) {
+-        ensureAccessible();
++        checkIndex(index, 4);
+         _setIntLE(index, value);
+         return this;
+     }
+ 
+     @Override
+     public ByteBuf setInt(int index, int value) {
+-        ensureAccessible();
++        checkIndex(index, 4);
+         _setInt(index, value);
+         return this;
+     }
+@@ -551,14 +551,14 @@ public class UnpooledDirectByteBuf extends AbstractReferenceCountedByteBuf {
+ 
+     @Override
+     public ByteBuf setLong(int index, long value) {
+-        ensureAccessible();
++        checkIndex(index, 8);
+         _setLong(index, value);
+         return this;
+     }
+ 
+     @Override
+     public ByteBuf setLongLE(int index, long value) {
+-        ensureAccessible();
++        checkIndex(index, 8);
+         _setLongLE(index, value);
+         return this;
+     }
+--- a/buffer/src/main/java/io/netty/buffer/UnpooledHeapByteBuf.java
++++ b/buffer/src/main/java/io/netty/buffer/UnpooledHeapByteBuf.java
+@@ -335,7 +335,7 @@ public class UnpooledHeapByteBuf extends AbstractReferenceCountedByteBuf {
+ 
+     @Override
+     public short getShort(int index) {
+-        ensureAccessible();
++        checkIndex(index, 2);
+         return _getShort(index);
+     }
+ 
+@@ -346,7 +346,7 @@ public class UnpooledHeapByteBuf extends AbstractReferenceCountedByteBuf {
+ 
+     @Override
+     public short getShortLE(int index) {
+-        ensureAccessible();
++        checkIndex(index, 2);
+         return _getShortLE(index);
+     }
+ 
+@@ -357,7 +357,7 @@ public class UnpooledHeapByteBuf extends AbstractReferenceCountedByteBuf {
+ 
+     @Override
+     public int getUnsignedMedium(int index) {
+-        ensureAccessible();
++        checkIndex(index, 3);
+         return _getUnsignedMedium(index);
+     }
+ 
+@@ -368,7 +368,7 @@ public class UnpooledHeapByteBuf extends AbstractReferenceCountedByteBuf {
+ 
+     @Override
+     public int getUnsignedMediumLE(int index) {
+-        ensureAccessible();
++        checkIndex(index, 3);
+         return _getUnsignedMediumLE(index);
+     }
+ 
+@@ -379,7 +379,7 @@ public class UnpooledHeapByteBuf extends AbstractReferenceCountedByteBuf {
+ 
+     @Override
+     public int getInt(int index) {
+-        ensureAccessible();
++        checkIndex(index, 4);
+         return _getInt(index);
+     }
+ 
+@@ -390,7 +390,7 @@ public class UnpooledHeapByteBuf extends AbstractReferenceCountedByteBuf {
+ 
+     @Override
+     public int getIntLE(int index) {
+-        ensureAccessible();
++        checkIndex(index, 4);
+         return _getIntLE(index);
+     }
+ 
+@@ -401,7 +401,7 @@ public class UnpooledHeapByteBuf extends AbstractReferenceCountedByteBuf {
+ 
+     @Override
+     public long getLong(int index) {
+-        ensureAccessible();
++        checkIndex(index, 8);
+         return _getLong(index);
+     }
+ 
+@@ -412,7 +412,7 @@ public class UnpooledHeapByteBuf extends AbstractReferenceCountedByteBuf {
+ 
+     @Override
+     public long getLongLE(int index) {
+-        ensureAccessible();
++        checkIndex(index, 8);
+         return _getLongLE(index);
+     }
+ 
+@@ -435,7 +435,7 @@ public class UnpooledHeapByteBuf extends AbstractReferenceCountedByteBuf {
+ 
+     @Override
+     public ByteBuf setShort(int index, int value) {
+-        ensureAccessible();
++        checkIndex(index, 2);
+         _setShort(index, value);
+         return this;
+     }
+@@ -447,7 +447,7 @@ public class UnpooledHeapByteBuf extends AbstractReferenceCountedByteBuf {
+ 
+     @Override
+     public ByteBuf setShortLE(int index, int value) {
+-        ensureAccessible();
++        checkIndex(index, 2);
+         _setShortLE(index, value);
+         return this;
+     }
+@@ -459,7 +459,7 @@ public class UnpooledHeapByteBuf extends AbstractReferenceCountedByteBuf {
+ 
+     @Override
+     public ByteBuf setMedium(int index, int   value) {
+-        ensureAccessible();
++        checkIndex(index, 3);
+         _setMedium(index, value);
+         return this;
+     }
+@@ -471,7 +471,7 @@ public class UnpooledHeapByteBuf extends AbstractReferenceCountedByteBuf {
+ 
+     @Override
+     public ByteBuf setMediumLE(int index, int   value) {
+-        ensureAccessible();
++        checkIndex(index, 3);
+         _setMediumLE(index, value);
+         return this;
+     }
+@@ -483,7 +483,7 @@ public class UnpooledHeapByteBuf extends AbstractReferenceCountedByteBuf {
+ 
+     @Override
+     public ByteBuf setInt(int index, int   value) {
+-        ensureAccessible();
++        checkIndex(index, 4);
+         _setInt(index, value);
+         return this;
+     }
+@@ -495,7 +495,7 @@ public class UnpooledHeapByteBuf extends AbstractReferenceCountedByteBuf {
+ 
+     @Override
+     public ByteBuf setIntLE(int index, int   value) {
+-        ensureAccessible();
++        checkIndex(index, 4);
+         _setIntLE(index, value);
+         return this;
+     }
+@@ -507,7 +507,7 @@ public class UnpooledHeapByteBuf extends AbstractReferenceCountedByteBuf {
+ 
+     @Override
+     public ByteBuf setLong(int index, long  value) {
+-        ensureAccessible();
++        checkIndex(index, 8);
+         _setLong(index, value);
+         return this;
+     }
+@@ -519,7 +519,7 @@ public class UnpooledHeapByteBuf extends AbstractReferenceCountedByteBuf {
+ 
+     @Override
+     public ByteBuf setLongLE(int index, long  value) {
+-        ensureAccessible();
++        checkIndex(index, 8);
+         _setLongLE(index, value);
+         return this;
+     }
+--- a/buffer/src/test/java/io/netty/buffer/AbstractByteBufTest.java
++++ b/buffer/src/test/java/io/netty/buffer/AbstractByteBufTest.java
+@@ -3264,6 +3264,86 @@ public abstract class AbstractByteBufTest {
+         });
+     }
+ 
++    @Test
++    public void testGetShortOutOfBounds() {
++        assertThrows(IndexOutOfBoundsException.class, new Executable() {
++            @Override
++            public void execute() {
++                buffer.getShort(buffer.capacity() - 1);
++            }
++        });
++    }
++
++    @Test
++    public void testGetShortLEOutOfBounds() {
++        assertThrows(IndexOutOfBoundsException.class, new Executable() {
++            @Override
++            public void execute() {
++                buffer.getShortLE(buffer.capacity() - 1);
++            }
++        });
++    }
++
++    @Test
++    public void testGetUnsignedMediumOutOfBounds() {
++        assertThrows(IndexOutOfBoundsException.class, new Executable() {
++            @Override
++            public void execute() {
++                buffer.getUnsignedMedium(buffer.capacity() - 2);
++            }
++        });
++    }
++
++    @Test
++    public void testGetUnsignedMediumLEOutOfBounds() {
++        assertThrows(IndexOutOfBoundsException.class, new Executable() {
++            @Override
++            public void execute() {
++                buffer.getUnsignedMediumLE(buffer.capacity() - 2);
++            }
++        });
++    }
++
++    @Test
++    public void testGetIntOutOfBounds() {
++        assertThrows(IndexOutOfBoundsException.class, new Executable() {
++            @Override
++            public void execute() {
++                buffer.getInt(buffer.capacity() - 3);
++            }
++        });
++    }
++
++    @Test
++    public void testGetIntLEOutOfBounds() {
++        assertThrows(IndexOutOfBoundsException.class, new Executable() {
++            @Override
++            public void execute() {
++                buffer.getIntLE(buffer.capacity() - 3);
++            }
++        });
++    }
++
++    @Test
++    public void testGetLongOutOfBounds() {
++        assertThrows(IndexOutOfBoundsException.class, new Executable() {
++            @Override
++            public void execute() {
++                buffer.getLong(buffer.capacity() - 7);
++            }
++        });
++    }
++
++    @Test
++    public void testGetLongLEOutOfBounds() {
++        assertThrows(IndexOutOfBoundsException.class, new Executable() {
++            @Override
++            public void execute() {
++                buffer.getLongLE(buffer.capacity() - 7);
++            }
++        });
++    }
++
+     @Test
+     public void testGetShortAfterRelease() {
+         assertThrows(IllegalReferenceCountException.class, new Executable() {
+@@ -3569,6 +3649,86 @@ public abstract class AbstractByteBufTest {
+         });
+     }
+ 
++    @Test
++    public void testSetShortOutOfBounds() {
++        assertThrows(IndexOutOfBoundsException.class, new Executable() {
++            @Override
++            public void execute() {
++                buffer.setShort(buffer.capacity() - 1, 1);
++            }
++        });
++    }
++
++    @Test
++    public void testSetShortLEOutOfBounds() {
++        assertThrows(IndexOutOfBoundsException.class, new Executable() {
++            @Override
++            public void execute() {
++                buffer.setShortLE(buffer.capacity() - 1, 1);
++            }
++        });
++    }
++
++    @Test
++    public void testSetMediumOutOfBounds() {
++        assertThrows(IndexOutOfBoundsException.class, new Executable() {
++            @Override
++            public void execute() {
++                buffer.setMedium(buffer.capacity() - 2, 1);
++            }
++        });
++    }
++
++    @Test
++    public void testSetMediumLEOutOfBounds() {
++        assertThrows(IndexOutOfBoundsException.class, new Executable() {
++            @Override
++            public void execute() {
++                buffer.setMediumLE(buffer.capacity() - 2, 1);
++            }
++        });
++    }
++
++    @Test
++    public void testSetIntOutOfBounds() {
++        assertThrows(IndexOutOfBoundsException.class, new Executable() {
++            @Override
++            public void execute() {
++                buffer.setInt(buffer.capacity() - 3, 1);
++            }
++        });
++    }
++
++    @Test
++    public void testSetIntLEOutOfBounds() {
++        assertThrows(IndexOutOfBoundsException.class, new Executable() {
++            @Override
++            public void execute() {
++                buffer.setIntLE(buffer.capacity() - 3, 1);
++            }
++        });
++    }
++
++    @Test
++    public void testSetLongOutOfBounds() {
++        assertThrows(IndexOutOfBoundsException.class, new Executable() {
++            @Override
++            public void execute() {
++                buffer.setLong(buffer.capacity() - 7, 1);
++            }
++        });
++    }
++
++    @Test
++    public void testSetLongLEOutOfBounds() {
++        assertThrows(IndexOutOfBoundsException.class, new Executable() {
++            @Override
++            public void execute() {
++                buffer.setLongLE(buffer.capacity() - 7, 1);
++            }
++        });
++    }
++
+     @Test
+     public void testSetShortLEAfterRelease() {
+         assertThrows(IllegalReferenceCountException.class, new Executable() {
+
+--- a/codec-http/src/main/java/io/netty/handler/codec/http/HttpUtil.java
++++ b/codec-http/src/main/java/io/netty/handler/codec/http/HttpUtil.java
+@@ -106,14 +106,11 @@
+         int lenBytes = token.length();
+         for (int i = 0; i < lenBytes; i++) {
+             char ch = token.charAt(i);
+-            // this is to help AOT compiled code which cannot profile the switch
+-            if (ch <= ' ') {
+-                switch (ch) {
+-                    case '\n':
+-                    case '\r':
+-                    case ' ':
+-                        return false;
+-                }
++            // Reject all control characters (0x00-0x1F), SP (0x20) and DEL (0x7F).
++            // Lenient parsers may treat any of these (e.g. HTAB, VT, FF, bare CR) as separators in the start line,
++            // and C-string based parsers will truncate at NUL.
++            if (ch <= ' ' || ch == 0x7F) {
++                return false;
+             }
+         }
+         return true;
+--- a/codec-http/src/test/java/io/netty/handler/codec/http/HttpUtilTest.java
++++ b/codec-http/src/test/java/io/netty/handler/codec/http/HttpUtilTest.java
+@@ -83,9 +83,39 @@
+             "HTTP/ 1.1",
+             "HTTP/\r0.9",
+             "HTTP/\n1.1",
++            "/a\tHTTP/1.0",
++            "/admin\u0000/public",
++            "/a\u000Bb",
++            "/a\fb",
++            "/a\u001Bb",
++            "/a\u007Fb",
+     })
+     public void requestLineTokenValidationMustRejectInvalidTokens(String token) throws Exception {
+         assertFalse(HttpUtil.isEncodingSafeStartLineToken(token));
++    }
++
++    @Test
++    public void requestLineTokenValidationMustRejectAllControlCharactersSpaceAndDel() {
++        for (char c = 0; c <= 0x20; c++) {
++            assertFalse(HttpUtil.isEncodingSafeStartLineToken("/a" + c + "b"), "0x" + Integer.toHexString(c));
++        }
++        assertFalse(HttpUtil.isEncodingSafeStartLineToken("/a\u007Fb"));
++    }
++
++    @Test
++    public void requestLineTokenValidationMustAcceptValidTokens() {
++        assertTrue(HttpUtil.isEncodingSafeStartLineToken("/path/to/resource?q=1&r=2"));
++        assertTrue(HttpUtil.isEncodingSafeStartLineToken("http://localhost/\u00e9"));
++        assertTrue(HttpUtil.isEncodingSafeStartLineToken(""));
++    }
++
++    @ParameterizedTest
++    @ValueSource(strings = { "\t", "\u0000", "\u000B", "\f", "\u001B", "\u007F" })
++    public void defaultHttpRequestMustRejectControlCharactersInUri(String ctl) {
++        assertThrows(IllegalArgumentException.class,
++                () -> new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/a" + ctl + "HTTP/1.0"));
++        assertThrows(IllegalArgumentException.class,
++                () -> new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/a" + ctl + "HTTP/1.0"));
+     }
+ 
+     @Test
+
+--- a/codec-http/src/main/java/io/netty/handler/codec/http/HttpObjectAggregator.java
++++ b/codec-http/src/main/java/io/netty/handler/codec/http/HttpObjectAggregator.java
+@@ -90,6 +90,8 @@
+             new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.CONTINUE, Unpooled.EMPTY_BUFFER);
+     private static final FullHttpResponse EXPECTATION_FAILED = new DefaultFullHttpResponse(
+             HttpVersion.HTTP_1_1, HttpResponseStatus.EXPECTATION_FAILED, Unpooled.EMPTY_BUFFER);
++    private static final FullHttpResponse EXPECTATION_FAILED_CLOSE = new DefaultFullHttpResponse(
++            HttpVersion.HTTP_1_1, HttpResponseStatus.EXPECTATION_FAILED, Unpooled.EMPTY_BUFFER);
+     private static final FullHttpResponse TOO_LARGE_CLOSE = new DefaultFullHttpResponse(
+             HttpVersion.HTTP_1_1, HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE, Unpooled.EMPTY_BUFFER);
+     private static final FullHttpResponse TOO_LARGE = new DefaultFullHttpResponse(
+@@ -99,6 +101,9 @@
+         EXPECTATION_FAILED.headers().setInt(CONTENT_LENGTH, 0);
+         TOO_LARGE.headers().setInt(CONTENT_LENGTH, 0);
+ 
++        EXPECTATION_FAILED_CLOSE.headers().setInt(CONTENT_LENGTH, 0);
++        EXPECTATION_FAILED_CLOSE.headers().set(CONNECTION, HttpHeaderValues.CLOSE);
++
+         TOO_LARGE_CLOSE.headers().setInt(CONTENT_LENGTH, 0);
+         TOO_LARGE_CLOSE.headers().set(CONNECTION, HttpHeaderValues.CLOSE);
+     }
+@@ -110,9 +115,11 @@
+      * @param maxContentLength the maximum length of the aggregated content in bytes.
+      * If the length of the aggregated content exceeds this value,
+      * {@link #handleOversizedMessage(ChannelHandlerContext, HttpMessage)} will be called.
++     * The connection is closed after a request with an {@code Expect} header is rejected, see
++     * {@link #HttpObjectAggregator(int, boolean)}.
+      */
+     public HttpObjectAggregator(int maxContentLength) {
+-        this(maxContentLength, false);
++        this(maxContentLength, true);
+     }
+ 
+     /**
+@@ -120,9 +127,11 @@
+      * @param maxContentLength the maximum length of the aggregated content in bytes.
+      * If the length of the aggregated content exceeds this value,
+      * {@link #handleOversizedMessage(ChannelHandlerContext, HttpMessage)} will be called.
+-     * @param closeOnExpectationFailed If a 100-continue response is detected but the content length is too large
+-     * then {@code true} means close the connection. otherwise the connection will remain open and data will be
+-     * consumed and discarded until the next request is received.
++     * @param closeOnExpectationFailed If a request with an {@code Expect} header is rejected (417, or 413 for
++     * 100-continue with a too large content length) then {@code true} means close the connection. {@code false}
++     * keeps the connection open, which is unsafe: if no content of the rejected request has been received yet,
++     * content that arrives later is parsed as a new request. Only use {@code false} if every client on the
++     * connection is trusted and never sends the content after the rejection.
+      */
+     public HttpObjectAggregator(int maxContentLength, boolean closeOnExpectationFailed) {
+         super(maxContentLength, HttpObject.class);
+@@ -161,18 +170,27 @@
+     private Object continueResponse(HttpMessage start, int maxContentLength, ChannelPipeline pipeline) {
+         if (HttpUtil.isUnsupportedExpectation(start)) {
+             // if the request contains an unsupported expectation, we return 417
+-            pipeline.fireUserEventTriggered(HttpExpectationFailedEvent.INSTANCE);
+-            return EXPECTATION_FAILED.retainedDuplicate();
++            fireExpectationFailed(pipeline);
++            // Announce the close, so the client does not re-use the connection.
++            return (closeOnExpectationFailed ? EXPECTATION_FAILED_CLOSE : EXPECTATION_FAILED).retainedDuplicate();
+         } else if (HttpUtil.is100ContinueExpected(start)) {
+             // if the request contains 100-continue but the content-length is too large, we return 413
+             if (!isContentLengthInvalid(start, maxContentLength)) {
+                 return CONTINUE.retainedDuplicate();
+             }
+-            pipeline.fireUserEventTriggered(HttpExpectationFailedEvent.INSTANCE);
+-            return TOO_LARGE.retainedDuplicate();
++            fireExpectationFailed(pipeline);
++            return (closeOnExpectationFailed ? TOO_LARGE_CLOSE : TOO_LARGE).retainedDuplicate();
+         }
+ 
+         return null;
++    }
++
++    private void fireExpectationFailed(ChannelPipeline pipeline) {
++        // The event resets the decoder so the connection can be re-used. When the connection is closed anyway, keep
++        // the framing so the body is never parsed as a new request, no matter when it arrives.
++        if (!closeOnExpectationFailed) {
++            pipeline.fireUserEventTriggered(HttpExpectationFailedEvent.INSTANCE);
++        }
+     }
+ 
+     @Override
+--- a/codec-http/src/main/java/io/netty/handler/codec/http/HttpObjectDecoder.java
++++ b/codec-http/src/main/java/io/netty/handler/codec/http/HttpObjectDecoder.java
+@@ -200,6 +200,8 @@
+     private long chunkSize;
+     private long contentLength = Long.MIN_VALUE;
+     private boolean chunked;
++    // Whether any part of the body of the current message has been consumed from the input.
++    private boolean contentConsumed;
+     private boolean isSwitchingToNonHttp1Protocol;
+ 
+     private final AtomicBoolean resetRequested = new AtomicBoolean();
+@@ -471,6 +473,7 @@
+             }
+             ByteBuf content = buffer.readRetainedSlice(toRead);
+             chunkSize -= toRead;
++            contentConsumed = true;
+ 
+             if (chunkSize == 0) {
+                 // Read all content.
+@@ -490,6 +493,7 @@
+             if (line == null) {
+                 return;
+             }
++            contentConsumed = true;
+             checkChunkExtensions(line);
+             int chunkSize = getChunkSize(line.array(), line.arrayOffset() + line.readerIndex(), line.readableBytes());
+             this.chunkSize = chunkSize;
+@@ -634,8 +638,21 @@
+         if (evt instanceof HttpExpectationFailedEvent) {
+             switch (currentState) {
+             case READ_FIXED_LENGTH_CONTENT:
+-            case READ_VARIABLE_LENGTH_CONTENT:
+             case READ_CHUNK_SIZE:
++                // If body bytes were already received (either still buffered, or already consumed by the decoder in
++                // case the event arrives late, e.g. from a handler running on another executor) then the client did
++                // not wait for the expectation to be answered and the body is on its way. Resetting here would cause
++                // the rest of the body to be parsed as the start of a new request (request smuggling), so we keep
++                // decoding and let the aggregator discard the content. The decoder resets itself once the end of the
++                // body is reached.
++                //
++                // If nothing was received yet the client is most likely waiting for a response before sending the
++                // body, so we reset in order to be able to decode the next request.
++                if (!contentConsumed && !internalBuffer().isReadable()) {
++                    reset();
++                }
++                break;
++            case READ_VARIABLE_LENGTH_CONTENT:
+                 reset();
+                 break;
+             default:
+@@ -708,6 +725,7 @@
+         value = null;
+         clearContentLength();
+         chunked = false;
++        contentConsumed = false;
+         lineParser.reset();
+         headerParser.reset();
+         trailer = null;
+--- a/codec-http/src/test/java/io/netty/handler/codec/http/HttpContentDecoderTest.java
++++ b/codec-http/src/test/java/io/netty/handler/codec/http/HttpContentDecoderTest.java
+@@ -458,7 +458,7 @@
+         // case 5: Test that HttpObjectDecoder correctly resets its internal state after a failed expectation.
+         HttpRequestDecoder decoder = new HttpRequestDecoder();
+         final int maxBytes = 10;
+-        HttpObjectAggregator aggregator = new HttpObjectAggregator(maxBytes);
++        HttpObjectAggregator aggregator = new HttpObjectAggregator(maxBytes, false);
+         final AtomicReference<FullHttpRequest> secondRequestRef = new AtomicReference<FullHttpRequest>();
+         EmbeddedChannel channel = new EmbeddedChannel(decoder, aggregator, new ChannelInboundHandlerAdapter() {
+             @Override
+--- a/codec-http/src/test/java/io/netty/handler/codec/http/HttpObjectAggregatorTest.java
++++ b/codec-http/src/test/java/io/netty/handler/codec/http/HttpObjectAggregatorTest.java
+@@ -19,6 +19,8 @@
+ import io.netty.buffer.CompositeByteBuf;
+ import io.netty.buffer.Unpooled;
+ import io.netty.channel.ChannelHandlerContext;
++import io.netty.channel.ChannelOutboundHandlerAdapter;
++import io.netty.channel.ChannelPromise;
+ import io.netty.channel.embedded.EmbeddedChannel;
+ import io.netty.handler.codec.DecoderResult;
+ import io.netty.handler.codec.DecoderResultProvider;
+@@ -31,6 +33,7 @@
+ import org.mockito.Mockito;
+ 
+ import java.nio.channels.ClosedChannelException;
++import java.util.ArrayList;
+ import java.util.List;
+ 
+ import static io.netty.handler.codec.http.HttpHeadersTestUtils.of;
+@@ -385,7 +388,7 @@
+ 
+     @Test
+     public void testOversizedRequestWith100Continue() {
+-        EmbeddedChannel embedder = new EmbeddedChannel(new HttpObjectAggregator(8));
++        EmbeddedChannel embedder = new EmbeddedChannel(new HttpObjectAggregator(8, false));
+ 
+         // Send an oversized request with 100 continue.
+         HttpRequest message = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.PUT, "http://localhost");
+@@ -442,7 +445,7 @@
+         if (close) {
+             aggregator = new HttpObjectAggregator(maxContentLength, true);
+         } else {
+-            aggregator = new HttpObjectAggregator(maxContentLength);
++            aggregator = new HttpObjectAggregator(maxContentLength, false);
+         }
+         final EmbeddedChannel embedder = new EmbeddedChannel(new HttpRequestDecoder(), aggregator);
+ 
+@@ -495,7 +498,7 @@
+ 
+     @Test
+     public void testOversizedRequestWith100ContinueAndDecoder() {
+-        EmbeddedChannel embedder = new EmbeddedChannel(new HttpRequestDecoder(), new HttpObjectAggregator(4));
++        EmbeddedChannel embedder = new EmbeddedChannel(new HttpRequestDecoder(), new HttpObjectAggregator(4, false));
+         embedder.writeInbound(Unpooled.copiedBuffer(
+                 "PUT /upload HTTP/1.1\r\n" +
+                         "Expect: 100-continue\r\n" +
+@@ -542,8 +545,136 @@
+     }
+ 
+     @Test
++    public void testOversizedRequestWith100ContinueDoesNotSmuggleBody() {
++        String smuggled = "GET /admin HTTP/1.1\r\nHost: target\r\n\r\n";
++        String body = smuggled + "XXXXXXXX";
++        assertBodyNotSmuggled("POST / HTTP/1.1\r\nHost: target\r\nExpect: 100-continue\r\n" +
++                "Content-Length: " + body.length() + "\r\n\r\n" + body,
++                HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE);
++    }
++
++    @Test
++    public void testUnsupportedExpectationDoesNotSmuggleBody() {
++        String body = "GET /admin HTTP/1.1\r\nHost: target\r\n\r\nXXXXXXXX";
++        assertBodyNotSmuggled("POST / HTTP/1.1\r\nHost: target\r\nExpect: chocolate\r\n" +
++                "Content-Length: " + body.length() + "\r\n\r\n" + body,
++                HttpResponseStatus.EXPECTATION_FAILED);
++    }
++
++    @Test
++    public void testUnsupportedExpectationWithChunkedBodyDoesNotSmuggleBody() {
++        String smuggled = "GET /admin HTTP/1.1\r\nHost: target\r\n\r\n";
++        assertBodyNotSmuggled("POST / HTTP/1.1\r\nHost: target\r\nExpect: chocolate\r\n" +
++                "Transfer-Encoding: chunked\r\n\r\n" +
++                Integer.toHexString(smuggled.length()) + "\r\n" + smuggled + "\r\n0\r\n\r\n",
++                HttpResponseStatus.EXPECTATION_FAILED);
++    }
++
++    private static void assertBodyNotSmuggled(String request, HttpResponseStatus expectedStatus) {
++        EmbeddedChannel embedder = new EmbeddedChannel(new HttpRequestDecoder(), new HttpObjectAggregator(4, false));
++        // The body is sent without waiting for the response, so it ends up in the same buffer as the headers.
++        embedder.writeInbound(Unpooled.copiedBuffer(request, CharsetUtil.US_ASCII));
++
++        FullHttpResponse response = embedder.readOutbound();
++        assertEquals(expectedStatus, response.status());
++        response.release();
++        assertNull(embedder.readOutbound());
++        // Nothing of the body must be interpreted as a request.
++        assertNull(embedder.readInbound());
++        assertTrue(embedder.isOpen());
++
++        // The next real request must still be decoded.
++        assertTrue(embedder.writeInbound(Unpooled.copiedBuffer("GET /next HTTP/1.1\r\n\r\n", CharsetUtil.US_ASCII)));
++        FullHttpRequest next = embedder.readInbound();
++        assertEquals("/next", next.uri());
++        next.release();
++        assertNull(embedder.readInbound());
++        assertFalse(embedder.finish());
++    }
++
++    @Test
++    public void testRejectedExpectationClosesConnectionByDefault() {
++        String body = "GET /admin HTTP/1.1\r\nHost: target\r\n\r\nXXXX";
++        EmbeddedChannel embedder = new EmbeddedChannel(new HttpRequestDecoder(), new HttpObjectAggregator(4));
++        embedder.writeInbound(Unpooled.copiedBuffer("POST / HTTP/1.1\r\nHost: target\r\nExpect: 100-continue\r\n" +
++                "Content-Length: " + body.length() + "\r\n\r\n" + body, CharsetUtil.US_ASCII));
++
++        FullHttpResponse response = embedder.readOutbound();
++        assertEquals(HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE, response.status());
++        response.release();
++        assertNull(embedder.readInbound());
++        assertFalse(embedder.isOpen());
++        assertFalse(embedder.finish());
++    }
++
++    @Test
++    public void testOversizedRequestWith100ContinueAnnouncesClose() {
++        assertRejectedExpectationAnnouncesClose("100-continue", HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE);
++    }
++
++    @Test
++    public void testUnsupportedExpectationAnnouncesClose() {
++        assertRejectedExpectationAnnouncesClose("chocolate", HttpResponseStatus.EXPECTATION_FAILED);
++    }
++
++    private static void assertRejectedExpectationAnnouncesClose(String expect, HttpResponseStatus expectedStatus) {
++        EmbeddedChannel embedder = new EmbeddedChannel(new HttpRequestDecoder(), new HttpObjectAggregator(4));
++        embedder.writeInbound(Unpooled.copiedBuffer("POST / HTTP/1.1\r\nHost: target\r\nExpect: " + expect + "\r\n" +
++                "Content-Length: 10\r\n\r\n", CharsetUtil.US_ASCII));
++
++        FullHttpResponse response = embedder.readOutbound();
++        try {
++            assertEquals(expectedStatus, response.status());
++            // The connection is closed after the response, so the response must tell the client (RFC 9112 9.6).
++            assertFalse(embedder.isOpen());
++            assertFalse(HttpUtil.isKeepAlive(response), "Response must carry 'Connection: close'");
++        } finally {
++            response.release();
++            embedder.finishAndReleaseAll();
++        }
++    }
++
++    @Test
++    public void testUnsupportedExpectationBodyInLaterReadDoesNotSmuggleBody() {
++        assertBodyInLaterReadNotSmuggled("chocolate", HttpResponseStatus.EXPECTATION_FAILED);
++    }
++
++    @Test
++    public void testOversizedRequestWith100ContinueBodyInLaterReadDoesNotSmuggleBody() {
++        assertBodyInLaterReadNotSmuggled("100-continue", HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE);
++    }
++
++    private static void assertBodyInLaterReadNotSmuggled(String expect, HttpResponseStatus expectedStatus) {
++        List<Object> written = new ArrayList<>();
++        List<ChannelPromise> promises = new ArrayList<>();
++        EmbeddedChannel embedder = new EmbeddedChannel(new ChannelOutboundHandlerAdapter() {
++            @Override
++            public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
++                // Do not complete the write yet, as if the socket is not writable.
++                written.add(msg);
++                promises.add(promise);
++            }
++        }, new HttpRequestDecoder(), new HttpObjectAggregator(4));
++        String body = "GET /admin HTTP/1.1\r\nHost: target\r\n\r\n";
++        embedder.writeInbound(Unpooled.copiedBuffer("POST / HTTP/1.1\r\nHost: target\r\nExpect: " + expect + "\r\n" +
++                "Content-Length: " + body.length() + "\r\n\r\n", CharsetUtil.US_ASCII));
++        assertTrue(embedder.isOpen());
++
++        embedder.writeInbound(Unpooled.copiedBuffer(body, CharsetUtil.US_ASCII));
++        assertNull(embedder.readInbound());
++
++        assertEquals(1, written.size());
++        FullHttpResponse response = (FullHttpResponse) written.get(0);
++        assertEquals(expectedStatus, response.status());
++        response.release();
++        promises.get(0).setSuccess();
++        assertFalse(embedder.isOpen());
++        assertFalse(embedder.finish());
++    }
++
++    @Test
+     public void testRequestAfterOversized100ContinueAndDecoder() {
+-        EmbeddedChannel embedder = new EmbeddedChannel(new HttpRequestDecoder(), new HttpObjectAggregator(15));
++        EmbeddedChannel embedder = new EmbeddedChannel(new HttpRequestDecoder(), new HttpObjectAggregator(15, false));
+ 
+         // Write first request with Expect: 100-continue.
+         HttpRequest message = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.PUT, "http://localhost");
+--- a/codec-http/src/test/java/io/netty/handler/codec/http/HttpRequestDecoderTest.java
++++ b/codec-http/src/test/java/io/netty/handler/codec/http/HttpRequestDecoderTest.java
+@@ -410,6 +410,64 @@
+     }
+ 
+     @Test
++    public void testExpectationFailedAfterPartialFixedLengthBodyDoesNotSmuggleBody() {
++        String smuggled = "GET /admin HTTP/1.1\r\nHost: target\r\n\r\n";
++        String prefix = "XXXX";
++        assertExpectationFailedAfterPartialBodyDoesNotSmuggleBody(
++                "POST / HTTP/1.1\r\nHost: target\r\nExpect: 100-continue\r\n" +
++                "Content-Length: " + (prefix.length() + smuggled.length()) + "\r\n\r\n" + prefix,
++                smuggled);
++    }
++
++    @Test
++    public void testExpectationFailedAfterFirstChunkDoesNotSmuggleBody() {
++        assertExpectationFailedAfterPartialBodyDoesNotSmuggleBody(
++                "POST / HTTP/1.1\r\nHost: target\r\nExpect: 100-continue\r\n" +
++                "Transfer-Encoding: chunked\r\n\r\n" +
++                "4\r\nXXXX\r\n",
++                "GET /admin HTTP/1.1\r\nHost: target\r\n\r\n");
++    }
++
++    /**
++     * The {@link HttpExpectationFailedEvent} may reach the decoder after it already consumed part of the body, for
++     * example when the handler that fires it runs on a different executor. Resetting the decoder at that point
++     * would make it parse the remainder of the body as a new request.
++     */
++    private static void assertExpectationFailedAfterPartialBodyDoesNotSmuggleBody(String headAndPartialBody,
++                                                                                  String remainingBody) {
++        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestDecoder());
++        assertTrue(channel.writeInbound(Unpooled.copiedBuffer(headAndPartialBody, CharsetUtil.US_ASCII)));
++        HttpRequest request = channel.readInbound();
++        assertTrue(request.decoderResult().isSuccess());
++        HttpContent partial = channel.readInbound();
++        assertEquals("XXXX", partial.content().toString(CharsetUtil.US_ASCII));
++        partial.release();
++        assertNull(channel.readInbound());
++
++        // The expectation is rejected only now, after the decoder consumed part of the body.
++        channel.pipeline().fireUserEventTriggered(HttpExpectationFailedEvent.INSTANCE);
++
++        channel.writeInbound(Unpooled.copiedBuffer(remainingBody, CharsetUtil.US_ASCII));
++        List<Object> decoded = new ArrayList<Object>();
++        for (;;) {
++            Object msg = channel.readInbound();
++            if (msg == null) {
++                break;
++            }
++            decoded.add(msg);
++        }
++        try {
++            assertThat(decoded).as("Body must not be decoded as a new request")
++                    .doesNotHaveAnyElementsOfTypes(HttpRequest.class);
++        } finally {
++            for (Object msg : decoded) {
++                ReferenceCountUtil.release(msg);
++            }
++            channel.finishAndReleaseAll();
++        }
++    }
++
++    @Test
+     public void testMessagesSplitBetweenMultipleBuffers() {
+         EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestDecoder());
+         String crlf = "\r\n";
+
+--- a/codec-http3/src/main/java/io/netty/handler/codec/http3/Http3RequestStreamValidationHandler.java
++++ b/codec-http3/src/main/java/io/netty/handler/codec/http3/Http3RequestStreamValidationHandler.java
+@@ -25,6 +25,7 @@ import java.util.function.BooleanSupplier;
+ import static io.netty.handler.codec.http.HttpMethod.HEAD;
+ import static io.netty.handler.codec.http3.Http3FrameValidationUtils.frameTypeUnexpected;
+ import static io.netty.handler.codec.http3.Http3RequestStreamValidationUtils.INVALID_FRAME_READ;
++import static io.netty.handler.codec.http3.Http3RequestStreamValidationUtils.headerUnexpected;
+ import static io.netty.handler.codec.http3.Http3RequestStreamValidationUtils.sendStreamAbandonedIfRequired;
+ import static io.netty.handler.codec.http3.Http3RequestStreamValidationUtils.validateClientWrite;
+ import static io.netty.handler.codec.http3.Http3RequestStreamValidationUtils.validateDataFrameRead;
+@@ -98,6 +99,10 @@ final class Http3RequestStreamValidationHandler extends Http3FrameTypeDuplexVali
+ 
+         if (frame instanceof Http3HeadersFrame) {
+             Http3HeadersFrame headersFrame = (Http3HeadersFrame) frame;
++            if (server && headersFrame.headers().status() != null) {
++                headerUnexpected(ctx, headersFrame, "response headers received on a request stream");
++                return;
++            }
+             long maybeContentLength = validateHeaderFrameRead(headersFrame, ctx, decodeState);
+             if (maybeContentLength >= 0) {
+                 expectedLength = maybeContentLength;
+--- a/codec-http3/src/main/java/io/netty/handler/codec/http3/Http3RequestStreamValidationUtils.java
++++ b/codec-http3/src/main/java/io/netty/handler/codec/http3/Http3RequestStreamValidationUtils.java
+@@ -132,7 +132,7 @@ final class Http3RequestStreamValidationUtils {
+         }
+     }
+ 
+-    private static void headerUnexpected(ChannelHandlerContext ctx, Http3RequestStreamFrame frame, String msg) {
++    static void headerUnexpected(ChannelHandlerContext ctx, Http3RequestStreamFrame frame, String msg) {
+         // We should close the stream.
+         // See https://quicwg.org/base-drafts/draft-ietf-quic-http.html#section-4.1.1
+         ReferenceCountUtil.release(frame);
+--- a/codec-http3/src/main/java/io/netty/handler/codec/http3/HttpConversionUtil.java
++++ b/codec-http3/src/main/java/io/netty/handler/codec/http3/HttpConversionUtil.java
+@@ -195,8 +195,8 @@ public final class HttpConversionUtil {
+      */
+     static FullHttpResponse toFullHttpResponse(long streamId, Http3Headers http3Headers, ByteBufAllocator alloc,
+                                                       boolean validateHttpHeaders) throws Http3Exception {
+-        ByteBuf content = alloc.buffer();
+         HttpResponseStatus status = parseStatus(streamId, http3Headers.status());
++        ByteBuf content = alloc.buffer();
+         // HTTP/3 does not define a way to carry the version or reason phrase that is included in an
+         // HTTP/1.1 status line.
+         FullHttpResponse msg = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, status, content,
+@@ -240,13 +240,20 @@ public final class HttpConversionUtil {
+      */
+     static FullHttpRequest toFullHttpRequest(long streamId, Http3Headers http3Headers, ByteBufAllocator alloc,
+                                                     boolean validateHttpHeaders) throws Http3Exception {
+-        ByteBuf content = alloc.buffer();
+         // HTTP/3 does not define a way to carry the version identifier that is included in the HTTP/1.1 request line.
+         final CharSequence method = checkNotNull(http3Headers.method(),
+                 "method header cannot be null in conversion to HTTP/1.x");
+         final CharSequence path = extractPath(method, http3Headers);
+-        FullHttpRequest msg = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.valueOf(method
+-                        .toString()), path.toString(), content, validateHttpHeaders);
++        ByteBuf content = alloc.buffer();
++        FullHttpRequest msg;
++        try {
++            msg = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.valueOf(method.toString()),
++                    path.toString(), content, validateHttpHeaders);
++        } catch (Throwable t) {
++            content.release();
++            throw t;
++        }
++
+         try {
+             addHttp3ToHttpHeaders(streamId, http3Headers, msg, false);
+         } catch (Http3Exception e) {
+--- a/codec-http3/src/test/java/io/netty/handler/codec/http3/Http3RequestStreamValidationHandlerTest.java
++++ b/codec-http3/src/test/java/io/netty/handler/codec/http3/Http3RequestStreamValidationHandlerTest.java
+@@ -16,6 +16,7 @@
+ package io.netty.handler.codec.http3;
+ 
+ import io.netty.buffer.Unpooled;
++import io.netty.buffer.UnpooledByteBufAllocator;
+ import io.netty.channel.ChannelHandler;
+ import io.netty.channel.ChannelInitializer;
+ import io.netty.channel.socket.ChannelInputShutdownReadComplete;
+@@ -26,6 +27,7 @@ import io.netty.handler.codec.http.HttpResponseStatus;
+ import io.netty.handler.codec.quic.QuicStreamChannel;
+ import io.netty.handler.codec.quic.QuicStreamType;
+ import org.jetbrains.annotations.Nullable;
++import org.junit.jupiter.api.Test;
+ import org.junit.jupiter.params.ParameterizedTest;
+ import org.junit.jupiter.params.provider.MethodSource;
+ 
+@@ -381,6 +383,59 @@ public class Http3RequestStreamValidationHandlerTest extends Http3FrameTypeValid
+         testHeadersFrame(headersFrame, null);
+     }
+ 
++    @ParameterizedTest(name = "{index}: server = {0}")
++    @MethodSource("data")
++    public void testServerRejectsResponseHeaders(boolean server) throws Exception {
++        setUp(server);
++        Http3HeadersFrame headersFrame = new DefaultHttp3HeadersFrame();
++        headersFrame.headers().status(CONTINUE.codeAsText());
++        testHeadersFrame(headersFrame, Http3ErrorCode.H3_MESSAGE_ERROR);
++    }
++
++    @Test
++    public void testServerRejectsResponseHeadersBeforeHttpObjectConversion() throws Exception {
++        setUp(true);
++        EmbeddedQuicStreamChannel channel = newServerStream();
++        UnpooledByteBufAllocator allocator = new UnpooledByteBufAllocator(false);
++        channel.config().setAllocator(allocator);
++        channel.pipeline().addLast(new Http3FrameToHttpObjectCodec(true));
++
++        Http3HeadersFrame headersFrame = new DefaultHttp3HeadersFrame();
++        headersFrame.headers().status(CONTINUE.codeAsText());
++
++        // The frame is rejected, and the Http3Exception is passed on by the Http3FrameToHttpObjectCodec.
++        assertThrows(Http3Exception.class, () -> channel.writeInbound(headersFrame));
++        assertEquals((Integer) Http3ErrorCode.H3_MESSAGE_ERROR.code, channel.outputShutdownError());
++        assertFalse(channel.finishAndReleaseAll());
++        assertEquals(0, allocator.metric().usedHeapMemory());
++    }
++
++    @Test
++    public void testServerRejectsRepeatedMixedResponseAndRequestHeaders() throws Exception {
++        setUp(true);
++        EmbeddedQuicStreamChannel channel = newServerStream();
++        UnpooledByteBufAllocator allocator = new UnpooledByteBufAllocator(false);
++        channel.config().setAllocator(allocator);
++        channel.pipeline().addLast(new Http3FrameToHttpObjectCodec(true));
++
++        for (int i = 0; i < 2; i++) {
++            Http3HeadersFrame headersFrame = new DefaultHttp3HeadersFrame();
++            headersFrame.headers().status(CONTINUE.codeAsText());
++            headersFrame.headers().method(HttpMethod.GET.asciiName());
++            headersFrame.headers().scheme("https");
++            headersFrame.headers().path("/req" + i);
++            headersFrame.headers().authority("localhost");
++            headersFrame.headers().add(HttpHeaderNames.CONTENT_LENGTH, "5, 5");
++
++            // The frame is rejected, and the Http3Exception is passed on by the Http3FrameToHttpObjectCodec.
++            assertThrows(Http3Exception.class, () -> channel.writeInbound(headersFrame));
++        }
++
++        assertEquals((Integer) Http3ErrorCode.H3_MESSAGE_ERROR.code, channel.outputShutdownError());
++        assertFalse(channel.finishAndReleaseAll());
++        assertEquals(0, allocator.metric().usedHeapMemory());
++    }
++
+     @ParameterizedTest(name = "{index}: server = {0}")
+     @MethodSource("data")
+     public void testInformationalResponseAfterActualResponseServer(boolean server) throws Exception {
+--- a/codec-http3/src/test/java/io/netty/handler/codec/http3/HttpConversionUtilTest.java
++++ b/codec-http3/src/test/java/io/netty/handler/codec/http3/HttpConversionUtilTest.java
+@@ -16,5 +16,6 @@
+ package io.netty.handler.codec.http3;
+ 
++import io.netty.buffer.UnpooledByteBufAllocator;
+ import io.netty.handler.codec.http.DefaultHttpHeaders;
+ import io.netty.handler.codec.http.DefaultHttpRequest;
+ import io.netty.handler.codec.http.HttpHeaders;
+@@ -55,6 +56,40 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
+ 
+ public class HttpConversionUtilTest {
+ 
++    @Test
++    public void toFullHttpRequestReleasesContentWhenMethodIsMissing() {
++        UnpooledByteBufAllocator allocator = new UnpooledByteBufAllocator(false);
++        Http3Headers headers = new DefaultHttp3Headers();
++        headers.status("100");
++
++        assertThrows(NullPointerException.class, () ->
++                HttpConversionUtil.toFullHttpRequest(1, headers, allocator, true));
++        assertEquals(0, allocator.metric().usedHeapMemory());
++    }
++
++    @Test
++    public void toFullHttpRequestReleasesContentWhenRequestLineIsInvalid() {
++        UnpooledByteBufAllocator allocator = new UnpooledByteBufAllocator(false);
++        Http3Headers headers = new DefaultHttp3Headers();
++        headers.method(HttpMethod.GET.asciiName());
++        headers.path("/bad path");
++
++        assertThrows(IllegalArgumentException.class, () ->
++                HttpConversionUtil.toFullHttpRequest(1, headers, allocator, true));
++        assertEquals(0, allocator.metric().usedHeapMemory());
++    }
++
++    @Test
++    public void toFullHttpResponseReleasesContentWhenStatusIsInvalid() {
++        UnpooledByteBufAllocator allocator = new UnpooledByteBufAllocator(false);
++        Http3Headers headers = new DefaultHttp3Headers();
++        headers.status("101");
++
++        assertThrows(Http3Exception.class, () ->
++                HttpConversionUtil.toFullHttpResponse(1, headers, allocator, true));
++        assertEquals(0, allocator.metric().usedHeapMemory());
++    }
++
+     @Test
+     public void connectNoPath() throws Exception {
+         String authority = "netty.io:80";
+
+--- a/codec-http3/src/main/java/io/netty/handler/codec/http3/Http3CodecUtils.java
++++ b/codec-http3/src/main/java/io/netty/handler/codec/http3/Http3CodecUtils.java
+@@ -29,8 +29,11 @@
+ import org.jetbrains.annotations.Nullable;
+ 
+ import static io.netty.channel.ChannelFutureListener.CLOSE_ON_FAILURE;
++import static io.netty.handler.codec.http.HttpScheme.HTTP;
++import static io.netty.handler.codec.http.HttpScheme.HTTPS;
+ import static io.netty.handler.codec.http3.Http3ErrorCode.H3_INTERNAL_ERROR;
+ import static io.netty.handler.codec.quic.QuicStreamType.UNIDIRECTIONAL;
++import static io.netty.util.AsciiString.contentEqualsIgnoreCase;
+ 
+ final class Http3CodecUtils {
+ 
+@@ -330,5 +333,16 @@
+         if (ch.type() != UNIDIRECTIONAL) {
+             throw new IllegalArgumentException("Invalid stream type: " + ch.type() + " for stream: " + ch.streamId());
+         }
++    }
++
++    /**
++     * Returns {@code true} if the scheme is either HTTP or HTTPS.
++     *
++     * @param scheme    the scheme
++     * @return          {@code true} if the scheme is either HTTP or HTTPS.
++     */
++    static boolean isHttpOrHttpsScheme(@Nullable CharSequence scheme) {
++        return scheme != null && (contentEqualsIgnoreCase(scheme, HTTP.name()) ||
++            contentEqualsIgnoreCase(scheme, HTTPS.name()));
+     }
+ }
+--- a/codec-http3/src/main/java/io/netty/handler/codec/http3/Http3HeadersSink.java
++++ b/codec-http3/src/main/java/io/netty/handler/codec/http3/Http3HeadersSink.java
+@@ -22,6 +22,7 @@
+ import java.util.List;
+ import java.util.function.BiConsumer;
+ 
++import static io.netty.handler.codec.http3.Http3CodecUtils.isHttpOrHttpsScheme;
+ import static io.netty.handler.codec.http3.Http3Headers.PseudoHeaderName.AUTHORITY;
+ import static io.netty.handler.codec.http3.Http3Headers.PseudoHeaderName.METHOD;
+ import static io.netty.handler.codec.http3.Http3Headers.PseudoHeaderName.PATH;
+@@ -130,6 +131,21 @@
+                         throw new Http3HeadersValidationException("Not all mandatory pseudo-headers included.");
+                     }
+                 }
++
++                // The :authority pseudo-header must not carry the deprecated "userinfo" subcomponent for
++                // http and https requests.
++                // See https://www.rfc-editor.org/rfc/rfc9114#section-4.3.1 and
++                // https://www.rfc-editor.org/rfc/rfc9110#section-4.2.4.
++                CharSequence authority = headers.authority();
++                if (authority == null || !isHttpOrHttpsScheme(headers.scheme())) {
++                    return;
++                }
++                for (int i = 0; i < authority.length(); i++) {
++                    if (authority.charAt(i) == '@') {
++                        throw new Http3HeadersValidationException(
++                            String.format("authority: '%s' contains a forbidden userinfo component.", authority));
++                    }
++                }
+             } else {
+                 // For responses we must include:
+                 // - :status
+@@ -166,8 +182,7 @@
+ 
+     /**
+      * Find host header field in case the :authority pseudo header is not specified.
+-     * See:
+-     * https://www.rfc-editor.org/rfc/rfc9110#section-7.2
++     * See <a href="https://www.rfc-editor.org/rfc/rfc9110#section-7.2">RFC9110 7.2</a>.
+      */
+     private boolean authorityOrHostHeaderReceived() {
+         return (receivedPseudoHeaders & AUTHORITY.getFlag()) == AUTHORITY.getFlag() ||
+--- a/codec-http3/src/main/java/io/netty/handler/codec/http3/HttpConversionUtil.java
++++ b/codec-http3/src/main/java/io/netty/handler/codec/http3/HttpConversionUtil.java
+@@ -799,7 +799,7 @@
+             }
+         }
+ 
+-        void translateHeaders(Iterable<Entry<CharSequence, CharSequence>> inputHeaders) throws Http3Exception {
++        void translateHeaders(Http3Headers inputHeaders) throws Http3Exception {
+             // lazily created as needed
+             StringBuilder cookies = null;
+             boolean hostHeaderFound = false;
+@@ -811,6 +811,7 @@
+                 AsciiString translatedName = translations.get(name);
+                 if (translatedName != null) {
+                     if (translatedName.contentEqualsIgnoreCase(HttpHeaderNames.HOST)) {
++                        validateHostHasNoUserInfo(name, value);
+                         hostHeaderFound = true;
+                         authorityFound = true;
+                     }
+@@ -836,6 +837,7 @@
+                         }
+                         cookies.append(value);
+                     } else if (contentEqualsIgnoreCase(HttpHeaderNames.HOST, name)) {
++                        validateHostHasNoUserInfo(name, value);
+                         // https://www.rfc-editor.org/rfc/rfc9114#section-4.3.1
+                         // the request MUST contain either an :authority pseudo-header field or a Host header field.
+                         // If both fields are present, they MUST contain the same value.
+@@ -859,6 +861,24 @@
+             }
+             if (cookies != null) {
+                 output.add(COOKIE, cookies.toString());
++            }
++        }
++
++        /**
++         * Both {@code :authority} and a literal {@code host} header become the HTTP/1.x {@code Host} header, whose
++         * value is {@code uri-host [ ":" port ]} and has no userinfo component for any scheme
++         * (<a href="https://www.rfc-editor.org/rfc/rfc9110#section-7.2">RFC 9110, 7.2</a>).
++         * <a href="https://www.rfc-editor.org/rfc/rfc9114#section-4.3.1">RFC 9114, 4.3.1</a> itself only forbids
++         * userinfo in {@code :authority} for {@code http} and {@code https} URIs; it is the {@code Host} grammar
++         * that extends the restriction to every scheme, including {@code CONNECT} requests, once translated to
++         * HTTP/1.x. Reject rather than forwarding a value such as
++         * {@code trusted.example@attacker.example} that downstream components may interpret differently.
++         * This is intentionally independent of {@code :scheme}, which is chosen by the peer.
++         */
++        private void validateHostHasNoUserInfo(CharSequence name, CharSequence value) throws Http3Exception {
++            if (indexOf(value, '@', 0) != -1) {
++                throw streamError(streamId, Http3ErrorCode.H3_MESSAGE_ERROR,
++                        "HTTP/3 '" + name + "' header must not contain the userinfo subcomponent", null);
+             }
+         }
+     }
+--- a/codec-http3/src/test/java/io/netty/handler/codec/http3/Http3FrameToHttpObjectCodecTest.java
++++ b/codec-http3/src/test/java/io/netty/handler/codec/http3/Http3FrameToHttpObjectCodecTest.java
+@@ -387,6 +387,76 @@
+     }
+ 
+     @Test
++    public void testDowngradeHeadersRejectsAuthorityUserinfoForHttpsScheme() {
++        EmbeddedQuicStreamChannel ch = new EmbeddedQuicStreamChannel(new Http3FrameToHttpObjectCodec(true));
++        Http3Headers headers = new DefaultHttp3Headers();
++        headers.method("GET");
++        headers.scheme("https");
++        headers.path("/admin");
++        headers.authority("trusted.example@attacker.example");
++
++        // The malformed authority must be rejected instead of being forwarded as a Host header.
++        // The frame is dropped, and the Http3Exception is passed on to the next handler.
++        assertThrows(Http3Exception.class, () -> ch.writeInbound(new DefaultHttp3HeadersFrame(headers)));
++        assertThat(ch.readInbound(), is(nullValue()));
++
++        assertFalse(ch.finish());
++    }
++
++    @Test
++    public void testDowngradeHeadersRejectsNonHttpSchemeAuthorityWithUserinfo() {
++        for (String scheme : new String[] {"ftp", "foo", "https\t"}) {
++            EmbeddedQuicStreamChannel ch = new EmbeddedQuicStreamChannel(new Http3FrameToHttpObjectCodec(true));
++            Http3Headers headers = new DefaultHttp3Headers();
++            headers.method("GET");
++            headers.scheme(scheme);
++            headers.path("/admin");
++            headers.authority("trusted.example@attacker.example");
++
++            assertThrows(Http3Exception.class, () -> ch.writeInbound(new DefaultHttp3HeadersFrame(headers)), scheme);
++            assertThat(ch.readInbound(), is(nullValue()));
++            assertFalse(ch.finish());
++        }
++    }
++
++    @Test
++    public void testDowngradeHeadersRejectsAuthorityWithUserinfoWithoutScheme() {
++        EmbeddedQuicStreamChannel ch = new EmbeddedQuicStreamChannel(new Http3FrameToHttpObjectCodec(true));
++        Http3Headers headers = new DefaultHttp3Headers();
++        headers.method("GET");
++        headers.path("/admin");
++        headers.authority("trusted.example@attacker.example");
++
++        assertThrows(Http3Exception.class, () -> ch.writeInbound(new DefaultHttp3HeadersFrame(headers)));
++        assertThat(ch.readInbound(), is(nullValue()));
++        assertFalse(ch.finish());
++    }
++
++    @Test
++    public void testDowngradeConnectRejectsAuthorityWithUserinfo() {
++        EmbeddedQuicStreamChannel ch = new EmbeddedQuicStreamChannel(new Http3FrameToHttpObjectCodec(true));
++        Http3Headers headers = new DefaultHttp3Headers();
++        headers.method("CONNECT");
++        headers.authority("trusted.example@attacker.example:443");
++
++        assertThrows(Http3Exception.class, () -> ch.writeInbound(new DefaultHttp3HeadersFrame(headers)));
++        assertThat(ch.readInbound(), is(nullValue()));
++        assertFalse(ch.finish());
++    }
++
++    @Test
++    public void testDowngradeConnectRejectsAuthorityWithUserinfoNoPort() {
++        EmbeddedQuicStreamChannel ch = new EmbeddedQuicStreamChannel(new Http3FrameToHttpObjectCodec(true));
++        Http3Headers headers = new DefaultHttp3Headers();
++        headers.method("CONNECT");
++        headers.authority("trusted.example@attacker.example");
++
++        assertThrows(Http3Exception.class, () -> ch.writeInbound(new DefaultHttp3HeadersFrame(headers)));
++        assertThat(ch.readInbound(), is(nullValue()));
++        assertFalse(ch.finish());
++    }
++
++    @Test
+     public void testDowngradeTrailers() {
+         EmbeddedQuicStreamChannel ch = new EmbeddedQuicStreamChannel(new Http3FrameToHttpObjectCodec(true));
+         Http3Headers headers = new DefaultHttp3Headers();
+--- a/codec-http3/src/test/java/io/netty/handler/codec/http3/Http3HeadersSinkTest.java
++++ b/codec-http3/src/test/java/io/netty/handler/codec/http3/Http3HeadersSinkTest.java
+@@ -191,6 +191,50 @@
+         sink.finish();
+     }
+ 
++    @Test
++    public void testAuthorityWithUserinfoRejectedForHttpsScheme() {
++        Http3HeadersSink sink = new Http3HeadersSink(new DefaultHttp3Headers(), 512, true, false);
++        sink.accept(Http3Headers.PseudoHeaderName.METHOD.value(), "GET");
++        sink.accept(Http3Headers.PseudoHeaderName.PATH.value(), "/admin");
++        sink.accept(Http3Headers.PseudoHeaderName.SCHEME.value(), "https");
++        sink.accept(Http3Headers.PseudoHeaderName.AUTHORITY.value(), "trusted.example@attacker.example");
++        assertThrows(Http3HeadersValidationException.class, () -> sink.finish());
++    }
++
++    @Test
++    public void testAuthorityWithUserinfoRejectedForHttpScheme() {
++        Http3HeadersSink sink = new Http3HeadersSink(new DefaultHttp3Headers(), 512, true, false);
++        sink.accept(Http3Headers.PseudoHeaderName.METHOD.value(), "GET");
++        sink.accept(Http3Headers.PseudoHeaderName.PATH.value(), "/admin");
++        sink.accept(Http3Headers.PseudoHeaderName.SCHEME.value(), "http");
++        sink.accept(Http3Headers.PseudoHeaderName.AUTHORITY.value(), "trusted.example@attacker.example");
++        assertThrows(Http3HeadersValidationException.class, () -> sink.finish());
++    }
++
++    @Test
++    public void testAuthorityWithoutUserinfoAcceptedForHttpsScheme() throws Http3Exception {
++        Http3HeadersSink sink = new Http3HeadersSink(new DefaultHttp3Headers(), 512, true, false);
++        sink.accept(Http3Headers.PseudoHeaderName.METHOD.value(), "GET");
++        sink.accept(Http3Headers.PseudoHeaderName.PATH.value(), "/admin");
++        sink.accept(Http3Headers.PseudoHeaderName.SCHEME.value(), "https");
++        sink.accept(Http3Headers.PseudoHeaderName.AUTHORITY.value(), "trusted.example");
++        sink.finish();
++    }
++
++    @Test
++    public void testAuthorityWithUserinfoNotRejectedBySinkForConnect() throws Http3Exception {
++        // The sink only enforces https://www.rfc-editor.org/rfc/rfc9114#section-4.3.1, which forbids userinfo in
++        // :authority for "http" and "https" URIs. CONNECT requests don't carry a :scheme, so the sink accepts them.
++        // Such a request is still rejected when translated to HTTP/1.x, because the Host header has no userinfo
++        // component for any scheme (https://www.rfc-editor.org/rfc/rfc9110#section-7.2); see
++        // HttpConversionUtilTest#toHttpRequestRejectsAuthorityUserinfoForConnect and
++        // Http3FrameToHttpObjectCodecTest#testDowngradeConnectRejectsAuthorityWithUserinfo.
++        Http3HeadersSink sink = new Http3HeadersSink(new DefaultHttp3Headers(), 512, true, false);
++        sink.accept(Http3Headers.PseudoHeaderName.METHOD.value(), "CONNECT");
++        sink.accept(Http3Headers.PseudoHeaderName.AUTHORITY.value(), "trusted.example@attacker.example");
++        sink.finish();
++    }
++
+     @ParameterizedTest
+     @MethodSource("matchingAuthorityAndHost")
+     public void testMatchingAuthorityAndHost(String authority, List<String> hosts) throws Http3Exception {
+--- a/codec-http3/src/test/java/io/netty/handler/codec/http3/HttpConversionUtilTest.java
++++ b/codec-http3/src/test/java/io/netty/handler/codec/http3/HttpConversionUtilTest.java
+@@ -133,6 +133,135 @@
+         regularConnect.add(HttpConversionUtil.ExtensionHeaderNames.PROTOCOL.text(), "websocket");
+         HttpRequest regularConnectRequest = HttpConversionUtil.toHttpRequest(0, regularConnect, true);
+         assertFalse(regularConnectRequest.headers().contains(HttpConversionUtil.ExtensionHeaderNames.PROTOCOL.text()));
++    }
++
++    @Test
++    public void toHttpRequestRejectsAuthorityUserinfoForHttpsScheme() {
++        Http3Headers headers = new DefaultHttp3Headers();
++        headers.method(HttpMethod.GET.asciiName());
++        headers.scheme("https");
++        headers.path("/admin");
++        headers.authority("trusted.example@attacker.example");
++
++        Http3Exception e = assertThrows(Http3Exception.class, () -> HttpConversionUtil.toHttpRequest(0, headers,
++                true));
++        Http3TestUtils.assertException(Http3ErrorCode.H3_MESSAGE_ERROR, e);
++    }
++
++    @Test
++    public void toHttpRequestRejectsAuthorityUserinfoForHttpScheme() {
++        Http3Headers headers = new DefaultHttp3Headers();
++        headers.method(HttpMethod.GET.asciiName());
++        headers.scheme("http");
++        headers.path("/admin");
++        headers.authority("trusted.example@attacker.example");
++
++        Http3Exception e = assertThrows(Http3Exception.class, () -> HttpConversionUtil.toHttpRequest(0, headers,
++                true));
++        Http3TestUtils.assertException(Http3ErrorCode.H3_MESSAGE_ERROR, e);
++    }
++
++    @Test
++    public void toHttpRequestAllowsAuthorityWithoutUserinfoForHttpsScheme() throws Exception {
++        Http3Headers headers = new DefaultHttp3Headers();
++        headers.method(HttpMethod.GET.asciiName());
++        headers.scheme("https");
++        headers.path("/admin");
++        headers.authority("trusted.example");
++
++        HttpRequest request = HttpConversionUtil.toHttpRequest(0, headers, true);
++        assertEquals("trusted.example", request.headers().get(HOST));
++    }
++
++    @ParameterizedTest
++    @ValueSource(strings = {"https", "HTTPS", " https", "https\t",
++            "http", "HTTP", " http", "http\t", "ftp", "foo"})
++    public void toHttpRequestRejectsAuthorityUserinfoForAnyScheme(String scheme) {
++        // The HTTP/1.x Host header has no userinfo component for any scheme
++        // (https://www.rfc-editor.org/rfc/rfc9110#section-7.2), and the peer controls ":scheme",
++        // so the check must not depend on it.
++        Http3Headers headers = new DefaultHttp3Headers();
++        headers.method(HttpMethod.GET.asciiName());
++        headers.scheme(scheme);
++        headers.path("/admin");
++        headers.authority("trusted.example@attacker.example");
++
++        Http3Exception e = assertThrows(Http3Exception.class, () -> HttpConversionUtil.toHttpRequest(0, headers,
++                true));
++        Http3TestUtils.assertException(Http3ErrorCode.H3_MESSAGE_ERROR, e);
++    }
++
++    @Test
++    public void toHttpRequestRejectsAuthorityUserinfoWithoutScheme() {
++        Http3Headers headers = new DefaultHttp3Headers();
++        headers.method(HttpMethod.GET.asciiName());
++        headers.path("/admin");
++        headers.authority("trusted.example@attacker.example");
++
++        Http3Exception e = assertThrows(Http3Exception.class, () -> HttpConversionUtil.toHttpRequest(0, headers,
++                true));
++        Http3TestUtils.assertException(Http3ErrorCode.H3_MESSAGE_ERROR, e);
++    }
++
++    @Test
++    public void toHttpRequestRejectsHostHeaderWithUserinfo() {
++        Http3Headers headers = new DefaultHttp3Headers();
++        headers.method(HttpMethod.GET.asciiName());
++        headers.scheme("http");
++        headers.path("/admin");
++        headers.add(HOST, "trusted.example@attacker.example");
++
++        Http3Exception e = assertThrows(Http3Exception.class, () -> HttpConversionUtil.toHttpRequest(0, headers,
++                true));
++        Http3TestUtils.assertException(Http3ErrorCode.H3_MESSAGE_ERROR, e);
++    }
++
++    @Test
++    public void toHttpRequestRejectsAuthorityUserinfoForConnect() {
++        // CONNECT requests do not carry ":scheme", but ":authority" still becomes the Host header
++        // (and the request-target), which is "uri-host [ ':' port ]" and so cannot contain '@'.
++        Http3Headers headers = new DefaultHttp3Headers();
++        headers.method(HttpMethod.CONNECT.asciiName());
++        headers.authority("trusted.example@attacker.example:443");
++
++        Http3Exception e = assertThrows(Http3Exception.class, () -> HttpConversionUtil.toHttpRequest(0, headers,
++                true));
++        Http3TestUtils.assertException(Http3ErrorCode.H3_MESSAGE_ERROR, e);
++    }
++
++    @Test
++    public void toFullHttpRequestRejectsAuthorityUserinfoForConnect() {
++        Http3Headers headers = new DefaultHttp3Headers();
++        headers.method(HttpMethod.CONNECT.asciiName());
++        headers.authority("trusted.example@attacker.example:443");
++
++        Http3Exception e = assertThrows(Http3Exception.class, () -> HttpConversionUtil.toFullHttpRequest(0, headers,
++                UnpooledByteBufAllocator.DEFAULT, true));
++        Http3TestUtils.assertException(Http3ErrorCode.H3_MESSAGE_ERROR, e);
++    }
++
++    @Test
++    public void toFullHttpRequestRejectsAuthorityUserinfoForNonHttpScheme() {
++        Http3Headers headers = new DefaultHttp3Headers();
++        headers.method(HttpMethod.GET.asciiName());
++        headers.scheme("ftp");
++        headers.path("/admin");
++        headers.authority("trusted.example@attacker.example");
++
++        Http3Exception e = assertThrows(Http3Exception.class, () -> HttpConversionUtil.toFullHttpRequest(0, headers,
++                UnpooledByteBufAllocator.DEFAULT, true));
++        Http3TestUtils.assertException(Http3ErrorCode.H3_MESSAGE_ERROR, e);
++    }
++
++    @Test
++    public void addHttp3ToHttpHeadersRejectsAuthorityUserinfo() {
++        Http3Headers headers = new DefaultHttp3Headers();
++        headers.scheme("foo");
++        headers.authority("trusted.example@attacker.example");
++
++        Http3Exception e = assertThrows(Http3Exception.class, () -> HttpConversionUtil.addHttp3ToHttpHeaders(0,
++                headers, new DefaultHttpHeaders(), HttpVersion.HTTP_1_1, false, true));
++        Http3TestUtils.assertException(Http3ErrorCode.H3_MESSAGE_ERROR, e);
+     }
+ 
+     @Test
+
+--- a/handler/src/main/java/io/netty/handler/ssl/ReferenceCountedOpenSslEngine.java
++++ b/handler/src/main/java/io/netty/handler/ssl/ReferenceCountedOpenSslEngine.java
+@@ -2022,8 +2022,19 @@
+             return NEED_WRAP;
+         }
+         // if SSL_do_handshake returns > 0 or sslError == SSL.SSL_ERROR_NAME it means the handshake was finished.
++        byte[] peerCertificate = SSL.getPeerCertificate(ssl);
++        if (!clientMode && clientAuth == ClientAuth.REQUIRE && isEmpty(peerCertificate)) {
++            // Defense in depth: a client certificate is not re-requested when a session is resumed (e.g. via a
++            // session ticket), so a session which was established without a client certificate under a more
++            // lenient ClientAuth configuration must never be allowed to satisfy ClientAuth.REQUIRE here, even if
++            // the native library would otherwise consider the (abbreviated) handshake successful.
++            // See https://github.com/netty/netty/security/advisories/GHSA-6xv6-9mgg-mfvc
++            shutdown();
++            throw new SSLHandshakeException(
++                    "client did not present a certificate, but is required to under ClientAuth.REQUIRE");
++        }
+         session.handshakeFinished(SSL.getSessionId(ssl), SSL.getCipherForSSL(ssl), SSL.getVersion(ssl),
+-                SSL.getPeerCertificate(ssl), SSL.getPeerCertChain(ssl),
++                peerCertificate, SSL.getPeerCertChain(ssl),
+                 SSL.getTime(ssl) * 1000L, parentContext.sessionTimeout() * 1000L);
+         selectApplicationProtocol();
+         return FINISHED;
+--- a/handler/src/main/java/io/netty/handler/ssl/ReferenceCountedOpenSslServerContext.java
++++ b/handler/src/main/java/io/netty/handler/ssl/ReferenceCountedOpenSslServerContext.java
+@@ -47,7 +47,7 @@
+ public final class ReferenceCountedOpenSslServerContext extends ReferenceCountedOpenSslContext {
+     private static final InternalLogger logger =
+             InternalLoggerFactory.getInstance(ReferenceCountedOpenSslServerContext.class);
+-    private static final byte[] ID = {'n', 'e', 't', 't', 'y'};
++
+     private final OpenSslServerSessionContext sessionContext;
+ 
+     ReferenceCountedOpenSslServerContext(
+@@ -107,6 +107,11 @@
+                                                          ResumptionController resumptionController,
+                                                          boolean fallbackToJdkSignatureProviders)
+             throws SSLException {
++        // The trust and key material can only be digested into the session_id_context if it was handed to us as
++        // plain certificates. Anything that is backed by a TrustManagerFactory / KeyManagerFactory we did not create
++        // ourselves is opaque to us, so we can not tell if two of them behave the same.
++        final boolean opaqueConfiguration = keyCertChain == null || keyManagerFactory != null ||
++                (trustCertCollection == null && trustManagerFactory != null);
+         OpenSslKeyMaterialProvider keyMaterialProvider = null;
+         try {
+             try {
+@@ -196,7 +201,19 @@
+             }
+ 
+             OpenSslServerSessionContext sessionContext = new OpenSslServerSessionContext(thiz, keyMaterialProvider);
+-            sessionContext.setSessionIdContext(ID);
++            // Derive the session_id_context from what distinguishes this context, so sessions can not be resumed
++            // across SslContext instances that differ in their ClientAuth mode or trust / key configuration, even if
++            // session-ticket keys or a session cache are shared between them.
++            if (!sessionContext.setSessionIdContext(deriveSessionIdContext(
++                    thiz.clientAuth, keyCertChain, trustCertCollection, opaqueConfiguration))) {
++                // Without a session_id_context we must not continue as resumption would not be scoped.
++                String msg = "failed to set session id context";
++                String lastError = SSL.getLastError();
++                if (lastError != null) {
++                    msg += ": " + lastError;
++                }
++                throw new SSLException(msg);
++            }
+             // Enable session caching by default
+             sessionContext.setSessionCacheEnabled(SERVER_ENABLE_SESSION_CACHE);
+             if (sessionCacheSize > 0) {
+--- a/handler/src/main/java/io/netty/handler/ssl/SslContext.java
++++ b/handler/src/main/java/io/netty/handler/ssl/SslContext.java
+@@ -30,6 +30,7 @@
+ import io.netty.util.concurrent.ImmediateExecutor;
+ import io.netty.util.internal.EmptyArrays;
+ import io.netty.util.internal.SystemPropertyUtil;
++import io.netty.util.internal.UnstableApi;
+ import io.netty.util.internal.logging.InternalLogger;
+ import io.netty.util.internal.logging.InternalLoggerFactory;
+ 
+@@ -37,6 +38,8 @@
+ import java.io.File;
+ import java.io.IOException;
+ import java.io.InputStream;
++import java.nio.ByteBuffer;
++import java.nio.charset.StandardCharsets;
+ import java.security.AlgorithmParameters;
+ import java.security.InvalidAlgorithmParameterException;
+ import java.security.InvalidKeyException;
+@@ -44,11 +47,13 @@
+ import java.security.KeyFactory;
+ import java.security.KeyStore;
+ import java.security.KeyStoreException;
++import java.security.MessageDigest;
+ import java.security.NoSuchAlgorithmException;
+ import java.security.PrivateKey;
+ import java.security.Provider;
+ import java.security.SecureRandom;
+ import java.security.UnrecoverableKeyException;
++import java.security.cert.CertificateEncodingException;
+ import java.security.cert.CertificateException;
+ import java.security.cert.CertificateFactory;
+ import java.security.cert.X509Certificate;
+@@ -113,6 +118,12 @@
+      * </ul>
+      */
+     protected static final String defaultEndpointVerificationAlgorithm;
++
++    // Used to derive the session_id_context of server contexts, see deriveSessionIdContext(...).
++    private static final SecureRandom SESSION_ID_CONTEXT_SALT_GENERATOR = new SecureRandom();
++    private static final String SESSION_ID_CONTEXT_DOMAIN_SEPARATOR = "netty-server-session-id-context-v1";
++    // Needs to be at most SSL_MAX_SID_CTX_LENGTH (32) bytes, which is exactly the size of a SHA-256 digest.
++    private static final int SESSION_ID_CONTEXT_SALT_LENGTH = 32;
+     static final String ALIAS = "key";
+ 
+     static final CertificateFactory X509_CERT_FACTORY;
+@@ -1443,5 +1454,75 @@
+ 
+     static char[] keyStorePassword(String keyPassword) {
+         return keyPassword == null ? EmptyArrays.EMPTY_CHARS : keyPassword.toCharArray();
++    }
++
++    /**
++     * Derives the {@code session_id_context} for a server context from the material that determines which clients
++     * it accepts: the {@link ClientAuth} mode, the certificate chain it presents and the certificates it trusts.
++     * <p>
++     * The {@code session_id_context} scopes session resumption: a session (and therefore its client-authentication
++     * state) can only be resumed by a context that uses the same {@code session_id_context}. It must hence differ
++     * between contexts which, when sharing a session cache or session-ticket keys, must not accept each others
++     * sessions (for example because they use a different {@link ClientAuth} mode or trust configuration), but it
++     * should be the same for contexts that are configured identically (for example on different nodes of a cluster
++     * that share session-ticket keys), so resumption keeps working between them.
++     * See <a href="https://www.openssl.org/docs/man1.1.1/man3/SSL_CTX_set_session_id_context.html">
++     * SSL_CTX_set_session_id_context</a> and
++     * <a href="https://github.com/netty/netty/security/advisories/GHSA-6xv6-9mgg-mfvc">GHSA-6xv6-9mgg-mfvc</a>.
++     *
++     * @param clientAuth         the {@link ClientAuth} mode of the context.
++     * @param keyCertChain       the certificate chain the context presents, or {@code null} if unknown.
++     * @param trustCertCollection the certificates the context trusts, or {@code null} if it uses the default.
++     * @param opaque             {@code true} if parts of the configuration (like a custom
++     *                           {@link TrustManagerFactory}) can not be digested. As we then can not tell if two
++     *                           contexts behave the same, a random salt is mixed in so the result is unique to the
++     *                           context.
++     * @return                   at most 32 bytes that are suitable to be used as {@code session_id_context}.
++     */
++    @UnstableApi
++    protected static byte[] deriveSessionIdContext(ClientAuth clientAuth, X509Certificate[] keyCertChain,
++                                                   X509Certificate[] trustCertCollection, boolean opaque) {
++        final MessageDigest digest;
++        try {
++            digest = MessageDigest.getInstance("SHA-256");
++        } catch (NoSuchAlgorithmException e) {
++            // Every Java implementation is required to support SHA-256.
++            throw new IllegalStateException(e);
++        }
++        updateDigest(digest, SESSION_ID_CONTEXT_DOMAIN_SEPARATOR.getBytes(StandardCharsets.US_ASCII));
++        updateDigest(digest, clientAuth.name().getBytes(StandardCharsets.US_ASCII));
++        boolean salted = opaque;
++        try {
++            updateDigest(digest, keyCertChain);
++            updateDigest(digest, trustCertCollection);
++        } catch (CertificateEncodingException e) {
++            salted = true;
++        }
++        if (salted) {
++            byte[] salt = new byte[SESSION_ID_CONTEXT_SALT_LENGTH];
++            SESSION_ID_CONTEXT_SALT_GENERATOR.nextBytes(salt);
++            updateDigest(digest, salt);
++        } else {
++            updateDigest(digest, EmptyArrays.EMPTY_BYTES);
++        }
++        return digest.digest();
++    }
++
++    private static void updateDigest(MessageDigest digest, X509Certificate[] certificates)
++            throws CertificateEncodingException {
++        if (certificates == null) {
++            digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(-1).array());
++            return;
++        }
++        digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(certificates.length).array());
++        for (X509Certificate certificate : certificates) {
++            updateDigest(digest, certificate.getEncoded());
++        }
++    }
++
++    // Every field is prefixed with its length so different inputs can never produce the same byte sequence.
++    private static void updateDigest(MessageDigest digest, byte[] bytes) {
++        digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
++        digest.update(bytes);
+     }
+ }
+--- /dev/null
++++ b/handler/src/test/java/io/netty/handler/ssl/SslContextSessionIdContextTest.java
+@@ -0,0 +1,120 @@
++/*
++ * Copyright 2026 The Netty Project
++ *
++ * The Netty Project licenses this file to you under the Apache License,
++ * version 2.0 (the "License"); you may not use this file except in compliance
++ * with the License. You may obtain a copy of the License at:
++ *
++ *   https://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
++ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
++ * License for the specific language governing permissions and limitations
++ * under the License.
++ */
++package io.netty.handler.ssl;
++
++import io.netty.handler.ssl.util.CachedSelfSignedCertificate;
++import io.netty.handler.ssl.util.SelfSignedCertificate;
++import org.junit.jupiter.api.AfterAll;
++import org.junit.jupiter.api.BeforeAll;
++import org.junit.jupiter.api.Test;
++
++import java.security.cert.CertificateException;
++import java.security.cert.X509Certificate;
++import java.util.Arrays;
++
++import static org.junit.jupiter.api.Assertions.assertArrayEquals;
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++
++// Tests for the session_id_context derivation.
++// See https://github.com/netty/netty/security/advisories/GHSA-6xv6-9mgg-mfvc
++public class SslContextSessionIdContextTest {
++
++    private static final SelfSignedCertificate SELF_SIGNED_CERT_B;
++
++    static {
++        try {
++            SELF_SIGNED_CERT_B = new SelfSignedCertificate();
++        } catch (CertificateException e) {
++            throw new ExceptionInInitializerError(e);
++        }
++    }
++
++    private static X509Certificate[] chainA;
++    private static X509Certificate[] chainB;
++
++    @BeforeAll
++    public static void setUp() throws Exception {
++        chainA = new X509Certificate[] { CachedSelfSignedCertificate.getCachedCertificate().cert() };
++        chainB = new X509Certificate[] { SELF_SIGNED_CERT_B.cert() };
++    }
++
++    @AfterAll
++    public static void tearDown() {
++        SELF_SIGNED_CERT_B.delete();
++    }
++
++    private static byte[] derive(ClientAuth clientAuth, X509Certificate[] keyCertChain,
++                                 X509Certificate[] trustCerts, boolean opaque) {
++        return SslContext.deriveSessionIdContext(
++                clientAuth, keyCertChain, trustCerts, opaque);
++    }
++
++    @Test
++    public void identicalConfigurationsDeriveTheSameId() {
++        byte[] id = derive(ClientAuth.REQUIRE, chainA, chainB, false);
++        // Needs to fit into SSL_MAX_SID_CTX_LENGTH.
++        assertEquals(32, id.length);
++        assertArrayEquals(id, derive(ClientAuth.REQUIRE, chainA.clone(), chainB.clone(), false));
++    }
++
++    @Test
++    public void differentClientAuthDerivesDifferentIds() {
++        byte[] none = derive(ClientAuth.NONE, chainA, null, false);
++        byte[] optional = derive(ClientAuth.OPTIONAL, chainA, null, false);
++        byte[] require = derive(ClientAuth.REQUIRE, chainA, null, false);
++        assertFalse(Arrays.equals(none, optional));
++        assertFalse(Arrays.equals(none, require));
++        assertFalse(Arrays.equals(optional, require));
++    }
++
++    @Test
++    public void differentServerCertificatesDeriveDifferentIds() {
++        assertFalse(Arrays.equals(
++                derive(ClientAuth.REQUIRE, chainA, chainA, false),
++                derive(ClientAuth.REQUIRE, chainB, chainA, false)));
++    }
++
++    @Test
++    public void differentTrustConfigurationsDeriveDifferentIds() {
++        byte[] trustA = derive(ClientAuth.REQUIRE, chainA, chainA, false);
++        byte[] trustB = derive(ClientAuth.REQUIRE, chainA, chainB, false);
++        byte[] trustDefault = derive(ClientAuth.REQUIRE, chainA, null, false);
++        assertFalse(Arrays.equals(trustA, trustB));
++        assertFalse(Arrays.equals(trustA, trustDefault));
++        assertFalse(Arrays.equals(trustB, trustDefault));
++    }
++
++    @Test
++    public void certificatesInDifferentFieldsDoNotCollide() {
++        // Swapping the key chain and the trust certs must not result in the same digest.
++        assertFalse(Arrays.equals(
++                derive(ClientAuth.REQUIRE, chainA, chainB, false),
++                derive(ClientAuth.REQUIRE, chainB, chainA, false)));
++    }
++
++    @Test
++    public void opaqueConfigurationsDeriveUniqueIds() {
++        // We can not tell if two contexts with a custom TrustManagerFactory behave the same, so they must never
++        // be treated as equivalent.
++        assertFalse(Arrays.equals(
++                derive(ClientAuth.REQUIRE, chainA, null, true),
++                derive(ClientAuth.REQUIRE, chainA, null, true)));
++        assertFalse(Arrays.equals(
++                derive(ClientAuth.REQUIRE, chainA, null, true),
++                derive(ClientAuth.REQUIRE, chainA, null, false)));
++    }
++}
+
+--- a/handler/src/main/java/io/netty/handler/ssl/PemReader.java
++++ b/handler/src/main/java/io/netty/handler/ssl/PemReader.java
+@@ -20,6 +20,8 @@ import io.netty.buffer.ByteBuf;
+ import io.netty.buffer.Unpooled;
+ import io.netty.handler.codec.base64.Base64;
+ import io.netty.util.CharsetUtil;
++import io.netty.util.internal.logging.InternalLogger;
++import io.netty.util.internal.logging.InternalLoggerFactory;
+ 
+ import java.io.ByteArrayOutputStream;
+ import java.io.File;
+@@ -38,11 +40,16 @@ import java.util.regex.Pattern;
+  * Reads a PEM file and converts it into a list of DERs so that they are imported into a {@link KeyStore} easily.
+  */
+ final class PemReader {
++    private static final InternalLogger logger = InternalLoggerFactory.getInstance(PemReader.class);
+ 
++    // The patterns capture the label so we can allowlist plain "CERTIFICATE" blocks only. Other labels such as
++    // OpenSSL's "TRUSTED CERTIFICATE" carry additional data (X509_CERT_AUX trust settings) that we can not honor, so
++    // these blocks are skipped instead of being silently turned into unrestricted trust anchors.
++    private static final String CERTIFICATE_LABEL = "CERTIFICATE";
+     private static final Pattern CERT_HEADER = Pattern.compile(
+-            "-+BEGIN\\s[^-\\r\\n]*CERTIFICATE[^-\\r\\n]*-+(?:\\s|\\r|\\n)+");
++            "-+BEGIN\\s([^-\\r\\n]*CERTIFICATE[^-\\r\\n]*)-+(?:\\s|\\r|\\n)+");
+     private static final Pattern CERT_FOOTER = Pattern.compile(
+-            "-+END\\s[^-\\r\\n]*CERTIFICATE[^-\\r\\n]*-+(?:\\s|\\r|\\n)*");
++            "-+END\\s([^-\\r\\n]*CERTIFICATE[^-\\r\\n]*)-+(?:\\s|\\r|\\n)*");
+     private static final Pattern KEY_HEADER = Pattern.compile(
+             "-+BEGIN\\s[^-\\r\\n]*PRIVATE\\s+KEY[^-\\r\\n]*-+(?:\\s|\\r|\\n)+");
+     private static final Pattern KEY_FOOTER = Pattern.compile(
+@@ -67,13 +74,14 @@ final class PemReader {
+ 
+         List<ByteBuf> certs = new ArrayList<ByteBuf>();
+         Matcher m = CERT_HEADER.matcher(content);
++        List<String> skippedLabels = new ArrayList<String>();
+         int start = 0;
+         try {
+             for (;;) {
+                 if (!m.find(start)) {
+                     break;
+                 }
+-
++                String headerLabel = m.group(1).trim();
+                 // Here and below it's necessary to save the position as it is reset
+                 // after calling usePattern() on Android due to a bug.
+                 //
+@@ -92,8 +100,13 @@ final class PemReader {
+                         // Certificate is incomplete.
+                         break;
+                     }
+-                    ByteBuf der = Base64.decode(base64);
+-                    certs.add(der);
++                    String footerLabel = m.group(1).trim();
++                    if (CERTIFICATE_LABEL.equals(headerLabel) && CERTIFICATE_LABEL.equals(footerLabel)) {
++                        ByteBuf der = Base64.decode(base64);
++                        certs.add(der);
++                    } else {
++                        skippedLabels.add(CERTIFICATE_LABEL.equals(headerLabel) ? footerLabel : headerLabel);
++                    }
+                 } finally {
+                     base64.release();
+                 }
+@@ -108,7 +121,17 @@ final class PemReader {
+             throw e;
+         }
+ 
++        if (!skippedLabels.isEmpty()) {
++            logger.warn("Skipped {} PEM block(s) with unsupported label(s) {}. Only 'BEGIN CERTIFICATE' blocks are " +
++                    "supported as OpenSSL trust settings (e.g. 'TRUSTED CERTIFICATE') can not be honored.",
++                    skippedLabels.size(), skippedLabels);
++        }
++
+         if (certs.isEmpty()) {
++            if (!skippedLabels.isEmpty()) {
++                throw new CertificateException("found no certificates in input stream (skipped PEM block(s) with " +
++                        "unsupported label(s) " + skippedLabels + ")");
++            }
+             throw new CertificateException("found no certificates in input stream");
+         }
+ 
+--- a/handler/src/main/java/io/netty/handler/ssl/SslContext.java
++++ b/handler/src/main/java/io/netty/handler/ssl/SslContext.java
+@@ -1364,6 +1364,11 @@ public abstract class SslContext {
+             for (int i = 0; i < certs.length; i++) {
+                 try (InputStream is = new ByteBufInputStream(certs[i], false)) {
+                     x509Certs[i] = (X509Certificate) cf.generateCertificate(is);
++                    if (certs[i].isReadable()) {
++                        // Each PEM block must contain exactly one certificate. Trailing data could for example be
++                        // OpenSSL trust settings (X509_CERT_AUX) that we would otherwise silently ignore.
++                        throw new CertificateException("Unexpected data after the certificate in PEM block");
++                    }
+                 } catch (IOException e) {
+                     // This is not expected to happen, but re-throw in case it does.
+                     throw new RuntimeException(e);
+--- a/handler/src/main/java/io/netty/handler/ssl/SslContextBuilder.java
++++ b/handler/src/main/java/io/netty/handler/ssl/SslContextBuilder.java
+@@ -275,6 +275,8 @@ public final class SslContextBuilder {
+     /**
+      * Trusted certificates for verifying the remote endpoint's certificate. The file should
+      * contain an X.509 certificate collection in PEM format. {@code null} uses the system default.
++     * Only {@code BEGIN CERTIFICATE} PEM blocks are used; others (such as OpenSSL {@code TRUSTED CERTIFICATE}
++     * blocks, whose trust settings are not supported) are ignored.
+      */
+     public SslContextBuilder trustManager(File trustCertCollectionFile) {
+         try {
+@@ -288,6 +290,8 @@ public final class SslContextBuilder {
+     /**
+      * Trusted certificates for verifying the remote endpoint's certificate. The input stream should
+      * contain an X.509 certificate collection in PEM format. {@code null} uses the system default.
++     * Only {@code BEGIN CERTIFICATE} PEM blocks are used; others (such as OpenSSL {@code TRUSTED CERTIFICATE}
++     * blocks, whose trust settings are not supported) are ignored.
+      * <p>
+      * The caller is responsible for calling {@link InputStream#close()} after {@link #build()} has been called.
+      */
+--- a/handler/src/test/java/io/netty/handler/ssl/PemReaderTest.java
++++ b/handler/src/test/java/io/netty/handler/ssl/PemReaderTest.java
+@@ -20,10 +20,85 @@ import io.netty.util.CharsetUtil;
+ import org.junit.jupiter.api.Test;
+ 
+ import java.io.ByteArrayInputStream;
++import java.security.cert.CertificateException;
++import java.security.cert.X509Certificate;
+ 
+ import static org.assertj.core.api.Assertions.assertThat;
++import static org.assertj.core.api.Assertions.assertThatThrownBy;
+ 
+ class PemReaderTest {
++    private static final String CA_BODY =
++            "MIIBhTCCASugAwIBAgIUNaUTTs2faenxSK/7nGAbTHrZnUYwCgYIKoZIzj0EAwIw\n" +
++            "GDEWMBQGA1UEAwwNTmV0dHkgVGVzdCBDQTAeFw0yNjExMjYwODQwNTNaFw0zNjEx\n" +
++            "MjMwODQwNTNaMBgxFjAUBgNVBAMMDU5ldHR5IFRlc3QgQ0EwWTATBgcqhkjOPQIB\n" +
++            "BggqhkjOPQMBBwNCAAS0q16jzOr+wS2iRS1QAbzlsEmpszFsdXK5mjKCwmo6Nk1J\n" +
++            "DJCI0S2EJbnshX2u+X6wbqXcHLK7RlcBXufNzFpKo1MwUTAdBgNVHQ4EFgQUfdSz\n" +
++            "NHQD4xOt1vHbpiRDaLnMKcowHwYDVR0jBBgwFoAUfdSzNHQD4xOt1vHbpiRDaLnM\n" +
++            "KcowDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiBKRhCMlA9XeyO5\n" +
++            "IMQv7ORllIxnIRjyBWI45Zn1tlC9vQIhANcMTCEx4DB07nIBHpTLLmonEG/ZFj9F\n";
++
++    private static final String CA =
++            "-----BEGIN CERTIFICATE-----\n" +
++            CA_BODY +
++            "vYlnvQ4fLsoV\n" +
++            "-----END CERTIFICATE-----\n";
++
++    // Generated with: openssl x509 -in ca.pem -trustout -addreject serverAuth
++    // The DER encoded certificate is followed by an X509_CERT_AUX structure that rejects serverAuth.
++    private static final String TRUSTED_CA_REJECT_SERVER_AUTH =
++            "-----BEGIN TRUSTED CERTIFICATE-----\n" +
++            CA_BODY +
++            "vYlnvQ4fLsoVMAygCgYIKwYBBQUHAwE=\n" +
++            "-----END TRUSTED CERTIFICATE-----\n";
++
++    // Same content as above but with a "CERTIFICATE" label, so the trust settings show up as trailing data.
++    private static final String CA_WITH_TRAILING_DATA =
++            "-----BEGIN CERTIFICATE-----\n" +
++            CA_BODY +
++            "vYlnvQ4fLsoVMAygCgYIKwYBBQUHAwE=\n" +
++            "-----END CERTIFICATE-----\n";
++
++    private static ByteArrayInputStream in(String pem) {
++        return new ByteArrayInputStream(pem.getBytes(CharsetUtil.US_ASCII));
++    }
++
++    @Test
++    public void trustedCertificateBlocksAreSkipped() throws Exception {
++        ByteBuf[] bufs = PemReader.readCertificates(in(TRUSTED_CA_REJECT_SERVER_AUTH + CA));
++        try {
++            assertThat(bufs.length).isEqualTo(1);
++        } finally {
++            for (ByteBuf buf : bufs) {
++                buf.release();
++            }
++        }
++
++        X509Certificate[] certs = SslContext.toX509Certificates(in(CA + TRUSTED_CA_REJECT_SERVER_AUTH));
++        assertThat(certs).hasSize(1);
++        assertThat(certs[0].getSubjectX500Principal().getName()).isEqualTo("CN=Netty Test CA");
++    }
++
++    @Test
++    public void onlyTrustedCertificateBlocksMustFail() {
++        assertThatThrownBy(() -> PemReader.readCertificates(in(TRUSTED_CA_REJECT_SERVER_AUTH)))
++                .isInstanceOf(CertificateException.class)
++                .hasMessageContaining("found no certificates")
++                .hasMessageContaining("TRUSTED CERTIFICATE");
++        assertThatThrownBy(() -> SslContextBuilder.forClient().trustManager(in(TRUSTED_CA_REJECT_SERVER_AUTH)))
++                .isInstanceOf(IllegalArgumentException.class)
++                .hasCauseInstanceOf(CertificateException.class);
++    }
++
++    @Test
++    public void trailingDataAfterCertificateMustFail() {
++        assertThatThrownBy(() -> SslContext.toX509Certificates(in(CA_WITH_TRAILING_DATA)))
++                .isInstanceOf(CertificateException.class)
++                .hasMessageContaining("Unexpected data");
++        assertThatThrownBy(() -> SslContext.toX509Certificates(in(CA + CA_WITH_TRAILING_DATA)))
++                .isInstanceOf(CertificateException.class)
++                .hasMessageContaining("Unexpected data");
++    }
++
+     @Test
+     public void mustBeAbleToReadMultipleCertificates() throws Exception {
+         byte[] certs = ("-----BEGIN CERTIFICATE-----\n" +
+
+--- a/transport-classes-kqueue/src/main/java/io/netty/channel/kqueue/KQueueServerSocketChannel.java
++++ b/transport-classes-kqueue/src/main/java/io/netty/channel/kqueue/KQueueServerSocketChannel.java
+@@ -18,6 +18,7 @@
+ import io.netty.channel.Channel;
+ import io.netty.channel.socket.ServerSocketChannel;
+ 
++import java.io.IOException;
+ import java.net.InetSocketAddress;
+ import java.net.SocketAddress;
+ 
+@@ -75,6 +76,21 @@
+ 
+     @Override
+     protected Channel newChildChannel(int fd, byte[] address, int offset, int len) throws Exception {
+-        return new KQueueSocketChannel(this, new BsdSocket(fd), address(address, offset, len));
++        BsdSocket accepted = new BsdSocket(fd);
++        boolean success = false;
++        try {
++            Channel channel = new KQueueSocketChannel(this, accepted, address(address, offset, len));
++            success = true;
++            return channel;
++        } finally {
++            if (!success) {
++                // Nothing owns the accepted fd yet, so close it to not leak it.
++                try {
++                    accepted.close();
++                } catch (IOException ignore) {
++                    // Ignore.
++                }
++            }
++        }
+     }
+ }
+--- a/transport-classes-kqueue/src/main/java/io/netty/channel/kqueue/KQueueSocketChannelConfig.java
++++ b/transport-classes-kqueue/src/main/java/io/netty/channel/kqueue/KQueueSocketChannelConfig.java
+@@ -44,8 +44,15 @@
+ 
+     KQueueSocketChannelConfig(KQueueSocketChannel channel) {
+         super(channel);
++        // Enable TCP_NODELAY by default if possible. This is only a default, so it must not fail the construction of
++        // the channel: setsockopt(...) can fail on a socket whose connection was already reset by the peer (for
++        // example with EINVAL on BSD / macOS). In that case the channel will notice the reset on its first read.
+         if (PlatformDependent.canEnableTcpNoDelayByDefault()) {
+-            setTcpNoDelay(true);
++            try {
++                setTcpNoDelay(true);
++            } catch (Exception ignore) {
++                // Ignore.
++            }
+         }
+         calculateMaxBytesPerGatheringWrite();
+     }
+--- /dev/null
++++ b/transport-native-kqueue/src/test/java/io/netty/channel/kqueue/KQueueServerSocketResetBeforeAcceptTest.java
+@@ -0,0 +1,119 @@
++/*
++ * Copyright 2026 The Netty Project
++ *
++ * The Netty Project licenses this file to you under the Apache License,
++ * version 2.0 (the "License"); you may not use this file except in compliance
++ * with the License. You may obtain a copy of the License at:
++ *
++ *   https://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
++ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
++ * License for the specific language governing permissions and limitations
++ * under the License.
++ */
++package io.netty.channel.kqueue;
++
++import io.netty.bootstrap.ServerBootstrap;
++import io.netty.channel.Channel;
++import io.netty.channel.ChannelHandlerContext;
++import io.netty.channel.ChannelInboundHandlerAdapter;
++import io.netty.channel.ChannelInitializer;
++import io.netty.channel.EventLoopGroup;
++import io.netty.channel.MultiThreadIoEventLoopGroup;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.Timeout;
++
++import java.io.IOException;
++import java.net.InetAddress;
++import java.net.InetSocketAddress;
++import java.net.Socket;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicInteger;
++
++import static org.assertj.core.api.Assertions.assertThat;
++
++/**
++ * A connection that is reset by the peer before it is accepted must not surface as an exception on the server
++ * channel (which makes {@code ServerBootstrapAcceptor} stop accepting for a second) and must not leak the fd.
++ */
++public class KQueueServerSocketResetBeforeAcceptTest {
++
++    @Test
++    @Timeout(30)
++    public void resetBeforeAcceptDoesNotFailServerChannel() throws Exception {
++        final int resets = 10;
++        EventLoopGroup group = new MultiThreadIoEventLoopGroup(1, KQueueIoHandler.newFactory());
++        try {
++            final AtomicInteger serverExceptions = new AtomicInteger();
++            final CountDownLatch childrenClosed = new CountDownLatch(resets);
++            final CountDownLatch echoed = new CountDownLatch(1);
++            Channel server = new ServerBootstrap()
++                    .group(group)
++                    .channel(KQueueServerSocketChannel.class)
++                    // Added before ServerBootstrapAcceptor: observes the exception and forwards it.
++                    .handler(new ChannelInboundHandlerAdapter() {
++                        @Override
++                        public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
++                            serverExceptions.incrementAndGet();
++                            ctx.fireExceptionCaught(cause);
++                        }
++                    })
++                    .childHandler(new ChannelInitializer<Channel>() {
++                        @Override
++                        protected void initChannel(Channel ch) {
++                            ch.pipeline().addLast(new ChannelInboundHandlerAdapter() {
++                                @Override
++                                public void channelRead(ChannelHandlerContext ctx, Object msg) {
++                                    echoed.countDown();
++                                    ctx.close();
++                                }
++
++                                @Override
++                                public void channelInactive(ChannelHandlerContext ctx) {
++                                    childrenClosed.countDown();
++                                }
++                            });
++                        }
++                    })
++                    .bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0)).sync().channel();
++            int port = ((InetSocketAddress) server.localAddress()).getPort();
++
++            // Block the event loop so that all the connections are reset before the server gets to accept them.
++            final CountDownLatch release = new CountDownLatch(1);
++            server.eventLoop().execute(() -> {
++                try {
++                    release.await();
++                } catch (InterruptedException ignore) {
++                    Thread.currentThread().interrupt();
++                }
++            });
++            for (int i = 0; i < resets; i++) {
++                try (Socket s = new Socket()) {
++                    s.setSoLinger(true, 0); // close() sends an RST
++                    s.connect(new InetSocketAddress(InetAddress.getLoopbackAddress(), port));
++                }
++            }
++            release.countDown();
++
++            // Every reset connection must end up as a child channel that is closed after noticing the reset.
++            assertThat(childrenClosed.await(20, TimeUnit.SECONDS)).isTrue();
++            assertThat(serverExceptions.get()).isZero();
++
++            // And a well behaved client is served without having to wait for accepting to be re-enabled.
++            try (Socket s = new Socket()) {
++                s.connect(new InetSocketAddress(InetAddress.getLoopbackAddress(), port));
++                s.getOutputStream().write(1);
++                s.getOutputStream().flush();
++                assertThat(echoed.await(500, TimeUnit.MILLISECONDS)).isTrue();
++            } catch (IOException e) {
++                throw new AssertionError(e);
++            }
++            server.close().sync();
++        } finally {
++            group.shutdownGracefully();
++        }
++    }
++}
+--- a/transport-native-unix-common/src/main/c/netty_unix_socket.c
++++ b/transport-native-unix-common/src/main/c/netty_unix_socket.c
+@@ -671,6 +671,9 @@
+     socklen_t address_len = sizeof(addr);
+ 
+     for (;;) {
++        // Reset the length on every attempt, so a retried accept always sees the full size of the buffer.
++        address_len = sizeof(addr);
++
+ #ifdef SOCK_NONBLOCK
+         if (accept4) {
+             socketFd = accept4(fd, (struct sockaddr*) &addr, &address_len, SOCK_NONBLOCK | SOCK_CLOEXEC);
+@@ -684,7 +687,8 @@
+         if (socketFd != -1) {
+             break;
+         }
+-        if ((err = errno) != EINTR) {
++        err = errno;
++        if (err != EINTR && err != ECONNABORTED) {
+             return -err;
+         }
+     }
