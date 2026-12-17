@@ -6,6 +6,7 @@ unknown
 ## Affected CVEs:
 - GHSA-6v7p-g79w-8964
 - CVE-2026-114613
+- GHSA-j8c6-9vc5-hj6x
 
 ## How to Apply:
 1. Clone or download the source code for msgpack
