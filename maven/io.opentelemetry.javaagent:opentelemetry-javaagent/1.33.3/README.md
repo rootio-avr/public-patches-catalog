@@ -13,6 +13,7 @@ unknown
 - CVE-2026-89407
 - CVE-2026-89425
 - CVE-2026-68494
+- CVE-2026-54712
 
 ## How to Apply:
 1. Clone or download the source code for io.opentelemetry.javaagent:opentelemetry-javaagent
