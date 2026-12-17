@@ -5,6 +5,7 @@ unknown
 
 ## Affected CVEs:
 - AIKIDO-2026-199088
+- GHSA-cxcq-r753-xf25
 
 ## How to Apply:
 1. Clone or download the source code for biopython
