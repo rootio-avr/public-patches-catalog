@@ -9,6 +9,7 @@ unknown
 - AIKIDO-2026-123291
 - CVE-2026-135898
 - CVE-2026-135146
+- CVE-2026-149921
 
 ## How to Apply:
 1. Clone or download the source code for pymongo
