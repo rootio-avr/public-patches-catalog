@@ -5,6 +5,7 @@ unknown
 
 ## Affected CVEs:
 - CVE-2026-73566
+- CVE-2026-140118
 - CVE-2026-140236
 - CVE-2026-140230
 - CVE-2026-140242
@@ -21,6 +22,7 @@ unknown
 - CVE-2026-140244
 - CVE-2026-140240
 - CVE-2026-140229
+- CVE-2026-140119
 
 ## How to Apply:
 1. Clone or download the source code for tar
