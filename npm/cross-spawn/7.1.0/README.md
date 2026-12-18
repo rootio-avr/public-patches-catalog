@@ -5,6 +5,7 @@ unknown
 
 ## Affected CVEs:
 - CVE-2026-137197
+- CVE-2026-137198
 - AIKIDO-2026-734644
 
 ## How to Apply:
