@@ -1,0 +1,1766 @@
+--- a/src/connection_string.ts
++++ b/src/connection_string.ts
+@@ -24,19 +24,46 @@
+ import { ServerMonitoringMode } from './sdam/monitor';
+ import type { TagSet } from './sdam/server_description';
+ import {
+-  checkParentDomainMatch,
+   DEFAULT_PK_FACTORY,
++  dnsNameToASCII,
+   emitWarning,
+   HostAddress,
+   isRecord,
++  normalizeDnsName,
+   parseInteger,
+   setDifference,
+-  squashError
++  squashError,
++  verifySrvHost
+ } from './utils';
+ import { type W, WriteConcern } from './write_concern';
+ 
+ const VALID_TXT_RECORDS = ['authSource', 'replicaSet', 'loadBalanced'];
+ 
++/** Options that only apply to SRV resolution, and so are invalid with a non-SRV connection string */
++const SRV_ONLY_OPTIONS = [
++  'srvMaxHosts',
++  'srvServiceName',
++  'srvAllowedHostsSuffix',
++  'srvHostValidator'
++] as const;
++
++/** Single labels that srvAllowedHostsSuffix may be, as they are reserved for private or special use */
++const VALID_SINGLE_LABEL_SUFFIXES = new Set([
++  // RFC 6761 special use names
++  'test',
++  'localhost',
++  'invalid',
++  'example',
++  // RFC 6762 multicast DNS
++  'local',
++  // Reserved by ICANN for private use
++  'internal',
++  // Not officially reserved by ICANN, but commonly used privately
++  'corp',
++  'home',
++  'mail'
++]);
++
+ const LB_SINGLE_HOST_ERROR = 'loadBalanced option only supported with a single host in the URI';
+ const LB_REPLICA_SET_ERROR = 'loadBalanced option not supported with a replicaSet option';
+ const LB_DIRECT_CONNECTION_ERROR =
+@@ -73,6 +100,9 @@
+  *
+  * @param uri - The connection string to parse
+  * @param options - Optional user provided connection string options
++ * @throws MongoAPIError if the SRV lookup returns no hosts, or a returned host fails verification
++ * @throws MongoParseError if the TXT record is invalid, or conflicts with the provided options
++ * @throws Error the error from the DNS lookup, if it fails
+  */
+ export async function resolveSRVRecord(options: MongoOptions): Promise<HostAddress[]> {
+   if (typeof options.srvHost !== 'string') {
+@@ -94,12 +124,12 @@
+     throw new MongoAPIError('No addresses found at host');
+   }
+ 
+-  for (const { name } of addresses) {
+-    checkParentDomainMatch(name, lookupAddress);
+-  }
++  const hostAddresses = addresses.map(({ name, port }) => {
++    const host = normalizeDnsName(name);
++    verifySrvHost(host, lookupAddress, options);
++    return HostAddress.fromString(`${host}:${port ?? 27017}`);
++  });
+ 
+-  const hostAddresses = addresses.map(r => HostAddress.fromString(`${r.name}:${r.port ?? 27017}`));
+-
+   validateLoadBalancedOptions(hostAddresses, options, true);
+ 
+   // Use the result of resolving the TXT record and add options from there if they exist.
+@@ -315,6 +345,12 @@
+     );
+   }
+ 
++  if (urlOptions.has('srvHostValidator')) {
++    throw new MongoParseError(
++      'URI cannot contain `srvHostValidator`, it can only be passed to the client'
++    );
++  }
++
+   const uriMechanismProperties = urlOptions.get('authMechanismProperties');
+   if (uriMechanismProperties) {
+     for (const property of uriMechanismProperties) {
+@@ -477,6 +513,10 @@
+       throw new MongoParseError('Cannot use srvMaxHosts option with replicaSet');
+     }
+ 
++    if (mongoOptions.srvAllowedHostsSuffix != null && mongoOptions.srvHostValidator != null) {
++      throw new MongoParseError('Cannot use srvAllowedHostsSuffix together with srvHostValidator');
++    }
++
+     // SRV turns on TLS by default, but users can override and turn it off
+     const noUserSpecifiedTLS = !objectOptions.has('tls') && !urlOptions.has('tls');
+     const noUserSpecifiedSSL = !objectOptions.has('ssl') && !urlOptions.has('ssl');
+@@ -484,15 +524,13 @@
+       mongoOptions.tls = true;
+     }
+   } else {
+-    const userSpecifiedSrvOptions =
+-      urlOptions.has('srvMaxHosts') ||
+-      objectOptions.has('srvMaxHosts') ||
+-      urlOptions.has('srvServiceName') ||
+-      objectOptions.has('srvServiceName');
++    const userSpecifiedSrvOptions = SRV_ONLY_OPTIONS.filter(
++      option => urlOptions.has(option) || objectOptions.has(option)
++    );
+ 
+-    if (userSpecifiedSrvOptions) {
++    if (userSpecifiedSrvOptions.length > 0) {
+       throw new MongoParseError(
+-        'Cannot use srvMaxHosts or srvServiceName with a non-srv connection string'
++        `Cannot use ${userSpecifiedSrvOptions.join(', ')} with a non-srv connection string`
+       );
+     }
+   }
+@@ -584,6 +622,43 @@
+   return;
+ }
+ 
++/**
++ * Validates and normalizes an `srvAllowedHostsSuffix` value, following the steps in the Initial DNS
++ * Seedlist Discovery specification.
++ *
++ * @returns the suffix in lowercase A-label (Punycode) form, beginning with `.`
++ * @throws MongoParseError if the value is not a valid suffix
++ */
++function normalizeSrvAllowedHostsSuffix(value: string): string {
++  // 1. Strip leading and trailing dots
++  const stripped = value.replace(/^\.+|\.+$/g, '');
++  if (stripped === '') {
++    throw new MongoParseError('srvAllowedHostsSuffix must contain at least one domain label');
++  }
++
++  // 2 and 3. Convert to lowercase A-label form, using the WHATWG URL Standard's domain parser, the
++  // same conversion applied to the host names returned by the SRV lookup
++  const suffix = dnsNameToASCII(stripped);
++  if (suffix == null) {
++    throw new MongoParseError(`srvAllowedHostsSuffix "${value}" is not a valid domain name`);
++  }
++
++  // 4. Require at least two labels, unless the value is a reserved single label
++  if (!suffix.includes('.') && !VALID_SINGLE_LABEL_SUFFIXES.has(suffix)) {
++    throw new MongoParseError(
++      `srvAllowedHostsSuffix "${value}" must contain at least two domain labels, or be one of: ${[
++        ...VALID_SINGLE_LABEL_SUFFIXES
++      ].join(', ')}`
++    );
++  }
++
++  // 5. Rejecting public suffixes via the Public Suffix List is a SHOULD that is intentionally not
++  // implemented by the Node Driver. Skipping.
++
++  // 6. Prepend a dot so the suffix only matches whole labels
++  return `.${suffix}`;
++}
++
+ function setOption(
+   mongoOptions: any,
+   key: string,
+@@ -1108,6 +1183,37 @@
+     // TODO(NODE-6491): deprecated: 'Please use timeoutMS instead',
+     default: 0,
+     type: 'uint'
++  },
++  srvAllowedHostsSuffix: {
++    transform({ values: [value] }): string {
++      if (typeof value !== 'string') {
++        throw new MongoParseError('srvAllowedHostsSuffix must be a string');
++      }
++      return normalizeSrvAllowedHostsSuffix(value);
++    }
++  },
++  srvHostValidator: {
++    transform({ values: [value] }): (host: string) => boolean {
++      if (typeof value !== 'function') {
++        throw new MongoParseError('srvHostValidator must be a function');
++      }
++      // Wrap the validator so that every caller gets a boolean or a MongoAPIError
++      return (host: string): boolean => {
++        let isValid: unknown;
++        try {
++          isValid = value(host);
++        } catch (error) {
++          throw new MongoAPIError('srvHostValidator threw an error', { cause: error });
++        }
++        // A Promise (e.g. from an async validator) is truthy, so accepting it would silently allow every host
++        if (typeof isValid !== 'boolean') {
++          throw new MongoAPIError(
++            `srvHostValidator must return a boolean, received ${typeof isValid}`
++          );
++        }
++        return isValid;
++      };
++    }
+   },
+   srvMaxHosts: {
+     type: 'uint',
+--- a/src/mongo_client.ts
++++ b/src/mongo_client.ts
+@@ -183,6 +183,46 @@
+    * Querying this DNS URI is expected to respond with SRV records
+    */
+   srvServiceName?: string;
++  /**
++   * A host name suffix that every host returned by the SRV lookup must end with. It replaces the
++   * default verification, which requires returned hosts to share the parent domain of the SRV host
++   * name (the SRV host name without its leftmost label). Only valid with a `mongodb+srv` connection
++   * string, and cannot be combined with `srvHostValidator`.
++   *
++   * For example, with `mongodb+srv://cluster.mongodb.mydomain.net`, the default verification
++   * rejects `host1.us-east-1.mydomain.net`, while `srvAllowedHostsSuffix: '.mydomain.net'` accepts
++   * it. A leading `.` is optional. Internationalized domain names may be given in Unicode or in
++   * A-label (`xn--`) form: the value is converted to lowercase A-label form, and a value that cannot
++   * be converted is an error. The value must contain at least two labels, unless it is one of the
++   * names reserved for private or special use: `test`, `localhost`, `invalid`, `example`, `local`,
++   * `internal`, `corp`, `home`, or `mail`.
++   *
++   * **WARNING: Modifying the default SRV domain name validation can create vulnerabilities.**
++   * SRV host verification prevents a spoofed DNS response from directing the driver to arbitrary
++   * hosts, and this option widens the set of hosts such a response can direct it to. Configure the
++   * narrowest suffix that covers your deployment: for a seed of
++   * `cluster.test.internal.example.com`, prefer `.internal.example.com` over `.example.com`.
++   */
++  srvAllowedHostsSuffix?: string;
++  /**
++   * A synchronous function that decides whether a host returned by the SRV lookup may be used. It
++   * receives the host name, normalized to lowercase A-label (Punycode) form without a trailing `.`,
++   * and must return `true` to accept the host or `false` to reject it. Its return value replaces the
++   * default verification entirely: the driver applies no other checks to the host. Only valid with a
++   * `mongodb+srv` connection string, cannot be combined with `srvAllowedHostsSuffix`, and cannot be
++   * set in the connection string.
++   *
++   * The function runs synchronously during SRV resolution and SRV polling, so it must not block.
++   *
++   * If the function throws during the initial SRV lookup, `connect()` rejects with a
++   * `MongoAPIError` whose `cause` is the thrown error. During SRV polling, the host is rejected
++   * instead and no error is raised.
++   *
++   * **WARNING: Modifying the default SRV domain name validation can create vulnerabilities.**
++   * SRV host verification prevents a spoofed DNS response from directing the driver to arbitrary
++   * hosts, and a validator that accepts too broadly removes that protection.
++   */
++  srvHostValidator?: (host: string) => boolean;
+   /** The maximum number of connections in the connection pool. */
+   maxPoolSize?: number;
+   /** The minimum number of connections in the connection pool. */
+@@ -1092,6 +1132,8 @@
+   appName?: string;
+   hosts: HostAddress[];
+   srvHost?: string;
++  srvAllowedHostsSuffix?: string;
++  srvHostValidator?: (host: string) => boolean;
+   credentials?: MongoCredentials;
+   readPreference: ReadPreference;
+   readConcern: ReadConcern;
+--- a/src/sdam/srv_polling.ts
++++ b/src/sdam/srv_polling.ts
+@@ -3,7 +3,7 @@
+ 
+ import { MongoRuntimeError } from '../error';
+ import { TypedEventEmitter } from '../mongo_types';
+-import { checkParentDomainMatch, HostAddress, noop, squashError } from '../utils';
++import { HostAddress, noop, normalizeDnsName, squashError, verifySrvHost } from '../utils';
+ 
+ /**
+  * @internal
+@@ -25,6 +25,8 @@
+   srvServiceName: string;
+   srvMaxHosts: number;
+   srvHost: string;
++  srvAllowedHostsSuffix?: string;
++  srvHostValidator?: (host: string) => boolean;
+   heartbeatFrequencyMS: number;
+ }
+ 
+@@ -42,6 +44,8 @@
+   generation: number;
+   srvMaxHosts: number;
+   srvServiceName: string;
++  srvAllowedHostsSuffix?: string;
++  srvHostValidator?: (host: string) => boolean;
+   _timeout?: NodeJS.Timeout;
+ 
+   /** @event */
+@@ -58,6 +62,8 @@
+     this.srvHost = options.srvHost;
+     this.srvMaxHosts = options.srvMaxHosts ?? 0;
+     this.srvServiceName = options.srvServiceName ?? 'mongodb';
++    this.srvAllowedHostsSuffix = options.srvAllowedHostsSuffix;
++    this.srvHostValidator = options.srvHostValidator;
+     this.rescanSrvIntervalMS = 60000;
+     this.heartbeatFrequencyMS = options.heartbeatFrequencyMS ?? 10000;
+ 
+@@ -129,9 +135,12 @@
+     const finalAddresses: dns.SrvRecord[] = [];
+     for (const record of srvRecords) {
+       try {
+-        checkParentDomainMatch(record.name, this.srvHost);
+-        finalAddresses.push(record);
++        const name = normalizeDnsName(record.name);
++        // A validator that throws is treated as rejecting the host, so polling continues
++        verifySrvHost(name, this.srvHost, this);
++        finalAddresses.push({ ...record, name });
+       } catch (error) {
++        // TODO(NODE-4994): log the rejected host name, as the polling spec recommends
+         squashError(error);
+       }
+     }
+--- a/src/sdam/topology.ts
++++ b/src/sdam/topology.ts
+@@ -152,6 +152,8 @@
+   /** The name of the replica set to connect to */
+   replicaSet?: string;
+   srvHost?: string;
++  srvAllowedHostsSuffix?: string;
++  srvHostValidator?: (host: string) => boolean;
+   srvPoller?: SrvPoller;
+   /** Indicates that a client should directly connect to a node without attempting to discover its topology type */
+   directConnection: boolean;
+@@ -334,7 +336,9 @@
+           heartbeatFrequencyMS: this.s.heartbeatFrequencyMS,
+           srvHost: options.srvHost,
+           srvMaxHosts: options.srvMaxHosts,
+-          srvServiceName: options.srvServiceName
++          srvServiceName: options.srvServiceName,
++          srvAllowedHostsSuffix: options.srvAllowedHostsSuffix,
++          srvHostValidator: options.srvHostValidator
+         });
+ 
+       this.on(Topology.TOPOLOGY_DESCRIPTION_CHANGED, this.s.detectShardedTopology);
+--- a/src/utils.ts
++++ b/src/utils.ts
+@@ -4,6 +4,7 @@
+ import * as http from 'http';
+ import * as process from 'process';
+ import { clearTimeout, setTimeout } from 'timers';
++import { domainToASCII } from 'url';
+ 
+ import {
+   ByteUtils,
+@@ -29,7 +30,7 @@
+   MongoParseError,
+   MongoRuntimeError
+ } from './error';
+-import type { MongoClient } from './mongo_client';
++import type { MongoClient, MongoOptions } from './mongo_client';
+ import { type Abortable } from './mongo_types';
+ import type { CommandOperationOptions, OperationParent } from './operations/command';
+ import type { Hint, OperationOptions } from './operations/operation';
+@@ -1151,14 +1152,12 @@
+  * If a DNS server were to become compromised SRV records would still need to
+  * advertise addresses that are under the same domain as the srvHost.
+  *
+- * @param address - The address to check against a domain
++ * @param address - The address to check against a domain, already normalized with {@link normalizeDnsName}
+  * @param srvHost - The domain to check the provided address against
+  * @returns void
+  */
+-export function checkParentDomainMatch(address: string, srvHost: string): void {
+-  // Remove trailing dot if exists on either the resolved address or the srv hostname
+-  const normalizedAddress = address.endsWith('.') ? address.slice(0, address.length - 1) : address;
+-  const normalizedSrvHost = srvHost.endsWith('.') ? srvHost.slice(0, srvHost.length - 1) : srvHost;
++export function checkParentDomainMatch(normalizedAddress: string, srvHost: string): void {
++  const normalizedSrvHost = normalizeDnsName(srvHost);
+ 
+   const allCharacterBeforeFirstDot = /^.*?\./;
+   const srvIsLessThanThreeParts = normalizedSrvHost.split('.').length < 3;
+@@ -1185,6 +1184,82 @@
+   if (!addressDomain.endsWith(srvHostDomain)) {
+     throw new MongoAPIError('Server record does not share hostname with parent URI');
+   }
++}
++
++/**
++ * Forbidden domain code points, per the WHATWG URL Standard. `domainToASCII` parses its input as
++ * URL text, so names containing these characters are rejected before conversion.
++ */
++// eslint-disable-next-line no-control-regex
++const FORBIDDEN_DOMAIN_CODE_POINTS = /[\u0000-\u0020\u007F#%/:<>?@[\\\]^|]/;
++
++/**
++ * Converts a DNS name to its lowercase A-label (Punycode) form, using the WHATWG URL Standard's
++ * domain parser (with beStrict false).
++ *
++ * @returns the converted name, or `null` if the name cannot be converted
++ */
++export function dnsNameToASCII(name: string): string | null {
++  if (FORBIDDEN_DOMAIN_CODE_POINTS.test(name)) {
++    return null;
++  }
++  // The standard returns an ASCII name lowercased, even if its `xn--` labels are not valid A-labels
++  // (https://github.com/whatwg/url/commit/a8d5ca3716c3). Node.js only does so from 24.20.0, which
++  // updated Ada to 4.0.0, so it is done here to behave the same on every Node.js version.
++  const ascii = /^\p{ASCII}*$/u.test(name) ? name.toLowerCase() : domainToASCII(name);
++  return ascii === '' ? null : ascii;
++}
++
++/**
++ * Normalizes a DNS host name so it can be compared against another normalized host name, as
++ * required by the Initial DNS Seedlist Discovery specification: a trailing `.` is removed, and the
++ * name is converted to its lowercase A-label (Punycode) form.
++ *
++ * @throws MongoAPIError if the name is not a valid DNS host name
++ */
++export function normalizeDnsName(name: string): string {
++  const withoutTrailingDot = name.endsWith('.') ? name.slice(0, -1) : name;
++  const normalized = dnsNameToASCII(withoutTrailingDot);
++  if (normalized == null) {
++    throw new MongoAPIError('Invalid DNS host name');
++  }
++  return normalized;
++}
++
++/**
++ * Verifies a host name returned by an SRV lookup. Exactly one verification applies:
++ * - with `srvHostValidator`, the validator's return value is the complete verdict
++ * - with `srvAllowedHostsSuffix`, the host must end with the (already normalized) suffix
++ * - otherwise, the host must share the parent domain of `srvHost`, see {@link checkParentDomainMatch}
++ *
++ * @param host - A host name returned by an SRV lookup, already normalized with {@link normalizeDnsName}
++ * @param srvHost - The host from the `mongodb+srv` connection string
++ * @throws MongoAPIError if the host fails verification, or the validator throws or returns a
++ * non-boolean value (the `srvHostValidator` option transform wraps the validator to throw in those
++ * cases)
++ */
++export function verifySrvHost(
++  host: string,
++  srvHost: string,
++  options: Pick<MongoOptions, 'srvAllowedHostsSuffix' | 'srvHostValidator'>
++): void {
++  const { srvAllowedHostsSuffix, srvHostValidator } = options;
++
++  if (srvHostValidator != null) {
++    if (!srvHostValidator(host)) {
++      throw new MongoAPIError('Server record was rejected by srvHostValidator');
++    }
++    return;
++  }
++
++  if (srvAllowedHostsSuffix != null) {
++    if (!host.endsWith(srvAllowedHostsSuffix)) {
++      throw new MongoAPIError('Server record does not end with srvAllowedHostsSuffix');
++    }
++    return;
++  }
++
++  checkParentDomainMatch(host, srvHost);
+ }
+ 
+ /**
+
+--- a/src/change_stream.ts
++++ b/src/change_stream.ts
+@@ -20,7 +20,7 @@
+ import type { OperationParent } from './operations/command';
+ import { DeprioritizedServers } from './sdam/server_selection';
+ import type { ServerSessionId } from './sessions';
+-import { CSOTTimeoutContext, type TimeoutContext } from './timeout';
++import { type TimeoutContext } from './timeout';
+ import { type AnyOptions, getTopology, type MongoDBNamespace, squashError } from './utils';
+ 
+ const CHANGE_DOMAIN_TYPES = {
+@@ -647,18 +647,17 @@
+ 
+     this.pipeline = pipeline;
+     this.options = { ...options };
+-    let serverSelectionTimeoutMS: number;
++    // timeoutMS and timeoutMode are no-ops, so they must never reach the cursor options
++    this.options.timeoutMS = undefined;
++    this.options.timeoutMode = undefined;
+     delete this.options.writeConcern;
+ 
+     if (parent instanceof Collection) {
+       this.type = CHANGE_DOMAIN_TYPES.COLLECTION;
+-      serverSelectionTimeoutMS = parent.s.db.client.options.serverSelectionTimeoutMS;
+     } else if (parent instanceof Db) {
+       this.type = CHANGE_DOMAIN_TYPES.DATABASE;
+-      serverSelectionTimeoutMS = parent.client.options.serverSelectionTimeoutMS;
+     } else if (parent instanceof MongoClient) {
+       this.type = CHANGE_DOMAIN_TYPES.CLUSTER;
+-      serverSelectionTimeoutMS = parent.options.serverSelectionTimeoutMS;
+     } else {
+       throw new MongoChangeStreamError(
+         'Parent provided to ChangeStream constructor must be an instance of Collection, Db, or MongoClient'
+@@ -690,13 +689,6 @@
+         this.cursorStream?.removeAllListeners('data');
+       }
+     });
+-
+-    if (this.options.timeoutMS != null) {
+-      this.timeoutContext = new CSOTTimeoutContext({
+-        timeoutMS: this.options.timeoutMS,
+-        serverSelectionTimeoutMS
+-      });
+-    }
+   }
+ 
+   /** The cached resume token that is used to resume after the most recently returned change. */
+--- a/src/client-side-encryption/client_encryption.ts
++++ b/src/client-side-encryption/client_encryption.ts
+@@ -987,35 +987,8 @@
+   keyExpirationMS?: number;
+ 
+   /**
+-   * @experimental
+-   *
+    * The timeout setting to be used for all the operations on ClientEncryption.
+-   *
+-   * When provided, `timeoutMS` is used as the timeout for each operation executed on
+-   * the ClientEncryption object.  For example:
+-   *
+-   * ```typescript
+-   * const clientEncryption = new ClientEncryption(client, {
+-   *  timeoutMS: 1_000
+-   *  kmsProviders: { local: { key: '<KEY>' } }
+-   * });
+-   *
+-   * // `1_000` is used as the timeout for createDataKey call
+-   * await clientEncryption.createDataKey('local');
+-   * ```
+-   *
+-   * If `timeoutMS` is configured on the provided client, the client's `timeoutMS` value
+-   * will be used unless `timeoutMS` is also provided as a client encryption option.
+-   *
+-   * ```typescript
+-   * const client = new MongoClient('<uri>', { timeoutMS: 2_000 });
+-   *
+-   * // timeoutMS is set to 1_000 on clientEncryption
+-   * const clientEncryption = new ClientEncryption(client, {
+-   *  timeoutMS: 1_000
+-   *  kmsProviders: { local: { key: '<KEY>' } }
+-   * });
+-   * ```
++   * @deprecated `timeoutMS` has no effect and will be removed in a future release.
+    */
+   timeoutMS?: number;
+ }
+--- a/src/client-side-encryption/kms_options.ts
++++ b/src/client-side-encryption/kms_options.ts
+@@ -88,6 +88,7 @@
+ export type KMSConnectCallback = (options: {
+   host: string;
+   port: number;
++  /** @deprecated `timeoutMS` has no effect and will be removed in a future release. */
+   timeoutMS?: number;
+   signal: AbortSignal;
+ }) => Promise<Duplex>;
+--- a/src/collection.ts
++++ b/src/collection.ts
+@@ -120,8 +120,8 @@
+   /** The preferred read preference (ReadPreference.PRIMARY, ReadPreference.PRIMARY_PREFERRED, ReadPreference.SECONDARY, ReadPreference.SECONDARY_PREFERRED, ReadPreference.NEAREST). */
+   readPreference?: ReadPreferenceLike;
+   /**
+-   * @experimental
+    * Specifies the time an operation will run until it throws a timeout error
++   * @deprecated `timeoutMS` has no effect and will be removed in a future release.
+    */
+   timeoutMS?: number;
+ }
+@@ -275,8 +275,9 @@
+     this.s.collectionHint = normalizeHintField(v);
+   }
+ 
++  /** @deprecated `timeoutMS` has no effect and will be removed in a future release. */
+   public get timeoutMS(): number | undefined {
+-    return this.s.options.timeoutMS;
++    return undefined;
+   }
+ 
+   /**
+@@ -1105,60 +1106,6 @@
+    *     expectType<Schema>(change.fullDocument);
+    *   });
+    * ```
+-   *
+-   * @remarks
+-   * When `timeoutMS` is configured for a change stream, it will have different behaviour depending
+-   * on whether the change stream is in iterator mode or emitter mode. In both cases, a change
+-   * stream will time out if it does not receive a change event within `timeoutMS` of the last change
+-   * event.
+-   *
+-   * Note that if a change stream is consistently timing out when watching a collection, database or
+-   * client that is being changed, then this may be due to the server timing out before it can finish
+-   * processing the existing oplog. To address this, restart the change stream with a higher
+-   * `timeoutMS`.
+-   *
+-   * If the change stream times out the initial aggregate operation to establish the change stream on
+-   * the server, then the client will close the change stream. If the getMore calls to the server
+-   * time out, then the change stream will be left open, but will throw a MongoOperationTimeoutError
+-   * when in iterator mode and emit an error event that returns a MongoOperationTimeoutError in
+-   * emitter mode.
+-   *
+-   * To determine whether or not the change stream is still open following a timeout, check the
+-   * {@link ChangeStream.closed} getter.
+-   *
+-   * @example
+-   * In iterator mode, if a next() call throws a timeout error, it will attempt to resume the change stream.
+-   * The next call can just be retried after this succeeds.
+-   * ```ts
+-   * const changeStream = collection.watch([], { timeoutMS: 100 });
+-   * try {
+-   *     await changeStream.next();
+-   * } catch (e) {
+-   *     if (e instanceof MongoOperationTimeoutError && !changeStream.closed) {
+-   *       await changeStream.next();
+-   *     }
+-   *     throw e;
+-   * }
+-   * ```
+-   *
+-   * @example
+-   * In emitter mode, if the change stream goes `timeoutMS` without emitting a change event, it will
+-   * emit an error event that returns a MongoOperationTimeoutError, but will not close the change
+-   * stream unless the resume attempt fails. There is no need to re-establish change listeners as
+-   * this will automatically continue emitting change events once the resume attempt completes.
+-   *
+-   * ```ts
+-   * const changeStream = collection.watch([], { timeoutMS: 100 });
+-   * changeStream.on('change', console.log);
+-   * changeStream.on('error', e => {
+-   *     if (e instanceof MongoOperationTimeoutError && !changeStream.closed) {
+-   *         // do nothing
+-   *     } else {
+-   *         changeStream.close();
+-   *     }
+-   * });
+-   * ```
+-   *
+    * @param pipeline - An array of {@link https://www.mongodb.com/docs/manual/reference/operator/aggregation-pipeline/|aggregation pipeline stages} through which to pass change stream documents. This allows for filtering (using $match) and manipulating the change stream documents.
+    * @param options - Optional settings for the command
+    * @typeParam TLocal - Type of the data being detected by the change stream
+@@ -1251,7 +1198,7 @@
+           ? null
+           : indexNameOrOptions;
+ 
+-    return new ListSearchIndexesCursor(this as TODO_NODE_3286, indexName, options);
++    return new ListSearchIndexesCursor(this as TODO_NODE_3286, indexName, { ...options });
+   }
+ 
+   /**
+--- a/src/connection_string.ts
++++ b/src/connection_string.ts
+@@ -294,7 +294,7 @@
+       );
+     }
+ 
+-    if (!isReadPreferenceTags && values.includes('')) {
++    if (!isReadPreferenceTags && values.includes('') && !isIgnoredOption(key)) {
+       throw new MongoAPIError(`URI option "${key}" cannot be specified with no value`);
+     }
+ 
+@@ -380,12 +380,14 @@
+         setOption(mongoOptions, key, descriptor, [DEFAULT_OPTIONS.get(key)]);
+       }
+     } else {
+-      const { deprecated } = descriptor;
++      const { deprecated, ignored } = descriptor;
+       if (deprecated) {
+         const deprecatedMsg = typeof deprecated === 'string' ? `: ${deprecated}` : '';
+         emitWarning(`${key} is a deprecated option${deprecatedMsg}`);
+       }
+ 
++      if (ignored) continue;
++
+       setOption(mongoOptions, key, descriptor, values);
+     }
+   }
+@@ -584,6 +586,13 @@
+   return;
+ }
+ 
++/** Ignored options are never validated, since their values have no effect. */
++function isIgnoredOption(key: string): boolean {
++  return Object.entries(OPTIONS).some(
++    ([name, descriptor]) => descriptor.ignored && name.toLowerCase() === key.toLowerCase()
++  );
++}
++
+ function setOption(
+   mongoOptions: any,
+   key: string,
+@@ -638,6 +647,8 @@
+   default?: any;
+ 
+   deprecated?: boolean | string;
++  /** The option is accepted but has no effect, so it is never stored on the resolved options. */
++  ignored?: boolean;
+   /**
+    * @param name - the original option name
+    * @param options - the options so far for resolution
+@@ -1105,7 +1116,6 @@
+     type: 'string'
+   },
+   socketTimeoutMS: {
+-    // TODO(NODE-6491): deprecated: 'Please use timeoutMS instead',
+     default: 0,
+     type: 'uint'
+   },
+@@ -1122,7 +1132,8 @@
+     type: 'boolean'
+   },
+   timeoutMS: {
+-    type: 'uint'
++    deprecated: 'timeoutMS has no effect and will be removed in a future release',
++    ignored: true
+   },
+   tls: {
+     type: 'boolean'
+@@ -1176,7 +1187,6 @@
+     }
+   },
+   waitQueueTimeoutMS: {
+-    // TODO(NODE-6491): deprecated: 'Please use timeoutMS instead',
+     default: 0,
+     type: 'uint'
+   },
+--- a/src/cursor/abstract_cursor.ts
++++ b/src/cursor/abstract_cursor.ts
+@@ -67,32 +67,8 @@
+ 
+ /**
+  * @public
+- * @experimental
+- * Specifies how `timeoutMS` is applied to the cursor. Can be either `'cursorLifeTime'` or `'iteration'`
+- * When set to `'iteration'`, the deadline specified by `timeoutMS` applies to each call of
+- * `cursor.next()`.
+- * When set to `'cursorLifetime'`, the deadline applies to the life of the entire cursor.
+- *
+- * Depending on the type of cursor being used, this option has different default values.
+- * For non-tailable cursors, this value defaults to `'cursorLifetime'`
+- * For tailable cursors, this value defaults to `'iteration'` since tailable cursors, by
+- * definition can have an arbitrarily long lifetime.
+- *
+- * @example
+- * ```ts
+- * const cursor = collection.find({}, {timeoutMS: 100, timeoutMode: 'iteration'});
+- * for await (const doc of cursor) {
+- *  // process doc
+- *  // This will throw a timeout error if any of the iterator's `next()` calls takes more than 100ms, but
+- *  // will continue to iterate successfully otherwise, regardless of the number of batches.
+- * }
+- * ```
+- *
+- * @example
+- * ```ts
+- * const cursor = collection.find({}, { timeoutMS: 1000, timeoutMode: 'cursorLifetime' });
+- * const docs = await cursor.toArray(); // This entire line will throw a timeout error if all batches are not fetched and returned within 1000ms.
+- * ```
++ * Specifies how `timeoutMS` is applied to the cursor.
++ * @deprecated `timeoutMode` has no effect and will be removed in a future release.
+  */
+ export const CursorTimeoutMode = Object.freeze({
+   ITERATION: 'iteration',
+@@ -101,7 +77,7 @@
+ 
+ /**
+  * @public
+- * @experimental
++ * @deprecated `timeoutMode` has no effect and will be removed in a future release.
+  */
+ export type CursorTimeoutMode = (typeof CursorTimeoutMode)[keyof typeof CursorTimeoutMode];
+ 
+@@ -143,36 +119,14 @@
+    */
+   awaitData?: boolean;
+   noCursorTimeout?: boolean;
+-  /** Specifies the time an operation will run until it throws a timeout error. See {@link AbstractCursorOptions.timeoutMode} for more details on how this option applies to cursors. */
++  /**
++   * Specifies the time an operation will run until it throws a timeout error.
++   * @deprecated `timeoutMS` has no effect and will be removed in a future release.
++   */
+   timeoutMS?: number;
+   /**
+-   * @public
+-   * @experimental
+-   * Specifies how `timeoutMS` is applied to the cursor. Can be either `'cursorLifeTime'` or `'iteration'`
+-   * When set to `'iteration'`, the deadline specified by `timeoutMS` applies to each call of
+-   * `cursor.next()`.
+-   * When set to `'cursorLifetime'`, the deadline applies to the life of the entire cursor.
+-   *
+-   * Depending on the type of cursor being used, this option has different default values.
+-   * For non-tailable cursors, this value defaults to `'cursorLifetime'`
+-   * For tailable cursors, this value defaults to `'iteration'` since tailable cursors, by
+-   * definition can have an arbitrarily long lifetime.
+-   *
+-   * @example
+-   * ```ts
+-   * const cursor = collection.find({}, {timeoutMS: 100, timeoutMode: 'iteration'});
+-   * for await (const doc of cursor) {
+-   *  // process doc
+-   *  // This will throw a timeout error if any of the iterator's `next()` calls takes more than 100ms, but
+-   *  // will continue to iterate successfully otherwise, regardless of the number of batches.
+-   * }
+-   * ```
+-   *
+-   * @example
+-   * ```ts
+-   * const cursor = collection.find({}, { timeoutMS: 1000, timeoutMode: 'cursorLifetime' });
+-   * const docs = await cursor.toArray(); // This entire line will throw a timeout error if all batches are not fetched and returned within 1000ms.
+-   * ```
++   * Specifies how `timeoutMS` is applied to the cursor.
++   * @deprecated `timeoutMode` has no effect and will be removed in a future release.
+    */
+   timeoutMode?: CursorTimeoutMode;
+ 
+@@ -258,6 +212,10 @@
+     super();
+     this.on('error', noop);
+ 
++    // timeoutMS and timeoutMode are no-ops, so they must never reach the operations built from these options
++    options.timeoutMS = undefined;
++    options.timeoutMode = undefined;
++
+     if (!client.s.isMongoClient) {
+       throw new MongoRuntimeError('Cursor must be constructed with MongoClient');
+     }
+@@ -273,50 +231,10 @@
+           ? options.readPreference
+           : ReadPreference.primary,
+       ...pluckBSONSerializeOptions(options),
+-      timeoutMS: options?.timeoutContext?.csotEnabled()
+-        ? options.timeoutContext.timeoutMS
+-        : options.timeoutMS,
+       tailable: options.tailable,
+       awaitData: options.awaitData
+     };
+ 
+-    if (this.cursorOptions.timeoutMS != null) {
+-      if (options.timeoutMode == null) {
+-        if (options.tailable) {
+-          if (options.awaitData) {
+-            if (
+-              options.maxAwaitTimeMS != null &&
+-              options.maxAwaitTimeMS >= this.cursorOptions.timeoutMS
+-            )
+-              throw new MongoInvalidArgumentError(
+-                'Cannot specify maxAwaitTimeMS >= timeoutMS for a tailable awaitData cursor'
+-              );
+-          }
+-
+-          this.cursorOptions.timeoutMode = CursorTimeoutMode.ITERATION;
+-        } else {
+-          this.cursorOptions.timeoutMode = CursorTimeoutMode.LIFETIME;
+-        }
+-      } else {
+-        if (options.tailable && options.timeoutMode === CursorTimeoutMode.LIFETIME) {
+-          throw new MongoInvalidArgumentError(
+-            "Cannot set tailable cursor's timeoutMode to LIFETIME"
+-          );
+-        }
+-        this.cursorOptions.timeoutMode = options.timeoutMode;
+-      }
+-    } else {
+-      if (options.timeoutMode != null)
+-        throw new MongoInvalidArgumentError('Cannot set timeoutMode without setting timeoutMS');
+-    }
+-
+-    // Set for initial command
+-    this.cursorOptions.omitMaxTimeMS =
+-      this.cursorOptions.timeoutMS != null &&
+-      ((this.cursorOptions.timeoutMode === CursorTimeoutMode.ITERATION &&
+-        !this.cursorOptions.tailable) ||
+-        (this.cursorOptions.tailable && !this.cursorOptions.awaitData));
+-
+     const readConcern = ReadConcern.fromOptions(options);
+     if (readConcern) {
+       this.cursorOptions.readConcern = readConcern;
+@@ -635,9 +553,14 @@
+ 
+   /**
+    * Frees any client-side resources used by the cursor.
++   *
++   * @param _options - `timeoutMS` is deprecated and has no effect
+    */
+-  async close(options?: { timeoutMS?: number }): Promise<void> {
+-    await this.cleanup(options?.timeoutMS);
++  async close(_options?: {
++    /** @deprecated `timeoutMS` has no effect and will be removed in a future release. */
++    timeoutMS?: number;
++  }): Promise<void> {
++    await this.cleanup();
+   }
+ 
+   /**
+--- a/src/cursor/aggregation_cursor.ts
++++ b/src/cursor/aggregation_cursor.ts
+@@ -1,11 +1,6 @@
+ import type { Document } from '../bson';
+ import { MongoAPIError } from '../error';
+-import {
+-  Explain,
+-  type ExplainCommandOptions,
+-  type ExplainVerbosityLike,
+-  validateExplainTimeoutOptions
+-} from '../explain';
++import { type ExplainCommandOptions, type ExplainVerbosityLike } from '../explain';
+ import type { MongoClient } from '../mongo_client';
+ import { type Abortable } from '../mongo_types';
+ import { AggregateOperation, type AggregateOptions } from '../operations/aggregate';
+@@ -77,16 +72,6 @@
+       session,
+       signal: this.signal
+     };
+-    if (options.explain) {
+-      try {
+-        validateExplainTimeoutOptions(options, Explain.fromOptions(options));
+-      } catch {
+-        throw new MongoAPIError(
+-          'timeoutMS cannot be used with explain when explain is specified in aggregateOptions'
+-        );
+-      }
+-    }
+-
+     const aggregateOperation = new AggregateOperation(this.namespace, this.pipeline, options);
+ 
+     const response = await executeOperation(this.client, aggregateOperation, this.timeoutContext);
+--- a/src/cursor/find_cursor.ts
++++ b/src/cursor/find_cursor.ts
+@@ -1,12 +1,7 @@
+ import { type Document } from '../bson';
+ import { CursorResponse } from '../cmap/wire_protocol/responses';
+-import { MongoAPIError, MongoInvalidArgumentError, MongoTailableCursorError } from '../error';
+-import {
+-  Explain,
+-  type ExplainCommandOptions,
+-  type ExplainVerbosityLike,
+-  validateExplainTimeoutOptions
+-} from '../explain';
++import { MongoInvalidArgumentError, MongoTailableCursorError } from '../error';
++import { type ExplainCommandOptions, type ExplainVerbosityLike } from '../explain';
+ import type { MongoClient } from '../mongo_client';
+ import { type Abortable } from '../mongo_types';
+ import type { CollationOptions } from '../operations/command';
+@@ -76,16 +71,6 @@
+       session,
+       signal: this.signal
+     };
+-
+-    if (options.explain) {
+-      try {
+-        validateExplainTimeoutOptions(options, Explain.fromOptions(options));
+-      } catch {
+-        throw new MongoAPIError(
+-          'timeoutMS cannot be used with explain when explain is specified in findOptions'
+-        );
+-      }
+-    }
+ 
+     const findOperation = new FindOperation(this.namespace, this.cursorFilter, options);
+ 
+--- a/src/cursor/list_collections_cursor.ts
++++ b/src/cursor/list_collections_cursor.ts
+@@ -21,7 +21,7 @@
+   options?: ListCollectionsOptions & Abortable;
+ 
+   constructor(db: Db, filter: Document, options?: ListCollectionsOptions & Abortable) {
+-    super(db.client, db.s.namespace, options);
++    super(db.client, db.s.namespace, { ...options });
+     this.parent = db;
+     this.filter = filter;
+     this.options = options;
+--- a/src/cursor/list_indexes_cursor.ts
++++ b/src/cursor/list_indexes_cursor.ts
+@@ -10,7 +10,7 @@
+   options?: ListIndexesOptions;
+ 
+   constructor(collection: Collection, options?: ListIndexesOptions) {
+-    super(collection.client, collection.s.namespace, options);
++    super(collection.client, collection.s.namespace, { ...options });
+     this.parent = collection;
+     this.options = options;
+   }
+--- a/src/cursor/run_command_cursor.ts
++++ b/src/cursor/run_command_cursor.ts
+@@ -20,40 +20,13 @@
+   readPreference?: ReadPreferenceLike;
+   session?: ClientSession;
+   /**
+-   * @experimental
+-   * Specifies the time an operation will run until it throws a timeout error. Note that if
+-   * `maxTimeMS` is provided in the command in addition to setting `timeoutMS` in the options, then
+-   * the original value of `maxTimeMS` will be overwritten.
++   * Specifies the time an operation will run until it throws a timeout error.
++   * @deprecated `timeoutMS` has no effect and will be removed in a future release.
+    */
+   timeoutMS?: number;
+   /**
+-   * @public
+-   * @experimental
+-   * Specifies how `timeoutMS` is applied to the cursor. Can be either `'cursorLifeTime'` or `'iteration'`
+-   * When set to `'iteration'`, the deadline specified by `timeoutMS` applies to each call of
+-   * `cursor.next()`.
+-   * When set to `'cursorLifetime'`, the deadline applies to the life of the entire cursor.
+-   *
+-   * Depending on the type of cursor being used, this option has different default values.
+-   * For non-tailable cursors, this value defaults to `'cursorLifetime'`
+-   * For tailable cursors, this value defaults to `'iteration'` since tailable cursors, by
+-   * definition can have an arbitrarily long lifetime.
+-   *
+-   * @example
+-   * ```ts
+-   * const cursor = collection.find({}, {timeoutMS: 100, timeoutMode: 'iteration'});
+-   * for await (const doc of cursor) {
+-   *  // process doc
+-   *  // This will throw a timeout error if any of the iterator's `next()` calls takes more than 100ms, but
+-   *  // will continue to iterate successfully otherwise, regardless of the number of batches.
+-   * }
+-   * ```
+-   *
+-   * @example
+-   * ```ts
+-   * const cursor = collection.find({}, { timeoutMS: 1000, timeoutMode: 'cursorLifetime' });
+-   * const docs = await cursor.toArray(); // This entire line will throw a timeout error if all batches are not fetched and returned within 1000ms.
+-   * ```
++   * Specifies how `timeoutMS` is applied to the cursor.
++   * @deprecated `timeoutMode` has no effect and will be removed in a future release.
+    */
+   timeoutMode?: CursorTimeoutMode;
+   tailable?: boolean;
+--- a/src/db.ts
++++ b/src/db.ts
+@@ -64,8 +64,7 @@
+   'enableUtf8Validation',
+   'promoteValues',
+   'compression',
+-  'retryWrites',
+-  'timeoutMS'
++  'retryWrites'
+ ];
+ 
+ /** @internal */
+@@ -94,8 +93,8 @@
+   /** Should retry failed writes */
+   retryWrites?: boolean;
+   /**
+-   * @experimental
+    * Specifies the time an operation will run until it throws a timeout error
++   * @deprecated `timeoutMS` has no effect and will be removed in a future release.
+    */
+   timeoutMS?: number;
+ }
+@@ -224,8 +223,9 @@
+     return this.s.namespace.toString();
+   }
+ 
++  /** @deprecated `timeoutMS` has no effect and will be removed in a future release. */
+   public get timeoutMS(): number | undefined {
+-    return this.s.options?.timeoutMS;
++    return undefined;
+   }
+ 
+   /**
+@@ -535,59 +535,6 @@
+    * watch() accepts two generic arguments for distinct use cases:
+    * - The first is to provide the schema that may be defined for all the collections within this database
+    * - The second is to override the shape of the change stream document entirely, if it is not provided the type will default to ChangeStreamDocument of the first argument
+-   *
+-   * @remarks
+-   * When `timeoutMS` is configured for a change stream, it will have different behaviour depending
+-   * on whether the change stream is in iterator mode or emitter mode. In both cases, a change
+-   * stream will time out if it does not receive a change event within `timeoutMS` of the last change
+-   * event.
+-   *
+-   * Note that if a change stream is consistently timing out when watching a collection, database or
+-   * client that is being changed, then this may be due to the server timing out before it can finish
+-   * processing the existing oplog. To address this, restart the change stream with a higher
+-   * `timeoutMS`.
+-   *
+-   * If the change stream times out the initial aggregate operation to establish the change stream on
+-   * the server, then the client will close the change stream. If the getMore calls to the server
+-   * time out, then the change stream will be left open, but will throw a MongoOperationTimeoutError
+-   * when in iterator mode and emit an error event that returns a MongoOperationTimeoutError in
+-   * emitter mode.
+-   *
+-   * To determine whether or not the change stream is still open following a timeout, check the
+-   * {@link ChangeStream.closed} getter.
+-   *
+-   * @example
+-   * In iterator mode, if a next() call throws a timeout error, it will attempt to resume the change stream.
+-   * The next call can just be retried after this succeeds.
+-   * ```ts
+-   * const changeStream = collection.watch([], { timeoutMS: 100 });
+-   * try {
+-   *     await changeStream.next();
+-   * } catch (e) {
+-   *     if (e instanceof MongoOperationTimeoutError && !changeStream.closed) {
+-   *       await changeStream.next();
+-   *     }
+-   *     throw e;
+-   * }
+-   * ```
+-   *
+-   * @example
+-   * In emitter mode, if the change stream goes `timeoutMS` without emitting a change event, it will
+-   * emit an error event that returns a MongoOperationTimeoutError, but will not close the change
+-   * stream unless the resume attempt fails. There is no need to re-establish change listeners as
+-   * this will automatically continue emitting change events once the resume attempt completes.
+-   *
+-   * ```ts
+-   * const changeStream = collection.watch([], { timeoutMS: 100 });
+-   * changeStream.on('change', console.log);
+-   * changeStream.on('error', e => {
+-   *     if (e instanceof MongoOperationTimeoutError && !changeStream.closed) {
+-   *         // do nothing
+-   *     } else {
+-   *         changeStream.close();
+-   *     }
+-   * });
+-   * ```
+    * @param pipeline - An array of {@link https://www.mongodb.com/docs/manual/reference/operator/aggregation-pipeline/|aggregation pipeline stages} through which to pass change stream documents. This allows for filtering (using $match) and manipulating the change stream documents.
+    * @param options - Optional settings for the command
+    * @typeParam TSchema - Type of the data being detected by the change stream
+@@ -616,6 +563,6 @@
+    * @param options - Configurations for running the command, bson options will apply to getMores
+    */
+   runCursorCommand(command: Document, options?: RunCursorCommandOptions): RunCommandCursor {
+-    return new RunCommandCursor(this, command, options);
++    return new RunCommandCursor(this, command, { ...options });
+   }
+ }
+--- a/src/explain.ts
++++ b/src/explain.ts
+@@ -1,5 +1,4 @@
+ import { type Document } from './bson';
+-import { MongoAPIError } from './error';
+ 
+ /** @public */
+ export const ExplainVerbosity = Object.freeze({
+@@ -87,13 +86,6 @@
+ 
+     const { verbosity, maxTimeMS } = explain;
+     return new Explain(verbosity, maxTimeMS);
+-  }
+-}
+-
+-export function validateExplainTimeoutOptions(options: Document, explain?: Explain) {
+-  const { maxTimeMS, timeoutMS } = options;
+-  if (timeoutMS != null && (maxTimeMS != null || explain?.maxTimeMS != null)) {
+-    throw new MongoAPIError('Cannot use maxTimeMS with timeoutMS for explain commands.');
+   }
+ }
+ 
+--- a/src/gridfs/download.ts
++++ b/src/gridfs/download.ts
+@@ -2,7 +2,6 @@
+ 
+ import { ByteUtils, type Document, type ObjectId } from '../bson';
+ import type { Collection } from '../collection';
+-import { CursorTimeoutMode } from '../cursor/abstract_cursor';
+ import type { FindCursor } from '../cursor/find_cursor';
+ import {
+   MongoGridFSChunkError,
+@@ -13,7 +12,7 @@
+ import type { FindOptions } from '../operations/find';
+ import type { ReadPreference } from '../read_preference';
+ import type { Sort } from '../sort';
+-import { CSOTTimeoutContext } from '../timeout';
++import { type CSOTTimeoutContext } from '../timeout';
+ import type { Callback } from '../utils';
+ import type { GridFSChunk } from './upload';
+ 
+@@ -31,8 +30,8 @@
+    */
+   end?: number;
+   /**
+-   * @experimental
+    * Specifies the time an operation will run until it throws a timeout error
++   * @deprecated `timeoutMS` has no effect and will be removed in a future release.
+    */
+   timeoutMS?: number;
+ }
+@@ -151,11 +150,7 @@
+         end: 0,
+         ...options
+       },
+-      readPreference,
+-      timeoutContext:
+-        options?.timeoutMS != null
+-          ? new CSOTTimeoutContext({ timeoutMS: options.timeoutMS, serverSelectionTimeoutMS: 0 })
+-          : undefined
++      readPreference
+     };
+   }
+ 
+@@ -372,7 +367,6 @@
+ 
+     stream.s.cursor = stream.s.chunks
+       .find(filter, {
+-        timeoutMode: stream.s.options.timeoutMS != null ? CursorTimeoutMode.LIFETIME : undefined,
+         timeoutMS: remainingTimeMS
+       })
+       .sort({ n: 1 });
+--- a/src/gridfs/index.ts
++++ b/src/gridfs/index.ts
+@@ -39,9 +39,9 @@
+   /** Read preference to be passed to read operations */
+   readPreference?: ReadPreference;
+   /**
+-   * @experimental
+    * Specifies the lifetime duration of a gridFS stream. If any async operations are in progress
+    * when this timeout expires, the stream will throw a timeout error.
++   * @deprecated `timeoutMS` has no effect and will be removed in a future release.
+    */
+   timeoutMS?: number;
+ }
+@@ -159,7 +159,13 @@
+    *
+    * @param id - The id of the file doc
+    */
+-  async delete(id: ObjectId, options?: { timeoutMS: number }): Promise<void> {
++  async delete(
++    id: ObjectId,
++    options?: {
++      /** @deprecated `timeoutMS` has no effect and will be removed in a future release. */
++      timeoutMS?: number;
++    }
++  ): Promise<void> {
+     const { timeoutMS } = resolveOptions(this.s.db, options);
+     let timeoutContext: CSOTTimeoutContext | undefined = undefined;
+ 
+@@ -229,7 +235,14 @@
+    * @param id - the id of the file to rename
+    * @param filename - new name for the file
+    */
+-  async rename(id: ObjectId, filename: string, options?: { timeoutMS: number }): Promise<void> {
++  async rename(
++    id: ObjectId,
++    filename: string,
++    options?: {
++      /** @deprecated `timeoutMS` has no effect and will be removed in a future release. */
++      timeoutMS?: number;
++    }
++  ): Promise<void> {
+     const filter = { _id: id };
+     const update = { $set: { filename } };
+     const { matchedCount } = await this.s._filesCollection.updateOne(filter, update, options);
+@@ -239,7 +252,10 @@
+   }
+ 
+   /** Removes this bucket's files collection, followed by its chunks collection. */
+-  async drop(options?: { timeoutMS: number }): Promise<void> {
++  async drop(options?: {
++    /** @deprecated `timeoutMS` has no effect and will be removed in a future release. */
++    timeoutMS?: number;
++  }): Promise<void> {
+     const { timeoutMS } = resolveOptions(this.s.db, options);
+     let timeoutContext: CSOTTimeoutContext | undefined = undefined;
+ 
+--- a/src/gridfs/upload.ts
++++ b/src/gridfs/upload.ts
+@@ -2,15 +2,14 @@
+ 
+ import { ByteUtils, type Document, ObjectId } from '../bson';
+ import type { Collection } from '../collection';
+-import { CursorTimeoutMode } from '../cursor/abstract_cursor';
+ import {
+   MongoAPIError,
+   MONGODB_ERROR_CODES,
+   MongoError,
+   MongoOperationTimeoutError
+ } from '../error';
+-import { CSOTTimeoutContext } from '../timeout';
+-import { type Callback, resolveTimeoutOptions, squashError } from '../utils';
++import { type CSOTTimeoutContext } from '../timeout';
++import { type Callback, squashError } from '../utils';
+ import type { WriteConcernOptions } from '../write_concern';
+ import { WriteConcern } from './../write_concern';
+ import type { GridFSFile } from './download';
+@@ -33,8 +32,8 @@
+   /** Object to store in the file document's `metadata` field */
+   metadata?: Document;
+   /**
+-   * @experimental
+    * Specifies the time an operation will run until it throws a timeout error
++   * @deprecated `timeoutMS` has no effect and will be removed in a future release.
+    */
+   timeoutMS?: number;
+ }
+@@ -132,13 +131,6 @@
+       errored: false,
+       aborted: false
+     };
+-
+-    if (options.timeoutMS != null)
+-      this.timeoutContext = new CSOTTimeoutContext({
+-        timeoutMS: options.timeoutMS,
+-        serverSelectionTimeoutMS: resolveTimeoutOptions(this.bucket.s.db.client, {})
+-          .serverSelectionTimeoutMS
+-      });
+   }
+ 
+   /**
+@@ -248,7 +240,6 @@
+   try {
+     indexes = await stream.chunks
+       .listIndexes({
+-        timeoutMode: remainingTimeMS != null ? CursorTimeoutMode.LIFETIME : undefined,
+         timeoutMS: remainingTimeMS
+       })
+       .toArray();
+@@ -353,7 +344,6 @@
+     `Upload timed out after ${stream.timeoutContext?.timeoutMS}ms`
+   );
+   const listIndexesOptions = {
+-    timeoutMode: remainingTimeMS != null ? CursorTimeoutMode.LIFETIME : undefined,
+     timeoutMS: remainingTimeMS
+   };
+   try {
+--- a/src/mongo_client.ts
++++ b/src/mongo_client.ts
+@@ -143,8 +143,8 @@
+   /** Specifies the name of the replica set, if the mongod is a member of a replica set. */
+   replicaSet?: string;
+   /**
+-   * @experimental
+    * Specifies the time an operation will run until it throws a timeout error
++   * @deprecated `timeoutMS` has no effect and will be removed in a future release.
+    */
+   timeoutMS?: number;
+   /** Enables or disables TLS/SSL for the connection. */
+@@ -562,8 +562,9 @@
+     return this.s.bsonOptions;
+   }
+ 
++  /** @deprecated `timeoutMS` has no effect and will be removed in a future release. */
+   get timeoutMS(): number | undefined {
+-    return this.s.options.timeoutMS;
++    return undefined;
+   }
+ 
+   /**
+@@ -874,12 +875,6 @@
+    * **Connection Pooling Impact:** Calling `connect` will populate the connection pool with one connection
+    * to a server selected by the client's configured `readPreference` (defaults to primary).
+    *
+-   * @remarks
+-   * **Timeout Behavior:** When using `timeoutMS`, the connection establishment time does not count against
+-   * the timeout for subsequent operations. This means `connect` runs without a `timeoutMS` limit, while
+-   * your database operations will still respect the configured timeout. If you need predictable operation
+-   * timing with `timeoutMS`, call `connect` explicitly before performing operations.
+-   *
+    * @see https://www.mongodb.com/docs/manual/reference/connection-string/
+    */
+   static async connect(url: string, options?: MongoClientOptions): Promise<MongoClient> {
+@@ -961,59 +956,6 @@
+    * watch() accepts two generic arguments for distinct use cases:
+    * - The first is to provide the schema that may be defined for all the data within the current cluster
+    * - The second is to override the shape of the change stream document entirely, if it is not provided the type will default to ChangeStreamDocument of the first argument
+-   *
+-   * @remarks
+-   * When `timeoutMS` is configured for a change stream, it will have different behaviour depending
+-   * on whether the change stream is in iterator mode or emitter mode. In both cases, a change
+-   * stream will time out if it does not receive a change event within `timeoutMS` of the last change
+-   * event.
+-   *
+-   * Note that if a change stream is consistently timing out when watching a collection, database or
+-   * client that is being changed, then this may be due to the server timing out before it can finish
+-   * processing the existing oplog. To address this, restart the change stream with a higher
+-   * `timeoutMS`.
+-   *
+-   * If the change stream times out the initial aggregate operation to establish the change stream on
+-   * the server, then the client will close the change stream. If the getMore calls to the server
+-   * time out, then the change stream will be left open, but will throw a MongoOperationTimeoutError
+-   * when in iterator mode and emit an error event that returns a MongoOperationTimeoutError in
+-   * emitter mode.
+-   *
+-   * To determine whether or not the change stream is still open following a timeout, check the
+-   * {@link ChangeStream.closed} getter.
+-   *
+-   * @example
+-   * In iterator mode, if a next() call throws a timeout error, it will attempt to resume the change stream.
+-   * The next call can just be retried after this succeeds.
+-   * ```ts
+-   * const changeStream = collection.watch([], { timeoutMS: 100 });
+-   * try {
+-   *     await changeStream.next();
+-   * } catch (e) {
+-   *     if (e instanceof MongoOperationTimeoutError && !changeStream.closed) {
+-   *       await changeStream.next();
+-   *     }
+-   *     throw e;
+-   * }
+-   * ```
+-   *
+-   * @example
+-   * In emitter mode, if the change stream goes `timeoutMS` without emitting a change event, it will
+-   * emit an error event that returns a MongoOperationTimeoutError, but will not close the change
+-   * stream unless the resume attempt fails. There is no need to re-establish change listeners as
+-   * this will automatically continue emitting change events once the resume attempt completes.
+-   *
+-   * ```ts
+-   * const changeStream = collection.watch([], { timeoutMS: 100 });
+-   * changeStream.on('change', console.log);
+-   * changeStream.on('error', e => {
+-   *     if (e instanceof MongoOperationTimeoutError && !changeStream.closed) {
+-   *         // do nothing
+-   *     } else {
+-   *         changeStream.close();
+-   *     }
+-   * });
+-   * ```
+    * @param pipeline - An array of {@link https://www.mongodb.com/docs/manual/reference/operator/aggregation-pipeline/|aggregation pipeline stages} through which to pass change stream documents. This allows for filtering (using $match) and manipulating the change stream documents.
+    * @param options - Optional settings for the command
+    * @typeParam TSchema - Type of the data being detected by the change stream
+@@ -1173,6 +1115,7 @@
+    * TODO: NODE-5671 - remove internal flag
+    */
+   mongodbLogPath?: 'stderr' | 'stdout' | MongoDBLogWritable;
++  /** @deprecated `timeoutMS` has no effect and will be removed in a future release. */
+   timeoutMS?: number;
+   /** @internal */
+   __skipPingOnConnect?: boolean;
+--- a/src/operations/command.ts
++++ b/src/operations/command.ts
+@@ -2,12 +2,7 @@
+ import type { BSONSerializeOptions, Document } from '../bson';
+ import { MIN_SUPPORTED_RAW_DATA_WIRE_VERSION } from '../cmap/wire_protocol/constants';
+ import { MongoInvalidArgumentError } from '../error';
+-import {
+-  decorateWithExplain,
+-  Explain,
+-  type ExplainOptions,
+-  validateExplainTimeoutOptions
+-} from '../explain';
++import { decorateWithExplain, Explain, type ExplainOptions } from '../explain';
+ import { ReadConcern } from '../read_concern';
+ import type { ReadPreference } from '../read_preference';
+ import type { ServerCommandOptions } from '../sdam/server';
+@@ -99,7 +94,6 @@
+ 
+     if (this.hasAspect(Aspect.EXPLAINABLE)) {
+       this.explain = Explain.fromOptions(options);
+-      if (this.explain) validateExplainTimeoutOptions(this.options, this.explain);
+     } else if (options?.explain != null) {
+       throw new MongoInvalidArgumentError(`Option "explain" is not supported on this command`);
+     }
+--- a/src/operations/operation.ts
++++ b/src/operations/operation.ts
+@@ -39,8 +39,8 @@
+   omitMaxTimeMS?: boolean;
+ 
+   /**
+-   * @experimental
+    * Specifies the time an operation will run until it throws a timeout error
++   * @deprecated `timeoutMS` has no effect and will be removed in a future release.
+    */
+   timeoutMS?: number;
+ }
+--- a/src/operations/run_command.ts
++++ b/src/operations/run_command.ts
+@@ -16,8 +16,8 @@
+   /** The read preference */
+   readPreference?: ReadPreferenceLike;
+   /**
+-   * @experimental
+    * Specifies the time an operation will run until it throws a timeout error
++   * @deprecated `timeoutMS` has no effect and will be removed in a future release.
+    */
+   timeoutMS?: number;
+   /** @internal */
+--- a/src/sessions.ts
++++ b/src/sessions.ts
+@@ -30,7 +30,7 @@
+ import { ReadConcernLevel } from './read_concern';
+ import { ReadPreference } from './read_preference';
+ import { _advanceClusterTime, type ClusterTime, TopologyType } from './sdam/common';
+-import { TimeoutContext } from './timeout';
++import { type TimeoutContext } from './timeout';
+ import {
+   isTransactionCommand,
+   Transaction,
+@@ -60,9 +60,8 @@
+   defaultTransactionOptions?: TransactionOptions;
+   /**
+    * @public
+-   * @experimental
+    * An overriding timeoutMS value to use for a client-side timeout.
+-   * If not provided the session uses the timeoutMS specified on the MongoClient.
++   * @deprecated `timeoutMS` has no effect and will be removed in a future release.
+    */
+   defaultTimeoutMS?: number;
+ 
+@@ -92,7 +91,10 @@
+   force?: boolean;
+   forceClear?: boolean;
+ 
+-  /** Specifies the time an operation will run until it throws a timeout error */
++  /**
++   * Specifies the time an operation will run until it throws a timeout error
++   * @deprecated `timeoutMS` has no effect and will be removed in a future release.
++   */
+   timeoutMS?: number;
+ }
+ 
+@@ -138,8 +140,8 @@
+   /** @internal */
+   public txnNumberIncrement: number;
+   /**
+-   * @experimental
+    * Specifies the time an operation in a given `ClientSession` will run until it throws a timeout error
++   * @deprecated `timeoutMS` has no effect and will be removed in a future release.
+    */
+   timeoutMS?: number;
+ 
+@@ -186,7 +188,6 @@
+     this.sessionPool = sessionPool;
+     this.hasEnded = false;
+     this.clientOptions = clientOptions;
+-    this.timeoutMS = options.defaultTimeoutMS ?? client.s.options?.timeoutMS;
+ 
+     this.explicit = !!options.explicit;
+     this._serverSession = this.explicit ? this.sessionPool.acquire() : null;
+@@ -424,9 +425,12 @@
+   /**
+    * Commits the currently active transaction in this session.
+    *
+-   * @param options - Optional options, can be used to override `defaultTimeoutMS`.
++   * @param _options - `timeoutMS` is deprecated and has no effect.
+    */
+-  async commitTransaction(options?: { timeoutMS?: number }): Promise<void> {
++  async commitTransaction(_options?: {
++    /** @deprecated `timeoutMS` has no effect and will be removed in a future release. */
++    timeoutMS?: number;
++  }): Promise<void> {
+     if (this.transaction.state === TxnState.NO_TRANSACTION) {
+       throw new MongoTransactionError('No transaction started');
+     }
+@@ -453,16 +457,9 @@
+       maxTimeMS?: number;
+     } = { commitTransaction: 1 };
+ 
+-    const timeoutMS =
+-      typeof options?.timeoutMS === 'number'
+-        ? options.timeoutMS
+-        : typeof this.timeoutMS === 'number'
+-          ? this.timeoutMS
+-          : null;
+-
+     const wc = this.transaction.options.writeConcern ?? this.clientOptions?.writeConcern;
+     if (wc != null) {
+-      if (timeoutMS == null && this.timeoutContext == null) {
++      if (this.timeoutContext == null) {
+         WriteConcern.apply(command, { wtimeoutMS: 10000, w: 'majority', ...wc });
+       } else {
+         const wcKeys = Object.keys(wc);
+@@ -477,7 +474,7 @@
+     }
+ 
+     if (this.transaction.state === TxnState.TRANSACTION_COMMITTED || this.commitAttempted) {
+-      if (timeoutMS == null && this.timeoutContext == null) {
++      if (this.timeoutContext == null) {
+         WriteConcern.apply(command, { wtimeoutMS: 10000, ...wc, w: 'majority' });
+       } else {
+         WriteConcern.apply(command, { w: 'majority', ...wc, wtimeoutMS: undefined });
+@@ -499,18 +496,8 @@
+     });
+     operation.maxAttempts = this.clientOptions.maxAdaptiveRetries + 1;
+ 
+-    const timeoutContext =
+-      this.timeoutContext ??
+-      (typeof timeoutMS === 'number'
+-        ? TimeoutContext.create({
+-            serverSelectionTimeoutMS: this.clientOptions.serverSelectionTimeoutMS,
+-            socketTimeoutMS: this.clientOptions.socketTimeoutMS,
+-            timeoutMS
+-          })
+-        : null);
+-
+     try {
+-      await executeOperation(this.client, operation, timeoutContext);
++      await executeOperation(this.client, operation);
+       this.commitAttempted = undefined;
+       return;
+     } catch (firstCommitError) {
+@@ -534,7 +521,7 @@
+             bypassPinningCheck: true
+           });
+           op.maxAttempts = remainingAttempts;
+-          await executeOperation(this.client, op, timeoutContext);
++          await executeOperation(this.client, op);
+           return;
+         } catch (retryCommitError) {
+           // If the retry failed, we process that error instead of the original
+@@ -602,26 +589,8 @@
+       recoveryToken?: Document;
+     } = { abortTransaction: 1 };
+ 
+-    const timeoutMS =
+-      typeof options?.timeoutMS === 'number'
+-        ? options.timeoutMS
+-        : this.timeoutContext?.csotEnabled()
+-          ? this.timeoutContext.timeoutMS // refresh timeoutMS for abort operation
+-          : typeof this.timeoutMS === 'number'
+-            ? this.timeoutMS
+-            : null;
+-
+-    const timeoutContext =
+-      timeoutMS != null
+-        ? TimeoutContext.create({
+-            timeoutMS,
+-            serverSelectionTimeoutMS: this.clientOptions.serverSelectionTimeoutMS,
+-            socketTimeoutMS: this.clientOptions.socketTimeoutMS
+-          })
+-        : null;
+-
+     const wc = this.transaction.options.writeConcern ?? this.clientOptions?.writeConcern;
+-    if (wc != null && timeoutMS == null) {
++    if (wc != null) {
+       WriteConcern.apply(command, { wtimeoutMS: 10000, w: 'majority', ...wc });
+     }
+ 
+@@ -636,7 +605,7 @@
+     });
+ 
+     try {
+-      await executeOperation(this.client, operation, timeoutContext);
++      await executeOperation(this.client, operation);
+       this.unpin();
+       return;
+     } catch (firstAbortError) {
+@@ -649,7 +618,7 @@
+ 
+       if (firstAbortError instanceof MongoError && isRetryableWriteError(firstAbortError)) {
+         try {
+-          await executeOperation(this.client, operation, timeoutContext);
++          await executeOperation(this.client, operation);
+           return;
+         } catch (secondAbortError) {
+           if (secondAbortError.name === 'MongoRuntimeError') throw secondAbortError;
+@@ -716,25 +685,14 @@
+     options?: TransactionOptions & {
+       /**
+        * Configures a timeoutMS expiry for the entire withTransactionCallback.
+-       *
+-       * @remarks
+-       * - The remaining timeout will not be applied to callback operations that do not use the ClientSession.
+-       * - Overriding timeoutMS for operations executed using the explicit session inside the provided callback will result in a client-side error.
++       * @deprecated `timeoutMS` has no effect and will be removed in a future release.
+        */
+       timeoutMS?: number;
+     }
+   ): Promise<T> {
+     const MAX_TIMEOUT = 120_000;
+ 
+-    const timeoutMS = options?.timeoutMS ?? this.timeoutMS ?? null;
+-    this.timeoutContext =
+-      timeoutMS != null
+-        ? TimeoutContext.create({
+-            timeoutMS,
+-            serverSelectionTimeoutMS: this.clientOptions.serverSelectionTimeoutMS,
+-            socketTimeoutMS: this.clientOptions.socketTimeoutMS
+-          })
+-        : null;
++    // timeoutMS is a no-op, so a CSOT timeout context is never created
+ 
+     // 1. Define the following:
+     // 1.1 Record the current monotonic time, which will be used to enforce the 120-second / CSOT timeout before later retry attempts.
+--- a/src/timeout.ts
++++ b/src/timeout.ts
+@@ -150,23 +150,12 @@
+   );
+ }
+ 
+-function isCSOTTimeoutContextOptions(v: unknown): v is CSOTTimeoutContextOptions {
+-  return (
+-    v != null &&
+-    typeof v === 'object' &&
+-    'serverSelectionTimeoutMS' in v &&
+-    typeof v.serverSelectionTimeoutMS === 'number' &&
+-    'timeoutMS' in v &&
+-    typeof v.timeoutMS === 'number'
+-  );
+-}
+-
+ /** @internal */
+ export abstract class TimeoutContext {
+   static create(options: TimeoutContextOptions): TimeoutContext {
+     if (options.session?.timeoutContext != null) return options.session?.timeoutContext;
+-    if (isCSOTTimeoutContextOptions(options)) return new CSOTTimeoutContext(options);
+-    else if (isLegacyTimeoutContextOptions(options)) return new LegacyTimeoutContext(options);
++    // timeoutMS is a no-op, so a CSOT context is never created
++    if (isLegacyTimeoutContextOptions(options)) return new LegacyTimeoutContext(options);
+     else throw new MongoRuntimeError('Unrecognized options');
+   }
+ 
+--- a/src/utils.ts
++++ b/src/utils.ts
+@@ -493,12 +493,19 @@
+ ): T &
+   Pick<
+     MongoClient['s']['options'],
+-    'timeoutMS' | 'serverSelectionTimeoutMS' | 'waitQueueTimeoutMS' | 'socketTimeoutMS'
+-  > {
+-  const { socketTimeoutMS, serverSelectionTimeoutMS, waitQueueTimeoutMS, timeoutMS } =
+-    client.s.options;
+-  return { socketTimeoutMS, serverSelectionTimeoutMS, waitQueueTimeoutMS, timeoutMS, ...options };
++    'serverSelectionTimeoutMS' | 'waitQueueTimeoutMS' | 'socketTimeoutMS'
++  > & { timeoutMS?: undefined } {
++  const { socketTimeoutMS, serverSelectionTimeoutMS, waitQueueTimeoutMS } = client.s.options;
++  // timeoutMS is a no-op, so it is never forwarded
++  return {
++    socketTimeoutMS,
++    serverSelectionTimeoutMS,
++    waitQueueTimeoutMS,
++    ...options,
++    timeoutMS: undefined
++  };
+ }
++
+ /**
+  * Merge inherited properties from parent into options, prioritizing values from options,
+  * then values from parent.
+@@ -514,7 +521,6 @@
+ ): T {
+   const result: T = Object.assign({}, options, resolveBSONOptions(options, parent));
+ 
+-  const timeoutMS = options?.timeoutMS ?? parent?.timeoutMS;
+   // Users cannot pass a readConcern/writeConcern to operations in a transaction
+   const session = options?.session;
+ 
+@@ -524,33 +530,18 @@
+       result.readConcern = readConcern;
+     }
+ 
+-    let writeConcern = WriteConcern.fromOptions(options) ?? parent?.writeConcern;
++    const writeConcern = WriteConcern.fromOptions(options) ?? parent?.writeConcern;
+     if (writeConcern) {
+-      if (timeoutMS != null) {
+-        writeConcern = WriteConcern.fromOptions({
+-          writeConcern: {
+-            ...writeConcern,
+-            wtimeout: undefined,
+-            wtimeoutMS: undefined
+-          }
+-        });
+-      }
+       result.writeConcern = writeConcern;
+     }
+   }
+ 
+-  result.timeoutMS = timeoutMS;
++  // timeoutMS is a no-op, so it is never propagated to the operation
++  result.timeoutMS = undefined;
+ 
+   const readPreference = ReadPreference.fromOptions(options) ?? parent?.readPreference;
+   if (readPreference) {
+     result.readPreference = readPreference;
+-  }
+-
+-  const isConvenientTransaction = session?.explicit && session?.timeoutContext != null;
+-  if (isConvenientTransaction && options?.timeoutMS != null) {
+-    throw new MongoInvalidArgumentError(
+-      'An operation cannot be given a timeoutMS setting when inside a withTransaction call that has a timeoutMS setting'
+-    );
+   }
+ 
+   return result;
