@@ -1,7 +1,7 @@
-# gcc-12 : 12.3.0-1ubuntu1~22.04.3.aikido.5
+# gcc-12 : 12.3.0-1ubuntu1~22.04.5.aikido.9
 
-This patch is based on gcc-12 version 12.3.0-1ubuntu1~22.04.3.aikido.5, which is available at:
-https://sources.debian.org/src/gcc-12/12.3.0-1ubuntu1~22.04.3/
+This patch is based on gcc-12 version 12.3.0-1ubuntu1~22.04.5.aikido.9, which is available at:
+https://sources.debian.org/src/gcc-12/12.3.0-1ubuntu1~22.04.5/
 
 ## Affected CVEs:
 - CVE-2022-27943
