@@ -1,3 +1,880 @@
+Description: CVE-2026-150630 - Stop the Apache request after a bailout in an include (also fixes CVE-2026-151113)
+ A fatal error (zend_bailout()) in a PHP include that runs through an Apache
+ subrequest (virtual(), SSI #include) longjmps out of Apache's own call stack
+ and can crash the worker or let the including script resume on a request that
+ is already broken. The bailout is now deferred until Apache returns to PHP and
+ then resumed (php_apache_resume_bailout()). Output written after Apache has
+ ended the response is discarded.
+ .
+ CVE-2026-151113 (GHSA-6mvj-rw88-vq2q, ErrorDocument reentry) is fixed by this
+ same patch: an Apache error response raised while PHP is still running is no
+ longer handled by re-entering php_handler() on the live request. It is
+ deferred until PHP has finished with the request.
+ .
+ This single patch is the superset of the upstream php-src commits 4a994a78f16
+ (GHSA-6mvj-rw88-vq2q) and d073b3580cc (GHSA-q3c8-9r63-7m6r). Both change the
+ same hunks of php_apache.h, php_functions.c and sapi_apache2.c, so they cannot
+ be applied one after the other. Backported to PHP 7.4: the PHP 8.3+ only
+ EG(record_errors) handling is not needed, and php_main.h is included in
+ php_functions.c for php_handle_aborted_connection().
+Origin: backport, https://github.com/php/php-src/commit/d073b3580cc44ca76a2f54a9cb16b8bad62e87cd, https://github.com/php/php-src/commit/4a994a78f1614a1a2f1cc26ba45fe30bc332eade (backported to 7.4.3)
+Author: Root.io Patch Bot <patches@root.io>
+Last-Update: 2026-12-18
+---
+diff --git a/sapi/apache2handler/php_apache.h b/sapi/apache2handler/php_apache.h
+index 423ada1..87c6e8c 100644
+--- a/sapi/apache2handler/php_apache.h
++++ b/sapi/apache2handler/php_apache.h
+@@ -42,15 +42,39 @@ extern char *apache2_php_ini_path_override;
+ typedef struct php_struct {
+ 	int state;
+ 	request_rec *r;
++	request_rec *request;
+ 	apr_bucket_brigade *brigade;
+ 	/* stat structure of the current file */
+ 	zend_stat_t finfo;
+-	/* Whether or not we've processed PHP in the output filters yet. */
+-	int request_processed;
+ 	/* final content type */
+ 	char *content_type;
++	/* Defer Apache errors until request shutdown. */
++	struct ap_filter_t *request_error_filter;
++	struct ap_filter_t *response_filter;
++	int request_error;
++	zend_bool response_started;
++	zend_bool response_finished;
++	request_rec *deferred_request;
++	const char *deferred_handler;
++	struct ap_filter_t *deferred_filter;
++	int deferred_keepalive;
++	/* Defer the bailout of an include until Apache returns. */
++	zend_bool bailout;
+ } php_struct;
+ 
++static inline zend_bool php_apache_request_interrupted(php_struct *ctx)
++{
++	return ctx->request_error || ctx->deferred_request || ctx->response_finished;
++}
++
++static inline void php_apache_resume_bailout(php_struct *ctx)
++{
++	if (ctx->bailout) {
++		ctx->bailout = 0;
++		zend_bailout();
++	}
++}
++
+ void *merge_php_config(apr_pool_t *p, void *base_conf, void *new_conf);
+ void *create_php_config(apr_pool_t *p, char *dummy);
+ char *get_php_config(void *conf, char *name, size_t name_len);
+diff --git a/sapi/apache2handler/php_functions.c b/sapi/apache2handler/php_functions.c
+index c82b93f..9b8fd58 100644
+--- a/sapi/apache2handler/php_functions.c
++++ b/sapi/apache2handler/php_functions.c
+@@ -19,6 +19,7 @@
+ #define ZEND_INCLUDE_FULL_WINDOWS_HEADERS
+ 
+ #include "php.h"
++#include "php_main.h"
+ #include "zend_smart_str.h"
+ #include "ext/standard/info.h"
+ #include "ext/standard/head.h"
+@@ -72,10 +73,16 @@ PHP_FUNCTION(virtual)
+ 	char *filename;
+ 	size_t filename_len;
+ 	request_rec *rr;
++	php_struct *ctx = SG(server_context);
++	int flush_status = 0, status;
+ 
+ 	if (zend_parse_parameters(ZEND_NUM_ARGS(), "p", &filename, &filename_len) == FAILURE) {
+ 		return;
+ 	}
++	if (php_apache_request_interrupted(ctx) || ctx->bailout) {
++		php_apache_resume_bailout(ctx);
++		RETURN_FALSE;
++	}
+ 
+ 	if (!(rr = php_apache_lookup_uri(filename))) {
+ 		php_error_docref(NULL, E_WARNING, "Unable to include '%s' - URI lookup failed", filename);
+@@ -94,14 +101,33 @@ PHP_FUNCTION(virtual)
+ 
+ 	/* Ensure that the ap_r* layer for the main request is flushed, to
+ 	 * work around http://issues.apache.org/bugzilla/show_bug.cgi?id=17629 */
+-	ap_rflush(rr->main);
+-
+-	if (ap_run_sub_req(rr)) {
+-		php_error_docref(NULL, E_WARNING, "Unable to include '%s' - request execution failed", filename);
++	if (!php_apache_request_interrupted(ctx)) {
++		flush_status = ap_rflush(rr->main);
++	}
++	if (php_apache_request_interrupted(ctx) || ctx->bailout) {
+ 		ap_destroy_sub_req(rr);
++		php_apache_resume_bailout(ctx);
++		if (flush_status < 0) {
++			php_handle_aborted_connection();
++		}
+ 		RETURN_FALSE;
+ 	}
++	if (flush_status < 0) {
++		if (!PG(ignore_user_abort)) {
++			ap_destroy_sub_req(rr);
++			php_handle_aborted_connection();
++			RETURN_FALSE;
++		}
++		php_handle_aborted_connection();
++	}
++
++	status = ap_run_sub_req(rr);
+ 	ap_destroy_sub_req(rr);
++	php_apache_resume_bailout(ctx);
++	if (status) {
++		php_error_docref(NULL, E_WARNING, "Unable to include '%s' - request execution failed", filename);
++		RETURN_FALSE;
++	}
+ 	RETURN_TRUE;
+ }
+ /* }}} */
+diff --git a/sapi/apache2handler/sapi_apache2.c b/sapi/apache2handler/sapi_apache2.c
+index b0d80c9..c03b240 100644
+--- a/sapi/apache2handler/sapi_apache2.c
++++ b/sapi/apache2handler/sapi_apache2.c
+@@ -57,6 +57,14 @@
+ #define PHP_SOURCE_MAGIC_TYPE "application/x-httpd-php-source"
+ #define PHP_SCRIPT "php7-script"
+ 
++static ap_filter_rec_t *php_request_error_filter_handle;
++static ap_filter_rec_t *php_response_filter_handle;
++static ap_filter_rec_t *php_deferred_request_filter_handle;
++/* SG(server_context) does not track the full request lifetime. */
++ZEND_TLS php_struct *php_apache_active_request;
++
++enum { PHP_APACHE_STARTING, PHP_APACHE_RUNNING };
++
+ /* A way to specify the location of the php.ini dir in an apache directive */
+ char *apache2_php_ini_path_override = NULL;
+ #if defined(PHP_WIN32) && defined(ZTS)
+@@ -68,11 +76,17 @@ php_apache_sapi_ub_write(const char *str, size_t str_length)
+ {
+ 	request_rec *r;
+ 	php_struct *ctx;
++	int status;
+ 
+ 	ctx = SG(server_context);
+ 	r = ctx->r;
+ 
+-	if (ap_rwrite(str, str_length, r) < 0) {
++	if (php_apache_request_interrupted(ctx)) {
++		return str_length;
++	}
++	status = ap_rwrite(str, str_length, r);
++	php_apache_resume_bailout(ctx);
++	if (status < 0) {
+ 		php_handle_aborted_connection();
+ 	}
+ 
+@@ -87,6 +101,10 @@ php_apache_sapi_header_handler(sapi_header_struct *sapi_header, sapi_header_op_e
+ 
+ 	ctx = SG(server_context);
+ 
++	if (php_apache_request_interrupted(ctx)) {
++		return 0;
++	}
++
+ 	switch (op) {
+ 		case SAPI_HEADER_DELETE:
+ 			apr_table_unset(ctx->r->headers_out, sapi_header->header);
+@@ -147,6 +165,14 @@ php_apache_sapi_send_headers(sapi_headers_struct *sapi_headers)
+ 	php_struct *ctx = SG(server_context);
+ 	const char *sline = SG(sapi_headers).http_status_line;
+ 
++	if (php_apache_request_interrupted(ctx)) {
++		if (ctx->content_type) {
++			efree(ctx->content_type);
++			ctx->content_type = NULL;
++		}
++		return SAPI_HEADER_SENT_SUCCESSFULLY;
++	}
++
+ 	ctx->r->status = SG(sapi_headers).http_response_code;
+ 
+ 	/* httpd requires that r->status_line is set to the first digit of
+@@ -178,6 +204,7 @@ php_apache_sapi_read_post(char *buf, size_t count_bytes)
+ 	php_struct *ctx = SG(server_context);
+ 	request_rec *r;
+ 	apr_bucket_brigade *brigade;
++	apr_status_t status = APR_SUCCESS;
+ 
+ 	r = ctx->r;
+ 	brigade = ctx->brigade;
+@@ -189,7 +216,7 @@ php_apache_sapi_read_post(char *buf, size_t count_bytes)
+ 	 * need to make sure that if data is available we fill the buffer completely.
+ 	 */
+ 
+-	while (ap_get_brigade(r->input_filters, brigade, AP_MODE_READBYTES, APR_BLOCK_READ, len) == APR_SUCCESS) {
++	while ((status = ap_get_brigade(r->input_filters, brigade, AP_MODE_READBYTES, APR_BLOCK_READ, len)) == APR_SUCCESS) {
+ 		apr_brigade_flatten(brigade, buf, &len);
+ 		apr_brigade_cleanup(brigade);
+ 		tlen += len;
+@@ -199,9 +226,59 @@ php_apache_sapi_read_post(char *buf, size_t count_bytes)
+ 		buf += len;
+ 		len = count_bytes - tlen;
+ 	}
++	php_apache_resume_bailout(ctx);
++
++	if (status != APR_SUCCESS) {
++		return 0;
++	}
+ 
+ 	return tlen;
+ }
++static apr_status_t php_apache_request_error_filter(ap_filter_t *f, apr_bucket_brigade *brigade)
++{
++	php_struct *ctx = f->ctx;
++	apr_bucket *bucket;
++
++	if (!ctx) {
++		ap_remove_output_filter(f);
++		return ap_pass_brigade(f->next, brigade);
++	}
++	if (php_apache_request_interrupted(ctx)) {
++		/* Discard output from the failed request. */
++		apr_brigade_cleanup(brigade);
++		return APR_SUCCESS;
++	}
++
++	for (bucket = APR_BRIGADE_FIRST(brigade);
++			bucket != APR_BRIGADE_SENTINEL(brigade);
++			bucket = APR_BUCKET_NEXT(bucket)) {
++		if (AP_BUCKET_IS_ERROR(bucket) && !ctx->response_started) {
++			/* Defer Apache error handling. */
++			ctx->request_error = ((ap_bucket_error *) bucket->data)->status;
++			apr_brigade_cleanup(brigade);
++			return AP_FILTER_ERROR;
++		}
++		if (APR_BUCKET_IS_EOS(bucket) && !f->r->main) {
++			/* Apache ended the response of the main request, discard later output. */
++			ctx->response_finished = 1;
++			break;
++		}
++	}
++
++	return ap_pass_brigade(f->next, brigade);
++}
++
++static apr_status_t php_apache_response_filter(ap_filter_t *f, apr_bucket_brigade *brigade)
++{
++	php_struct *ctx = f->ctx;
++
++	if (!ctx) {
++		ap_remove_output_filter(f);
++	} else if (!APR_BRIGADE_EMPTY(brigade)) {
++		ctx->response_started = 1;
++	}
++	return ap_pass_brigade(f->next, brigade);
++}
+ 
+ static zend_stat_t*
+ php_apache_sapi_get_stat(void)
+@@ -280,12 +357,11 @@ php_apache_sapi_flush(void *server_context)
+ {
+ 	php_struct *ctx;
+ 	request_rec *r;
++	int status;
+ 
+ 	ctx = server_context;
+ 
+-	/* If we haven't registered a server_context yet,
+-	 * then don't bother flushing. */
+-	if (!server_context) {
++	if (!ctx || php_apache_request_interrupted(ctx)) {
+ 		return;
+ 	}
+ 
+@@ -296,7 +372,9 @@ php_apache_sapi_flush(void *server_context)
+ 	r->status = SG(sapi_headers).http_response_code;
+ 	SG(headers_sent) = 1;
+ 
+-	if (ap_rflush(r) < 0 || r->connection->aborted) {
++	status = ap_rflush(r);
++	php_apache_resume_bailout(ctx);
++	if (status < 0 || r->connection->aborted) {
+ 		php_handle_aborted_connection();
+ 	}
+ }
+@@ -564,6 +642,74 @@ typedef struct {
+ 	}
+ }
+ 
++static apr_status_t php_deferred_request_filter(ap_filter_t *f, apr_bucket_brigade *brigade)
++{
++	php_struct *ctx = f->ctx;
++	apr_bucket *bucket;
++
++	if (!ctx) {
++		ap_remove_output_filter(f);
++		return ap_pass_brigade(f->next, brigade);
++	}
++	for (bucket = APR_BRIGADE_FIRST(brigade);
++			bucket != APR_BRIGADE_SENTINEL(brigade);
++			bucket = APR_BUCKET_NEXT(bucket)) {
++		if (AP_BUCKET_IS_ERROR(bucket)) {
++			/* A failed body read must keep the connection closed. */
++			ctx->deferred_keepalive = AP_CONN_CLOSE;
++			break;
++		}
++	}
++	apr_brigade_cleanup(brigade);
++	return APR_SUCCESS;
++}
++
++static zend_bool php_apache_is_php_handler(request_rec *r)
++{
++	return r->handler && (!strcmp(r->handler, PHP_MAGIC_TYPE)
++		|| !strcmp(r->handler, PHP_SOURCE_MAGIC_TYPE) || !strcmp(r->handler, PHP_SCRIPT));
++}
++
++/* Subrequests of the active request are includes, even through SSI or internal redirects. */
++static zend_bool php_apache_is_include(request_rec *r, php_struct *ctx)
++{
++	request_rec *main;
++
++	if (strcmp(r->protocol, "INCLUDED")) {
++		return 0;
++	}
++	for (main = r->main; main; main = main->main) {
++		if (main == ctx->r || main == ctx->request) {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++static int php_apache_defer_request(request_rec *r, php_struct *ctx)
++{
++	ap_filter_t *filter;
++
++	if (r->pool != ctx->request->pool || !r->prev) {
++		ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
++			"Nested PHP request cannot run inside the active PHP request");
++		return HTTP_INTERNAL_SERVER_ERROR;
++	}
++	/* Input errors follow the latest internal redirect. */
++	filter = ap_add_output_filter_handle(
++		php_deferred_request_filter_handle, ctx, r, r->connection);
++	if (!ctx->deferred_request) {
++		ctx->deferred_request = r;
++		ctx->deferred_handler = r->handler;
++		ctx->deferred_filter = filter;
++		ctx->deferred_keepalive = r->connection->keepalive;
++	}
++	/* Apache must not finalize this response or discard the request body yet. */
++	r->connection->keepalive = AP_CONN_CLOSE;
++	r->eos_sent = 1;
++	return DONE;
++}
++
+ static int php_handler(request_rec *r)
+ {
+ 	php_struct * volatile ctx;
+@@ -572,6 +718,8 @@ static int php_handler(request_rec *r)
+ 	apr_bucket *bucket;
+ 	apr_status_t rv;
+ 	request_rec * volatile parent_req = NULL;
++	zval *vm_stack_top;
++	zend_execute_data *current_execute_data;
+ #ifdef ZTS
+ 	/* initial resource fetch */
+ 	(void)ts_resource(0);
+@@ -584,10 +732,22 @@ static int php_handler(request_rec *r)
+ 
+ 	conf = ap_get_module_config(r->per_dir_config, &php7_module);
+ 
+-	/* apply_config() needs r in some cases, so allocate server_context early */
+-	ctx = SG(server_context);
+-	if (ctx == NULL || (ctx && ctx->request_processed && !strcmp(r->protocol, "INCLUDED"))) {
+-normal:
++	ctx = php_apache_active_request;
++	if (ctx) {
++		if (!php_apache_is_php_handler(r)
++				&& (!r->handler || strcmp(r->handler, "text/html")
++					|| !(r->finfo.protection & APR_UEXECUTE))) {
++			return DECLINED;
++		}
++		if (php_apache_request_interrupted(ctx) || ctx->bailout
++				|| ctx->state == PHP_APACHE_STARTING || !EG(active)
++				|| !php_apache_is_include(r, ctx)) {
++			return php_apache_defer_request(r, ctx);
++		}
++	}
++
++	/* apply_config() needs r in some cases. */
++	if (ctx == NULL) {
+ 		ctx = SG(server_context) = apr_pcalloc(r->pool, sizeof(*ctx));
+ 		/* register a cleanup so we clear out the SG(server_context)
+ 		 * after each request. Note: We pass in the pointer to the
+@@ -595,6 +755,7 @@ normal:
+ 		 */
+ 		apr_pool_cleanup_register(r->pool, (void *)&SG(server_context), php_server_context_cleanup, apr_pool_cleanup_null);
+ 		ctx->r = r;
++		ctx->request = r;
+ 		ctx = NULL; /* May look weird to null it here, but it is to catch the right case in the first_try later on */
+ 	} else {
+ 		parent_req = ctx->r;
+@@ -602,9 +763,9 @@ normal:
+ 	}
+ 	apply_config(conf);
+ 
+-	if (strcmp(r->handler, PHP_MAGIC_TYPE) && strcmp(r->handler, PHP_SOURCE_MAGIC_TYPE) && strcmp(r->handler, PHP_SCRIPT)) {
++	if (!php_apache_is_php_handler(r)) {
+ 		/* Check for xbithack in this case. */
+-		if (!AP2(xbithack) || strcmp(r->handler, "text/html") || !(r->finfo.protection & APR_UEXECUTE)) {
++		if (!AP2(xbithack) || !r->handler || strcmp(r->handler, "text/html") || !(r->finfo.protection & APR_UEXECUTE)) {
+ 			PHPAP_INI_OFF;
+ 			return DECLINED;
+ 		}
+@@ -645,39 +806,35 @@ normal:
+ 		ap_add_cgi_vars(r);
+ 	}
+ 
+-zend_first_try {
++if (ctx == NULL) {
++	EG(bailout) = NULL;
++}
++vm_stack_top = EG(vm_stack_top);
++current_execute_data = EG(current_execute_data);
++zend_try {
+ 
+ 	if (ctx == NULL) {
++		request_rec *response = r;
++
++		while (response->main) {
++			response = response->main;
++		}
+ 		brigade = apr_brigade_create(r->pool, r->connection->bucket_alloc);
+ 		ctx = SG(server_context);
+ 		ctx->brigade = brigade;
+-
+-		if (php_apache_request_ctor(r, ctx)!=SUCCESS) {
++		ctx->response_started = response->sent_bodyct || response->eos_sent;
++		ctx->response_filter = ap_add_output_filter_handle(
++			php_response_filter_handle, ctx, response, response->connection);
++		ctx->request_error_filter = ap_add_output_filter_handle(
++			php_request_error_filter_handle, ctx, r, r->connection);
++
++		php_apache_active_request = ctx;
++		if (php_apache_request_ctor(r, ctx) != SUCCESS
++				|| php_apache_request_interrupted(ctx)) {
+ 			zend_bailout();
+ 		}
++		ctx->state = PHP_APACHE_RUNNING;
+ 	} else {
+-		if (!parent_req) {
+-			parent_req = ctx->r;
+-		}
+-		if (parent_req && parent_req->handler &&
+-				strcmp(parent_req->handler, PHP_MAGIC_TYPE) &&
+-				strcmp(parent_req->handler, PHP_SOURCE_MAGIC_TYPE) &&
+-				strcmp(parent_req->handler, PHP_SCRIPT)) {
+-			if (php_apache_request_ctor(r, ctx)!=SUCCESS) {
+-				zend_bailout();
+-			}
+-		}
+-
+-		/*
+-		 * check if coming due to ErrorDocument
+-		 * We make a special exception of 413 (Invalid POST request) as the invalidity of the request occurs
+-		 * during processing of the request by PHP during POST processing. Therefor we need to re-use the exiting
+-		 * PHP instance to handle the request rather then creating a new one.
+-		*/
+-		if (parent_req && parent_req->status != HTTP_OK && parent_req->status != 413 && strcmp(r->protocol, "INCLUDED")) {
+-			parent_req = NULL;
+-			goto normal;
+-		}
+ 		ctx->r = r;
+ 		brigade = ctx->brigade;
+ 	}
+@@ -706,12 +863,55 @@ zend_first_try {
+ 			apr_psprintf(ctx->r->pool, "%" APR_SIZE_T_FMT, zend_memory_peak_usage(1)));
+ 	}
+ 
++} zend_catch {
++	if (parent_req && EG(vm_stack_top) != vm_stack_top) {
++		/* The request cannot continue after a bailout in a running include. */
++		ctx->bailout = 1;
++	} else if (parent_req) {
++		/* The including script continues, so restore what the bailout has reset. */
++		EG(current_execute_data) = current_execute_data;
++	}
+ } zend_end_try();
+ 
+ 	if (!parent_req) {
+ 		php_apache_request_dtor(r);
+-		ctx->request_processed = 1;
++		php_apache_active_request = NULL;
++		ap_remove_output_filter(ctx->request_error_filter);
++		ap_remove_output_filter(ctx->response_filter);
+ 		apr_brigade_cleanup(brigade);
++		if (ctx->deferred_request) {
++			request_rec *deferred = ctx->deferred_request;
++			request_rec *prev;
++			const char *handler = deferred->handler;
++			int status;
++
++			ap_remove_output_filter(ctx->deferred_filter);
++			deferred->connection->keepalive = ctx->deferred_keepalive;
++			for (prev = deferred; prev; prev = prev->prev) {
++				prev->eos_sent = 0;
++			}
++			apr_pool_cleanup_run(r->pool, (void *)&SG(server_context), php_server_context_cleanup);
++			/* Its filters were already inserted and initialized. */
++			deferred->handler = ctx->deferred_handler;
++			status = ap_run_handler(deferred);
++			deferred->handler = handler;
++			/* ap_die() finalizes the request for OK only since Apache 2.4.16. */
++			if (status == OK || status == DONE) {
++				ap_finalize_request_protocol(deferred);
++			} else {
++				ap_die(status == DECLINED ? HTTP_INTERNAL_SERVER_ERROR : status, deferred);
++			}
++			return DONE;
++		}
++		if (ctx->request_error) {
++			/* Run Apache error handling after PHP shutdown. */
++			apr_pool_cleanup_run(r->pool, (void *)&SG(server_context), php_server_context_cleanup);
++			return ctx->request_error;
++		}
++		if (ctx->response_finished) {
++			apr_pool_cleanup_run(r->pool, (void *)&SG(server_context), php_server_context_cleanup);
++			return OK;
++		}
+ 		bucket = apr_bucket_eos_create(r->connection->bucket_alloc);
+ 		APR_BRIGADE_INSERT_TAIL(brigade, bucket);
+ 
+@@ -744,6 +944,12 @@ static void php_apache_signal_init(apr_pool_t *pchild, server_rec *s)
+ 
+ void php_ap2_register_hook(apr_pool_t *p)
+ {
++	php_response_filter_handle = ap_register_output_filter(
++		"PHP_RESPONSE", php_apache_response_filter, NULL, AP_FTYPE_PROTOCOL + 1);
++	php_deferred_request_filter_handle = ap_register_output_filter(
++		"PHP_DEFERRED_REQUEST", php_deferred_request_filter, NULL, AP_FTYPE_RESOURCE - 1);
++	php_request_error_filter_handle = ap_register_output_filter(
++		"PHP_REQUEST_ERROR", php_apache_request_error_filter, NULL, AP_FTYPE_RESOURCE - 1);
+ 	ap_hook_pre_config(php_pre_config, NULL, NULL, APR_HOOK_MIDDLE);
+ 	ap_hook_post_config(php_apache_server_startup, NULL, NULL, APR_HOOK_MIDDLE);
+ 	ap_hook_handler(php_handler, NULL, NULL, APR_HOOK_MIDDLE);
+Description: CVE-2026-151070 - SQL injection with gb18030 in mysqlnd escaping
+ A gb18030 lead byte that does not start a valid character was left unescaped
+ by mysqlnd. The server then read it together with the backslash added before
+ the following quote as one character, so the quote ended the string literal.
+ mysqlnd_mbcharlen_gb18030() now treats every lead byte as the start of a 2 or
+ 4 byte character and every other byte as a single byte, so such a lead byte is
+ escaped as it is for the other charsets. This affects
+ mysqli_real_escape_string(), PDO::quote() and PDO emulated prepares.
+ .
+ The code change is identical to upstream php-src commit cde3a16445b
+ (GHSA-2pc2-jj6q-5rph); the tests of that commit are not included.
+Origin: upstream, https://github.com/php/php-src/commit/cde3a16445bf2f61a3f373b1583ec753a03314af
+Author: Root.io Patch Bot <patches@root.io>
+Last-Update: 2026-12-18
+---
+diff --git a/ext/mysqlnd/mysqlnd_charset.c b/ext/mysqlnd/mysqlnd_charset.c
+index 729cdcd..386f65e 100644
+--- a/ext/mysqlnd/mysqlnd_charset.c
++++ b/ext/mysqlnd/mysqlnd_charset.c
+@@ -439,20 +439,8 @@ static unsigned int mysqlnd_mbcharlen_utf32(const unsigned int utf32 __attribute
+ 
+ static unsigned int mysqlnd_mbcharlen_gb18030(const unsigned int c)
+ {
+-	if (c <= 0xFF) {
+-		return !is_gb18030_odd(c);
+-	}
+-	if (c > 0xFFFF || !is_gb18030_odd((c >> 8) & 0xFF)) {
+-		return 0;
+-	}
+-	if (is_gb18030_even_2((c & 0xFF))) {
+-	    return 2;
+-	}
+-	if (is_gb18030_even_4((c & 0xFF))) {
+-		return 4;
+-	}
+-
+-	return 0;
++	/* A lead byte starts a 2 or 4 byte character. */
++	return (is_gb18030_odd(c)) ? 2 : 1;
+ }
+ 
+ 
+Description: CVE-2026-128988 - Neutralize multibyte shell syntax in escapeshellcmd() and escapeshellarg()
+ PHP and the shell may decode a command with different charsets. A shell
+ metacharacter can then hide as a trail byte of a multibyte character, or the
+ shell can read the escaping backslash as the trail byte of one. On POSIX a
+ multibyte character that holds an ASCII byte other than a digit is now escaped
+ one byte at a time, an empty quoted string is put between a high-bit byte and
+ the escaping backslash (and before a digit that can continue a GB18030
+ character), and the lead byte of a character that only BSD libc accepts is
+ skipped. The output buffer is sized for the worst case of 4 bytes per input byte.
+ .
+ The multibyte conversion state is also reset at the start of each call, so a
+ partial character left in the mbrlen() state can no longer empty or hang a
+ later call (GHSA-m3cg-vcm6-v2vc, CVE-2026-150185).
+ .
+ This is a PHP 7.4 backport of the POSIX part of upstream php-src commit
+ e7c7902e537 (GHSA-8w5p-3fr7-83xp, GHSA-m3cg-vcm6-v2vc). The Windows code page
+ handling and the proc_open() change are not needed on Linux and are not
+ backported. The expected output of sapi/cli/tests/bug44564.phpt is updated
+ as in the upstream commit, because escapeshellcmd() now splits a lead byte
+ from the escaping backslash with an empty quoted string.
+Origin: backport, https://github.com/php/php-src/commit/e7c7902e537678bbbf24a029591dfd6d38ac2810 (backported to 7.4.3)
+Author: Root.io Patch Bot <patches@root.io>
+Last-Update: 2026-12-18
+---
+diff --git a/ext/standard/exec.c b/ext/standard/exec.c
+index db92ea72..527884b8 100644
+--- a/ext/standard/exec.c
++++ b/ext/standard/exec.c
+@@ -280,6 +280,55 @@ PHP_FUNCTION(passthru)
+ }
+ /* }}} */
+ 
++#ifndef PHP_WIN32
++/* Check whether a multibyte character has a byte that the shell can read as syntax. */
++static zend_bool php_escape_shell_mb_has_syntax(const char *s, int len)
++{
++	for (int i = 0; i < len; i++) {
++		if ((unsigned char) s[i] < 0x80 && !ZEND_IS_DIGIT(s[i])) {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++/* No multibyte encoding has trail bytes below 0x30, but BSD libc accepts any trail byte for GBK, Big5, Shift_JIS and EUC. */
++static zend_bool php_escape_shell_mb_is_bogus(const char *s, int len)
++{
++	for (int i = 1; i < len; i++) {
++		unsigned char c = (unsigned char) s[i];
++
++		/* Longer characters have no ASCII bytes other than digits either. */
++		if (c < 0x30 || (len > 2 && c < 0x80 && !ZEND_IS_DIGIT(c))) {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++/* Split a digit from a preceding lead byte, as they can start a GB18030 character. */
++static size_t php_escape_shell_split_digit(char *out, size_t y, char quote)
++{
++	if (y > 1 && ZEND_IS_DIGIT(out[y - 1]) && (unsigned char) out[y - 2] >= 0x80) {
++		out[y + 1] = out[y - 1];
++		out[y - 1] = quote;
++		out[y] = quote;
++		y += 2;
++	}
++	return y;
++}
++
++/* Keep a preceding lead byte from taking the next byte as part of its character. */
++static size_t php_escape_shell_cmd_sync(char *out, size_t y, char quote)
++{
++	if (y > 0 && (unsigned char) out[y - 1] >= 0x80) {
++		out[y++] = quote;
++		out[y++] = quote;
++	}
++	return y;
++}
++#endif
++
+ /* {{{ php_escape_shell_cmd
+    Escape all chars that could possibly be used to
+    break out of a shell command
+@@ -293,10 +342,12 @@ PHPAPI zend_string *php_escape_shell_cmd(char *str)
+ {
+ 	register size_t x, y;
+ 	size_t l = strlen(str);
+-	uint64_t estimate = (2 * (uint64_t)l) + 1;
++	uint64_t estimate = (4 * (uint64_t)l) + 1;
+ 	zend_string *cmd;
+ #ifndef PHP_WIN32
+ 	char *p = NULL;
++	/* End of the last multibyte character in str. */
++	size_t mb_end = 0;
+ #endif
+ 
+ 	/* max command line length - two single quotes - \0 byte length */
+@@ -305,21 +356,53 @@ PHPAPI zend_string *php_escape_shell_cmd(char *str)
+ 		return ZSTR_EMPTY_ALLOC();
+ 	}
+ 
+-	cmd = zend_string_safe_alloc(2, l, 0, 0);
++	cmd = zend_string_safe_alloc(4, l, 0, 0);
++#ifndef PHP_WIN32
++	/* Do not continue a character left incomplete by an earlier call. */
++	php_mb_reset();
++#endif
+ 
+ 	for (x = 0, y = 0; x < l; x++) {
++#ifndef PHP_WIN32
++		int mb_len = x < mb_end ? 1 : php_mblen(str + x, (l - x));
++#else
+ 		int mb_len = php_mblen(str + x, (l - x));
++#endif
+ 
+ 		/* skip non-valid multibyte characters */
+ 		if (mb_len < 0) {
++#ifndef PHP_WIN32
++			php_mb_reset();
++#endif
+ 			continue;
+-		} else if (mb_len > 1) {
++		}
++#ifndef PHP_WIN32
++		if (mb_len > 1) {
++			/* Skip the lead byte of a character the libc should have rejected, as glibc does. */
++			if (php_escape_shell_mb_is_bogus(str + x, mb_len)) {
++				php_mb_reset();
++				continue;
++			}
++			mb_end = x + mb_len;
++			/* Escape each byte of a character that can hold shell syntax. */
++			if (php_escape_shell_mb_has_syntax(str + x, mb_len)) {
++				mb_len = 1;
++			}
++		}
++#endif
++		if (mb_len > 1) {
+ 			memcpy(ZSTR_VAL(cmd) + y, str + x, mb_len);
+ 			y += mb_len;
+ 			x += mb_len - 1;
+ 			continue;
+ 		}
+ 
++#ifndef PHP_WIN32
++		/* A digit after a lead byte can start a GB18030 character that takes the next byte. */
++		if (ZEND_IS_DIGIT(str[x])) {
++			y = php_escape_shell_cmd_sync(ZSTR_VAL(cmd), y, p ? *p : '\'');
++		}
++#endif
+ 		switch (str[x]) {
+ #ifndef PHP_WIN32
+ 			case '"':
+@@ -329,6 +412,7 @@ PHPAPI zend_string *php_escape_shell_cmd(char *str)
+ 				} else if (p && *p == str[x]) {
+ 					p = NULL;
+ 				} else {
++					y = php_escape_shell_cmd_sync(ZSTR_VAL(cmd), y, p ? *p : '\'');
+ 					ZSTR_VAL(cmd)[y++] = '\\';
+ 				}
+ 				ZSTR_VAL(cmd)[y++] = str[x];
+@@ -366,6 +450,15 @@ PHPAPI zend_string *php_escape_shell_cmd(char *str)
+ #ifdef PHP_WIN32
+ 				ZSTR_VAL(cmd)[y++] = '^';
+ #else
++				if (p && x < mb_end) {
++					/* Leave the quoted string, where the backslash would be kept. */
++					ZSTR_VAL(cmd)[y++] = *p;
++					ZSTR_VAL(cmd)[y++] = '\\';
++					ZSTR_VAL(cmd)[y++] = str[x];
++					ZSTR_VAL(cmd)[y++] = *p;
++					break;
++				}
++				y = php_escape_shell_cmd_sync(ZSTR_VAL(cmd), y, p ? *p : '\'');
+ 				ZSTR_VAL(cmd)[y++] = '\\';
+ #endif
+ 				/* fall-through */
+@@ -402,6 +495,10 @@ PHPAPI zend_string *php_escape_shell_arg(char *str)
+ 	size_t l = strlen(str);
+ 	zend_string *cmd;
+ 	uint64_t estimate = (4 * (uint64_t)l) + 3;
++#ifndef PHP_WIN32
++	/* End of the last multibyte character in str and of the last one in the output, which is not split. */
++	size_t mb_end = 0, mb_out = 0;
++#endif
+ 
+ 	/* max command line length - two single quotes - \0 byte length */
+ 	if (l > cmd_max_len - 2 - 1) {
+@@ -414,19 +511,46 @@ PHPAPI zend_string *php_escape_shell_arg(char *str)
+ #ifdef PHP_WIN32
+ 	ZSTR_VAL(cmd)[y++] = '"';
+ #else
++	/* Do not continue a character left incomplete by an earlier call. */
++	php_mb_reset();
+ 	ZSTR_VAL(cmd)[y++] = '\'';
+ #endif
+ 
+ 	for (x = 0; x < l; x++) {
++#ifndef PHP_WIN32
++		int mb_len = x < mb_end ? 1 : php_mblen(str + x, (l - x));
++#else
+ 		int mb_len = php_mblen(str + x, (l - x));
++#endif
+ 
+ 		/* skip non-valid multibyte characters */
+ 		if (mb_len < 0) {
++#ifndef PHP_WIN32
++			php_mb_reset();
++#endif
+ 			continue;
+-		} else if (mb_len > 1) {
++		}
++#ifndef PHP_WIN32
++		if (mb_len > 1) {
++			/* Skip the lead byte of a character the libc should have rejected, as glibc does. */
++			if (php_escape_shell_mb_is_bogus(str + x, mb_len)) {
++				php_mb_reset();
++				continue;
++			}
++			mb_end = x + mb_len;
++			/* Escape each byte of a character that can hold a quote. */
++			if (php_escape_shell_mb_has_syntax(str + x, mb_len)) {
++				mb_len = 1;
++			}
++		}
++#endif
++		if (mb_len > 1) {
+ 			memcpy(ZSTR_VAL(cmd) + y, str + x, mb_len);
+ 			y += mb_len;
+ 			x += mb_len - 1;
++#ifndef PHP_WIN32
++			mb_out = y;
++#endif
+ 			continue;
+ 		}
+ 
+@@ -439,6 +563,9 @@ PHPAPI zend_string *php_escape_shell_arg(char *str)
+ 			break;
+ #else
+ 		case '\'':
++			if (y != mb_out) {
++				y = php_escape_shell_split_digit(ZSTR_VAL(cmd), y, '\'');
++			}
+ 			ZSTR_VAL(cmd)[y++] = '\'';
+ 			ZSTR_VAL(cmd)[y++] = '\\';
+ 			ZSTR_VAL(cmd)[y++] = '\'';
+@@ -459,6 +586,9 @@ PHPAPI zend_string *php_escape_shell_arg(char *str)
+ 
+ 	ZSTR_VAL(cmd)[y++] = '"';
+ #else
++	if (y != mb_out) {
++		y = php_escape_shell_split_digit(ZSTR_VAL(cmd), y, '\'');
++	}
+ 	ZSTR_VAL(cmd)[y++] = '\'';
+ #endif
+ 	ZSTR_VAL(cmd)[y] = '\0';
+diff --git a/sapi/cli/tests/bug44564.phpt b/sapi/cli/tests/bug44564.phpt
+--- a/sapi/cli/tests/bug44564.phpt
++++ b/sapi/cli/tests/bug44564.phpt
+@@ -16,7 +16,7 @@
+ 
+ ?>
+ --EXPECT--
+-string(13) "f\{o\}\<€\>"
++string(15) "f\{o\}\<€''\>"
+ string(10) "'f~|;*Þ?'"
+-string(13) "\?€®đæ\?"
++string(15) "\?€®đæ''\?"
+ string(10) "'aŊł€'"
 Description: CVE-2026-109618 - Avoid state corruption via bailout
  Out-of-memory conditions raised while parsing multipart uploads and running
  the session upload-progress hook (before RINIT) end in zend_bailout(), which
