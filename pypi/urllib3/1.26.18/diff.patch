@@ -842,3 +842,158 @@
 +        data = b"3\r\nfoo\r\n3;ext=1\r\nbar\r\n0\r\n\r\n"
 +        resp, _ = _make_response(data)
 +        assert b"".join(resp.read_chunked()) == b"foobar"
+
+--- a/src/urllib3/connection.py
++++ b/src/urllib3/connection.py
+@@ -193,6 +193,14 @@
+         # Google App Engine's httplib does not define _tunnel_host
+         return getattr(self, "_tunnel_host", None)
+ 
++    @property
++    def proxy_is_forwarding(self):
++        """
++        Whether requests on this connection are sent to a proxy without a
++        CONNECT tunnel (i.e. the proxy itself, not the target, is the peer).
++        """
++        return self.proxy is not None and not self._is_using_tunnel()
++
+     def _prepare_conn(self, conn):
+         self.sock = conn
+         if self._is_using_tunnel():
+--- a/src/urllib3/connectionpool.py
++++ b/src/urllib3/connectionpool.py
+@@ -679,13 +679,6 @@
+             self.proxy, self.proxy_config, destination_scheme
+         )
+ 
+-        # Merge the proxy headers. Only done when not using HTTP CONNECT. We
+-        # have to copy the headers dict so we can safely change it without those
+-        # changes being reflected in anyone else's copy.
+-        if not http_tunnel_required:
+-            headers = headers.copy()
+-            headers.update(self.proxy_headers)
+-
+         # Must keep the exception bound to a separate variable or else Python 3
+         # complains about UnboundLocalError.
+         err = None
+@@ -711,6 +704,16 @@
+             if is_new_proxy_conn and http_tunnel_required:
+                 self._prepare_proxy(conn)
+ 
++            # Merge the proxy headers. Only done when not using HTTP CONNECT.
++            # A redirect can reuse an HTTPS tunnel, so the URL alone doesn't
++            # tell us whether the proxy headers belong on this request. Keep
++            # them in a separate copy so redirects and retries don't inherit
++            # them, and so the caller's headers are never modified.
++            outgoing_headers = headers
++            if self.proxy is not None and getattr(conn, "proxy_is_forwarding", True):
++                outgoing_headers = headers.copy()
++                outgoing_headers.update(self.proxy_headers)
++
+             # Make the request on the httplib connection object.
+             httplib_response = self._make_request(
+                 conn,
+@@ -718,7 +721,7 @@
+                 url,
+                 timeout=timeout_obj,
+                 body=body,
+-                headers=headers,
++                headers=outgoing_headers,
+                 chunked=chunked,
+             )
+ 
+--- /dev/null
++++ b/test/test_cve_2026_141412.py
+@@ -0,0 +1,92 @@
++"""Regression test for CVE-2026-141412.
++
++Proxy headers (including ``Proxy-Authorization``) must not be sent to the
++target server through an existing CONNECT tunnel when a pool follows a
++redirect from HTTPS to HTTP.
++"""
++import pytest
++
++from urllib3.connection import HTTPSConnection
++from urllib3.poolmanager import ProxyManager
++from urllib3.response import HTTPResponse
++from urllib3.util.retry import Retry
++
++PROXY_HEADERS = {
++    "Proxy-Authorization": "Basic proxy-secret",
++    "X-Proxy-Secret": "proxy-secret",
++}
++
++
++def _install_fakes(monkeypatch, pool, responses):
++    seen = []
++
++    def fake_make_request(conn, method, url, **kw):
++        seen.append(dict(kw["headers"]))
++        return object()
++
++    class FakeResponse(object):
++        @classmethod
++        def from_httplib(cls, httplib_response, **kw):
++            return responses.pop(0)
++
++    monkeypatch.setattr(pool, "_make_request", fake_make_request)
++    monkeypatch.setattr(pool, "ResponseCls", FakeResponse)
++    return seen
++
++
++class TestProxyHeadersNotLeakedThroughTunnel(object):
++    @pytest.mark.parametrize("remove_headers", [True, False])
++    def test_https_to_http_redirect_keeps_proxy_headers_out_of_tunnel(
++        self, monkeypatch, remove_headers
++    ):
++        # Don't actually connect to the proxy.
++        monkeypatch.setattr(HTTPSConnection, "connect", lambda self: None)
++
++        headers = {"X-Application": "keep"}
++        retries = Retry(
++            total=1,
++            remove_headers_on_redirect=(
++                Retry.DEFAULT_REMOVE_HEADERS_ON_REDIRECT if remove_headers else []
++            ),
++        )
++        with ProxyManager("http://proxy:8080", proxy_headers=PROXY_HEADERS) as manager:
++            pool = manager.connection_from_url("https://origin:443/start")
++            seen = _install_fakes(
++                monkeypatch,
++                pool,
++                [
++                    HTTPResponse(
++                        status=302, headers={"Location": "http://origin:443/end"}
++                    ),
++                    HTTPResponse(status=200),
++                ],
++            )
++            response = pool.urlopen(
++                "GET",
++                "https://origin:443/start",
++                headers=headers,
++                assert_same_host=False,
++                retries=retries,
++            )
++
++        assert response.status == 200
++        assert len(seen) == 2
++        for sent in seen:
++            assert sent == headers
++            for name in PROXY_HEADERS:
++                assert name not in sent
++        assert headers == {"X-Application": "keep"}
++
++    def test_forwarding_request_still_gets_proxy_headers(self, monkeypatch):
++        headers = {"X-Application": "keep"}
++        with ProxyManager("http://proxy:8080", proxy_headers=PROXY_HEADERS) as manager:
++            pool = manager.connection_from_url("http://origin:80/")
++            seen = _install_fakes(monkeypatch, pool, [HTTPResponse(status=200)])
++            response = pool.urlopen(
++                "GET", "http://origin:80/", headers=headers, assert_same_host=False
++            )
++
++        assert response.status == 200
++        assert seen == [dict(headers, **PROXY_HEADERS)]
++        # The caller's headers must not be modified.
++        assert headers == {"X-Application": "keep"}
