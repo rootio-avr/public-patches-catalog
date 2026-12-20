@@ -6,6 +6,8 @@ unknown
 ## Affected CVEs:
 - AIKIDO-2026-365709
 - AIKIDO-2026-424927
+- CVE-2026-132092
+- CVE-2026-124827
 
 ## How to Apply:
 1. Clone or download the source code for django
