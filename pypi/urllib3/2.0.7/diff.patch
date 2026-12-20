@@ -1093,3 +1093,263 @@ index 12097ea9..78f91525 100644
      def test_large_compressed_stream(self) -> None:
          done_event = Event()
          expected_total_length = 296085
+
+--- a/src/urllib3/_base_connection.py
++++ b/src/urllib3/_base_connection.py
+@@ -113,6 +113,10 @@
+             """Whether the connection is actively connected to any origin (proxy or target)"""
+ 
+         @property
++        def proxy_is_forwarding(self) -> bool:
++            """Whether the connection sends requests to a proxy without a CONNECT tunnel."""
++
++        @property
+         def has_connected_to_proxy(self) -> bool:
+             """Whether the connection has successfully connected to its proxy.
+             This returns False if no proxy is in use. Used to determine whether
+--- a/src/urllib3/connectionpool.py
++++ b/src/urllib3/connectionpool.py
+@@ -745,13 +745,6 @@
+             self.proxy, self.proxy_config, destination_scheme
+         )
+ 
+-        # Merge the proxy headers. Only done when not using HTTP CONNECT. We
+-        # have to copy the headers dict so we can safely change it without those
+-        # changes being reflected in anyone else's copy.
+-        if not http_tunnel_required:
+-            headers = headers.copy()  # type: ignore[attr-defined]
+-            headers.update(self.proxy_headers)  # type: ignore[union-attr]
+-
+         # Must keep the exception bound to a separate variable or else Python 3
+         # complains about UnboundLocalError.
+         err = None
+@@ -787,6 +780,14 @@
+             # mess.
+             response_conn = conn if not release_conn else None
+ 
++            # An HTTP redirect can reuse an HTTPS tunnel, so the URL alone
++            # doesn't tell us whether to add proxy headers. Keep them in a
++            # separate copy so redirects and retries don't inherit them.
++            outgoing_headers = headers
++            if self.proxy is not None and conn.proxy_is_forwarding:
++                outgoing_headers = outgoing_headers.copy()  # type: ignore[attr-defined]
++                outgoing_headers.update(self.proxy_headers)
++
+             # Make the request on the HTTPConnection object
+             response = self._make_request(
+                 conn,
+@@ -794,7 +795,7 @@
+                 url,
+                 timeout=timeout_obj,
+                 body=body,
+-                headers=headers,
++                headers=outgoing_headers,
+                 chunked=chunked,
+                 retries=retries,
+                 response_conn=response_conn,
+--- a/test/test_proxymanager.py
++++ b/test/test_proxymanager.py
+@@ -1,7 +1,11 @@
+ from __future__ import annotations
+ 
++from unittest.mock import patch
++
+ import pytest
+ 
++from urllib3 import HTTPResponse
++from urllib3.connection import HTTPSConnection
+ from urllib3.exceptions import MaxRetryError, NewConnectionError, ProxyError
+ from urllib3.poolmanager import ProxyManager
+ from urllib3.util.retry import Retry
+@@ -11,6 +15,63 @@
+ 
+ 
+ class TestProxyManager:
++    def test_pool_redirect_keeps_proxy_headers_out_of_tunnel(self) -> None:
++        proxy_headers = {
++            "Proxy-Authorization": "Basic proxy-secret",
++            "X-Proxy-Secret": "proxy-secret",
++        }
++        headers = {"X-Application": "keep"}
++        with ProxyManager("https://proxy:8080", proxy_headers=proxy_headers) as manager:
++            pool = manager.connection_from_url("https://origin:443/start")
++            with patch.object(HTTPSConnection, "connect"):
++                with patch.object(
++                    pool,
++                    "_make_request",
++                    side_effect=[
++                        HTTPResponse(
++                            status=302, headers={"Location": "http://origin:443/end"}
++                        ),
++                        HTTPResponse(status=200),
++                    ],
++                ) as request:
++                    # Since the mocked request never opens the connection, the
++                    # pool sets up a CONNECT tunnel for each request, so the
++                    # downgrade redirect to HTTP reuses a tunneled connection.
++                    response = pool.urlopen(
++                        "GET",
++                        "https://origin:443/start",
++                        headers=headers,
++                        assert_same_host=False,
++                        retries=Retry(total=1),
++                    )
++
++            assert response.status == 200
++            assert request.call_count == 2
++            for call in request.call_args_list:
++                sent = call.kwargs["headers"]
++                assert sent == headers
++                for header in proxy_headers:
++                    assert header not in sent
++            assert headers == {"X-Application": "keep"}
++
++    def test_forwarding_pool_sends_proxy_headers(self) -> None:
++        proxy_headers = {"Proxy-Authorization": "Basic proxy-secret"}
++        headers = {"X-Application": "keep"}
++        with ProxyManager("http://proxy:8080", proxy_headers=proxy_headers) as manager:
++            pool = manager.connection_from_url("http://origin/start")
++            with patch.object(
++                pool, "_make_request", return_value=HTTPResponse(status=200)
++            ) as request:
++                pool.urlopen(
++                    "GET", "http://origin/start", headers=headers, assert_same_host=False
++                )
++
++            assert request.call_args.kwargs["headers"] == {
++                **headers,
++                **proxy_headers,
++            }
++            assert headers == {"X-Application": "keep"}
++
+     @pytest.mark.parametrize("proxy_scheme", ["http", "https"])
+     def test_proxy_headers(self, proxy_scheme: str) -> None:
+         url = "http://pypi.org/project/urllib3/"
+
+--- a/src/urllib3/response.py
++++ b/src/urllib3/response.py
+@@ -72,7 +72,12 @@
+ # via an unterminated chunk-size line.
+ _MAX_CHUNK_LINE_LENGTH = 2**16
+ 
++# RFC 9112: Content-Length = 1*DIGIT and chunk-size = 1*HEXDIG.
++# int() is more permissive, so we match against the grammar before calling it.
++_CONTENT_LENGTH_RE = re.compile(r"[0-9]+")
++_CHUNK_SIZE_RE = re.compile(rb"[0-9A-Fa-f]+")
+ 
++
+ class ContentDecoder:
+     def decompress(self, data: bytes, max_length: int = -1) -> bytes:
+         raise NotImplementedError()
+@@ -827,7 +832,14 @@
+                 # (e.g. Content-Length: 42, 42). This line ensures the values
+                 # are all valid ints and that as long as the `set` length is 1,
+                 # all values are the same. Otherwise, the header is invalid.
+-                lengths = {int(val) for val in content_length.split(",")}
++                lengths = set()
++                for val in content_length.split(","):
++                    # Only optional whitespace may surround each value; reject
++                    # signs, underscores and unicode digits that int() accepts.
++                    val = val.strip()
++                    if not _CONTENT_LENGTH_RE.fullmatch(val):
++                        raise ValueError("invalid Content-Length")
++                    lengths.add(int(val))
+                 if len(lengths) > 1:
+                     raise InvalidHeader(
+                         "Content-Length contained multiple "
+@@ -836,9 +848,6 @@
+                 length = lengths.pop()
+             except ValueError:
+                 length = None
+-            else:
+-                if length < 0:
+-                    length = None
+ 
+         else:  # if content_length is None
+             length = None
+@@ -1197,7 +1206,10 @@
+             ) from None
+         line = line.split(b";", 1)[0]
+         try:
+-            self.chunk_left = int(line, 16)
++            chunk_size = line.rstrip()
++            if not _CHUNK_SIZE_RE.fullmatch(chunk_size):
++                raise ValueError("invalid chunk size")
++            self.chunk_left = int(chunk_size, 16)
+         except ValueError:
+             # Invalid chunked protocol response, abort.
+             self.close()
+--- a/test/test_response.py
++++ b/test/test_response.py
+@@ -867,6 +867,15 @@
+         resp = HTTPResponse(fp, headers=garbage, preload_content=False)
+         assert resp.length_remaining is None
+ 
++    @pytest.mark.parametrize("value", ["1_000", "+5", "0x10", "0o10", "१२३"])
++    def test_length_w_non_rfc_header(self, value: str) -> None:
++        # int() accepts these forms but RFC 9112 section 6.3 only allows 1*DIGIT.
++        fp = BytesIO(b"12345")
++        resp = HTTPResponse(
++            fp, headers={"content-length": value}, preload_content=False
++        )
++        assert resp.length_remaining is None
++
+     def test_length_when_chunked(self) -> None:
+         # This is expressly forbidden in RFC 7230 sec 3.3.2
+         # We fall back to chunked in this case and try to
+@@ -877,8 +886,9 @@
+         resp = HTTPResponse(fp, headers=headers, preload_content=False)
+         assert resp.length_remaining is None
+ 
+-    def test_length_with_multiple_content_lengths(self) -> None:
+-        headers = {"content-length": "5, 5, 5"}
++    @pytest.mark.parametrize("value", ["5, 5, 5", " 5 , 5 , 5 ", "\t5\t,\t5\t, \t5 \t"])
++    def test_length_with_multiple_content_lengths(self, value: str) -> None:
++        headers = {"content-length": value}
+         garbage = {"content-length": "5, 42"}
+         fp = BytesIO(b"abcde")
+ 
+@@ -1073,6 +1083,43 @@
+         assert str(ctx.value) == msg
+         assert isinstance(orig_ex, InvalidChunkLength)
+         assert orig_ex.length == fp.BAD_LENGTH_LINE.encode()
++
++    @pytest.mark.parametrize("chunk_size", [b"-5", b"+5", b"0x5", b"1_f", b" 5"])
++    def test_non_rfc_chunk_length(self, chunk_size: bytes) -> None:
++        fp = BytesIO(chunk_size + b"\r\nHELLO\r\n0\r\n\r\n")
++        r = httplib.HTTPResponse(MockSock, method="GET")  # type: ignore[arg-type]
++        r.fp = fp  # type: ignore[assignment]
++        r.chunked = True
++        r.chunk_left = None
++        resp = HTTPResponse(
++            r, preload_content=False, headers={"transfer-encoding": "chunked"}
++        )
++        with pytest.raises(ProtocolError) as ctx:
++            next(resp.read_chunked())
++
++        orig_ex = ctx.value.args[1]
++        assert isinstance(orig_ex, InvalidChunkLength)
++        assert orig_ex.length == chunk_size + b"\r\n"
++        assert fp.closed
++        assert r.isclosed()
++        assert resp.closed
++
++    @pytest.mark.parametrize(
++        "chunk_size", [b"5 ", b"5\t", b"5;name=value", b"5 \t;name=value"]
++    )
++    def test_chunk_length_with_trailing_whitespace_or_extensions(
++        self, chunk_size: bytes
++    ) -> None:
++        fp = BytesIO(chunk_size + b"\r\nHELLO\r\n0\r\n\r\n")
++        r = httplib.HTTPResponse(MockSock, method="GET")  # type: ignore[arg-type]
++        r.fp = fp  # type: ignore[assignment]
++        resp = HTTPResponse(
++            r,
++            preload_content=False,
++            headers={"transfer-encoding": "chunked"},
++            original_response=r,
++        )
++        assert list(resp.read_chunked()) == [b"HELLO"]
+ 
+     def test_chunk_size_line_too_long(self) -> None:
+         # A malicious server can send a chunk-size line with no newline. urllib3's
