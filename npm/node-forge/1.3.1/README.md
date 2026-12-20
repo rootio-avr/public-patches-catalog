@@ -20,6 +20,9 @@ unknown
 - CVE-2026-119192
 - CVE-2026-119191
 - GHSA-86w9-cpqp-85rv
+- GHSA-hvfg-x766-5wj9
+- GHSA-6pgf-8pq2-6hv6
+- GHSA-fmgx-xj44-xhxr
 
 ## How to Apply:
 1. Clone or download the source code for node-forge
