@@ -12,13 +12,30 @@ Description: Fix CVE-2020-36851 — block SSRF to internal/reserved/metadata tar
  Enforced in the request handler before proxying and when internally following
  redirects; operators may opt out via blockPrivateTargets:false. Loopback
  (127.0.0.0/8, ::1) remains allowed for legitimate local-development proxying.
+ .
+ AIKIDO-J4V64T37: hostnames are resolved before proxying (and before following
+ a redirect); the target is refused if ANY resolved A/AAAA address is
+ reserved, and on resolution failure (fail closed). The vetted address is
+ pinned for the connection via a one-off agent lookup, so a DNS-rebinding
+ second answer cannot redirect it; Host, TLS SNI and certificate checks still
+ use the real hostname.
 Origin: ai-synthesized, CVE-2020-36851
 Author: Root.io Novel Patcher <security@root.io>
-Last-Update: 2026-07-30
+Last-Update: 2026-12-21
 
 --- a/lib/cors-anywhere.js
 +++ b/lib/cors-anywhere.js
-@@ -44,6 +44,223 @@
+@@ -3,6 +3,9 @@
+ 
+ 'use strict';
+ 
++var dns = require('dns');
++var http = require('http');
++var https = require('https');
+ var httpProxy = require('http-proxy');
+ var net = require('net');
+ var url = require('url');
+@@ -44,6 +47,315 @@ function isValidHostName(hostname) {
    );
  }
  
@@ -207,11 +224,15 @@ Last-Update: 2026-07-30
 + * @param location {object} Parsed URL (from parseURL).
 + * @return {boolean} true if the target must be blocked.
 + */
++function normalizeHostname(hostname) {
++  return hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
++}
++
 +function isForbiddenTarget(location) {
 +  if (!location || !location.hostname) {
 +    return true;
 +  }
-+  var hostname = location.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
++  var hostname = normalizeHostname(location.hostname);
 +  if (FORBIDDEN_HOSTNAMES[hostname]) {
 +    return true;
 +  }
@@ -233,7 +254,95 @@ Last-Update: 2026-07-30
 +  return false;
 +}
 +
++/**
++ * Whether an address returned by DNS resolution must not be connected to.
++ * Same policy as for IP literals: reserved ranges are blocked, loopback is
++ * allowed. Anything that is not a valid IP address is blocked.
++ *
++ * @param ip {string} Resolved IPv4 or IPv6 address.
++ * @return {boolean} true if the address must be blocked.
++ */
++function isForbiddenResolvedIP(ip) {
++  if (net.isIPv4(ip)) {
++    return isReservedIPv4(ip) && !isLoopbackIPv4(ip);
++  }
++  if (net.isIPv6(ip)) {
++    return ip !== '::1' && isReservedIPv6(ip);
++  }
++  return true;
++}
++
++/**
++ * DNS-aware SSRF check (AIKIDO-J4V64T37). isForbiddenTarget only looks at the
++ * hostname text, so a DNS name whose A/AAAA record points at a private,
++ * link-local or metadata address (e.g. 10-0-0-5.sslip.io) would pass it.
++ * This runs isForbiddenTarget first, then resolves non-literal hostnames and
++ * blocks the target if ANY resolved address is reserved. It fails closed:
++ * a resolution error or an empty answer blocks the target.
++ *
++ * On success the first vetted address is stored on location.pinnedAddress /
++ * location.pinnedFamily. proxyRequest connects to exactly that address, so a
++ * second (rebinding) DNS answer cannot redirect the connection to an
++ * internal host after the check.
++ *
++ * @param location {object} Parsed URL (from parseURL).
++ * @param callback {function(boolean)} Called with true if the target must be blocked.
++ */
++function resolveAndCheckTarget(location, callback) {
++  if (isForbiddenTarget(location)) {
++    callback(true);
++    return;
++  }
++  var hostname = normalizeHostname(location.hostname);
++  if (net.isIP(hostname) || canonicalizeIPv4(hostname) !== null) {
++    // IP literal: already fully checked by isForbiddenTarget, no DNS involved.
++    callback(false);
++    return;
++  }
++  dns.lookup(hostname, {all: true}, function(err, addresses) {
++    if (err || !Array.isArray(addresses) || addresses.length === 0) {
++      callback(true);
++      return;
++    }
++    for (var i = 0; i < addresses.length; i++) {
++      if (!addresses[i] || isForbiddenResolvedIP(addresses[i].address)) {
++        callback(true);
++        return;
++      }
++    }
++    location.pinnedAddress = addresses[0].address;
++    location.pinnedFamily = addresses[0].family || (net.isIPv6(addresses[0].address) ? 6 : 4);
++    callback(false);
++  });
++}
++
++/**
++ * Creates a one-off agent whose DNS lookup always returns the address vetted
++ * by resolveAndCheckTarget. The hostname is left unchanged so the Host
++ * header, TLS SNI and certificate verification still use the real name.
++ */
++function createPinnedAgent(location) {
++  var address = location.pinnedAddress;
++  var family = location.pinnedFamily;
++  var Agent = location.protocol === 'https:' ? https.Agent : http.Agent;
++  return new Agent({
++    lookup: function(hostname, options, callback) {
++      if (typeof options === 'function') {
++        callback = options;
++        options = {};
++      }
++      if (options && options.all) {
++        callback(null, [{address: address, family: family}]);
++      } else {
++        callback(null, address, family);
++      }
++    },
++  });
++}
++
 +exports.isForbiddenTarget = isForbiddenTarget;
++exports.isForbiddenResolvedIP = isForbiddenResolvedIP;
++exports.resolveAndCheckTarget = resolveAndCheckTarget;
 +exports.canonicalizeIPv4 = canonicalizeIPv4;
 +exports.isReservedIPv4 = isReservedIPv4;
 +exports.isReservedIPv6 = isReservedIPv6;
@@ -242,7 +351,54 @@ Last-Update: 2026-07-30
  /**
   * Adds CORS headers to the response headers.
   *
-@@ -176,6 +393,13 @@
+@@ -100,7 +412,7 @@ function proxyRequest(req, res, proxy) {
+             return proxyReqOn.call(this, eventName, listener);
+           }
+           return proxyReqOn.call(this, 'response', function(proxyRes) {
+-            if (onProxyResponse(proxy, proxyReq, proxyRes, req, res)) {
++            var forwardResponse = function() {
+               try {
+                 listener(proxyRes);
+               } catch (err) {
+@@ -113,6 +425,9 @@ function proxyRequest(req, res, proxy) {
+                 // https://github.com/nodejitsu/node-http-proxy/blob/v1.11.1/lib/http-proxy/passes/web-incoming.js#L134
+                 proxyReq.emit('error', err);
+               }
++            };
++            if (onProxyResponse(proxy, proxyReq, proxyRes, req, res, forwardResponse)) {
++              forwardResponse();
+             }
+           });
+         };
+@@ -130,6 +445,13 @@ function proxyRequest(req, res, proxy) {
+     req.url = location.href;
+   }
+ 
++  // SSRF guard (AIKIDO-J4V64T37): connect to the address that was vetted by
++  // resolveAndCheckTarget instead of resolving the hostname again. Always set
++  // the agent explicitly: http-proxy 1.11.1 keeps per-request options from
++  // earlier requests, so a pinned agent would otherwise leak into later ones.
++  proxyOptions.agent = location.pinnedAddress && !proxyThroughUrl ?
++    createPinnedAgent(location) : proxy.options.agent;
++
+   // Start proxying the request
+   try {
+     proxy.web(req, res, proxyOptions);
+@@ -157,10 +479,12 @@ function proxyRequest(req, res, proxy) {
+  * @param req.corsAnywhereRequestState.maxRedirects {number} Maximum number of redirects
+  * @param req.corsAnywhereRequestState.redirectCount_ {number} Internally used to count redirects
+  * @param res {ServerResponse} Outgoing response to the client that wanted to proxy the HTTP request.
++ * @param forwardResponse {function} Pipes proxyRes to res. Used when the decision is made
++ *   asynchronously (DNS check of a redirect target), after this function returned false.
+  *
+  * @returns {boolean} true if http-proxy should continue to pipe proxyRes to res.
+  */
+-function onProxyResponse(proxy, proxyReq, proxyRes, req, res) {
++function onProxyResponse(proxy, proxyReq, proxyRes, req, res, forwardResponse) {
+   var requestState = req.corsAnywhereRequestState;
+ 
+   var statusCode = proxyRes.statusCode;
+@@ -176,33 +500,59 @@ function onProxyResponse(proxy, proxyReq, proxyRes, req, res) {
        locationHeader = url.resolve(requestState.location.href, locationHeader);
        parsedLocation = parseURL(locationHeader);
      }
@@ -256,7 +412,107 @@ Last-Update: 2026-07-30
      if (parsedLocation) {
        if (statusCode === 301 || statusCode === 302 || statusCode === 303) {
          // Exclude 307 & 308, because they are rare, and require preserving the method + request body
-@@ -268,6 +492,7 @@
+         requestState.redirectCount_ = requestState.redirectCount_ + 1 || 1;
+         if (requestState.redirectCount_ <= requestState.maxRedirects) {
+-          // Handle redirects within the server, because some clients (e.g. Android Stock Browser)
+-          // cancel redirects.
+-          // Set header for debugging purposes. Do not try to parse it!
+-          res.setHeader('X-CORS-Redirect-' + requestState.redirectCount_, statusCode + ' ' + locationHeader);
+-
+-          req.method = 'GET';
+-          req.headers['content-length'] = '0';
+-          delete req.headers['content-type'];
+-          requestState.location = parsedLocation;
+-
+-          // Remove all listeners (=reset events to initial state)
+-          req.removeAllListeners();
+-
+-          // Remove the error listener so that the ECONNRESET "error" that
+-          // may occur after aborting a request does not propagate to res.
+-          // https://github.com/nodejitsu/node-http-proxy/blob/v1.11.1/lib/http-proxy/passes/web-incoming.js#L134
+-          proxyReq.removeAllListeners('error');
+-          proxyReq.once('error', function catchAndIgnoreError() {});
+-          proxyReq.abort();
+-
+-          // Initiate a new proxy request.
+-          proxyRequest(req, res, proxy);
++          var followRedirect = function() {
++            // Handle redirects within the server, because some clients (e.g. Android Stock Browser)
++            // cancel redirects.
++            // Set header for debugging purposes. Do not try to parse it!
++            res.setHeader('X-CORS-Redirect-' + requestState.redirectCount_, statusCode + ' ' + locationHeader);
++
++            req.method = 'GET';
++            req.headers['content-length'] = '0';
++            delete req.headers['content-type'];
++            requestState.location = parsedLocation;
++
++            // Remove all listeners (=reset events to initial state)
++            req.removeAllListeners();
++
++            // Remove the error listener so that the ECONNRESET "error" that
++            // may occur after aborting a request does not propagate to res.
++            // https://github.com/nodejitsu/node-http-proxy/blob/v1.11.1/lib/http-proxy/passes/web-incoming.js#L134
++            proxyReq.removeAllListeners('error');
++            proxyReq.once('error', function catchAndIgnoreError() {});
++            proxyReq.abort();
++
++            // Initiate a new proxy request.
++            proxyRequest(req, res, proxy);
++          };
++          if (!requestState.blockPrivateTargets) {
++            followRedirect();
++            return false;
++          }
++          // SSRF guard (AIKIDO-J4V64T37): the redirect target's hostname may
++          // resolve to an internal address. Resolve it before following; if it
++          // is forbidden, pass the redirect back to the client instead (a
++          // follow-up request through the proxy is checked again and refused).
++          resolveAndCheckTarget(parsedLocation, function(forbidden) {
++            if (!forbidden) {
++              followRedirect();
++              return;
++            }
++            proxyRes.headers.location = requestState.proxyBaseUrl + '/' + locationHeader;
++            finishProxyResponseHeaders(proxyRes, req);
++            forwardResponse();
++          });
+           return false;
+         }
+       }
+@@ -210,13 +560,17 @@ function onProxyResponse(proxy, proxyReq, proxyRes, req, res) {
+     }
+   }
+ 
++  finishProxyResponseHeaders(proxyRes, req);
++  return true;
++}
++
++function finishProxyResponseHeaders(proxyRes, req) {
+   // Strip cookies
+   delete proxyRes.headers['set-cookie'];
+   delete proxyRes.headers['set-cookie2'];
+ 
+-  proxyRes.headers['x-final-url'] = requestState.location.href;
++  proxyRes.headers['x-final-url'] = req.corsAnywhereRequestState.location.href;
+   withCORS(proxyRes.headers, req);
+-  return true;
+ }
+ 
+ 
+@@ -253,6 +607,11 @@ function parseURL(req_url) {
+   return parsed;
+ }
+ 
++function sendForbiddenTarget(res, cors_headers, location) {
++  res.writeHead(400, 'Forbidden target', cors_headers);
++  res.end('Requests to internal, reserved or link-local addresses (including cloud metadata endpoints) are not allowed: ' + location.hostname);
++}
++
+ // Request handler factory
+ function getHandler(options, proxy) {
+   var corsAnywhere = {
+@@ -268,6 +627,7 @@ function getHandler(options, proxy) {
      setHeaders: {},                 // Set these request headers.
      corsMaxAge: 0,                  // If set, an Access-Control-Max-Age header with this value (in seconds) will be added.
      helpFile: __dirname + '/help.txt',
@@ -264,7 +520,7 @@ Last-Update: 2026-07-30
    };
  
    Object.keys(corsAnywhere).forEach(function(option) {
-@@ -299,6 +524,7 @@
+@@ -299,6 +659,7 @@ function getHandler(options, proxy) {
        getProxyForUrl: corsAnywhere.getProxyForUrl,
        maxRedirects: corsAnywhere.maxRedirects,
        corsMaxAge: corsAnywhere.corsMaxAge,
@@ -272,7 +528,7 @@ Last-Update: 2026-07-30
      };
  
      var cors_headers = withCORS({}, req);
-@@ -344,6 +570,19 @@
+@@ -344,6 +705,18 @@ function getHandler(options, proxy) {
        return;
      }
  
@@ -284,14 +540,374 @@ Last-Update: 2026-07-30
 +    // opt out with the blockPrivateTargets:false option. Loopback remains
 +    // allowed.
 +    if (corsAnywhere.blockPrivateTargets && isForbiddenTarget(location)) {
-+      res.writeHead(400, 'Forbidden target', cors_headers);
-+      res.end('Requests to internal, reserved or link-local addresses (including cloud metadata endpoints) are not allowed: ' + location.hostname);
++      sendForbiddenTarget(res, cors_headers, location);
 +      return;
 +    }
 +
      if (!hasRequiredHeaders(req.headers)) {
        res.writeHead(400, 'Header required', cors_headers);
        res.end('Missing required request header. Must specify one of: ' + corsAnywhere.requireHeader);
+@@ -395,7 +768,20 @@ function getHandler(options, proxy) {
+     req.corsAnywhereRequestState.location = location;
+     req.corsAnywhereRequestState.proxyBaseUrl = proxyBaseUrl;
+ 
+-    proxyRequest(req, res, proxy);
++    if (!corsAnywhere.blockPrivateTargets) {
++      proxyRequest(req, res, proxy);
++      return;
++    }
++    // SSRF guard (AIKIDO-J4V64T37): the literal check above cannot see where a
++    // DNS name points. Resolve it, refuse internal/reserved/metadata answers,
++    // and pin the vetted address for the actual connection.
++    resolveAndCheckTarget(location, function(forbidden) {
++      if (forbidden) {
++        sendForbiddenTarget(res, cors_headers, location);
++        return;
++      }
++      proxyRequest(req, res, proxy);
++    });
+   };
+ }
+ 
+--- a/test/setup.js
++++ b/test/setup.js
+@@ -155,3 +155,28 @@ echoheaders('https://example.com:1337');
+ nock('http://robots.txt')
+   .get('/')
+   .reply(200, 'this is http://robots.txt');
++
++// nock fakes the network, so fake DNS too. The SSRF guard (CVE-2020-36851 /
++// AIKIDO-J4V64T37) resolves target hostnames before proxying, and test hosts
++// such as robots.txt or example.com.com do not exist. Any name except
++// localhost resolves to a public address (93.184.216.34) here; tests that need
++// specific answers override dns.lookup themselves.
++var dns = require('dns');
++var realLookup = dns.lookup;
++dns.lookup = function(hostname, options, callback) {
++  if (hostname === 'localhost' || require('net').isIP(hostname)) {
++    return realLookup.apply(dns, arguments);
++  }
++  if (typeof options === 'function') {
++    callback = options;
++    options = {};
++  }
++  var all = typeof options === 'object' && options !== null && options.all;
++  process.nextTick(function() {
++    if (all) {
++      callback(null, [{address: '93.184.216.34', family: 4}]);
++    } else {
++      callback(null, '93.184.216.34', 4);
++    }
++  });
++};
+--- a/test/test-ssrf-dns.js
++++ b/test/test-ssrf-dns.js
+@@ -0,0 +1,281 @@
++// Regression test for AIKIDO-J4V64T37 (incomplete fix of CVE-2020-36851):
++// the SSRF guard only inspected IP literals, so a DNS name whose A/AAAA record
++// points at a private, link-local or metadata address was proxied. Targets are
++// now resolved and checked before connecting, and the vetted address is pinned
++// for the connection (DNS rebinding). Offline: dns.lookup is stubbed.
++/* eslint-env mocha */
++require('./setup');
++
++var assert = require('assert');
++var dns = require('dns');
++var http = require('http');
++var nock = require('nock');
++var request = require('supertest');
++var cors_anywhere = require('../lib/cors-anywhere');
++var createServer = cors_anywhere.createServer;
++var resolveAndCheckTarget = cors_anywhere.resolveAndCheckTarget;
++
++function loc(hostname) {
++  return {hostname: hostname, protocol: 'http:', host: hostname};
++}
++
++// Replaces dns.lookup with a table of answers. A value is a list of addresses,
++// or an Error. A function value is called with the number of the lookup.
++var lookupCalls;
++var savedLookup;
++function stubDNS(table) {
++  lookupCalls = [];
++  dns.lookup = function(hostname, options, callback) {
++    if (typeof options === 'function') {
++      callback = options;
++      options = {};
++    }
++    lookupCalls.push(hostname);
++    var answer = table[hostname];
++    if (typeof answer === 'function') {
++      answer = answer(lookupCalls.filter(function(h) { return h === hostname; }).length);
++    }
++    process.nextTick(function() {
++      if (!answer) {
++        var err = new Error('getaddrinfo ENOTFOUND ' + hostname);
++        err.code = 'ENOTFOUND';
++        callback(err);
++        return;
++      }
++      if (answer instanceof Error) {
++        callback(answer);
++        return;
++      }
++      var list = answer.map(function(address) {
++        return {address: address, family: address.indexOf(':') === -1 ? 4 : 6};
++      });
++      if (options && options.all) {
++        callback(null, list);
++      } else {
++        callback(null, list[0].address, list[0].family);
++      }
++    });
++  };
++}
++
++function check(location, done, expected) {
++  resolveAndCheckTarget(location, function(forbidden) {
++    assert.strictEqual(forbidden, expected);
++    done();
++  });
++}
++
++beforeEach(function() {
++  savedLookup = dns.lookup;
++});
++afterEach(function() {
++  dns.lookup = savedLookup;
++});
++
++describe('AIKIDO-J4V64T37 resolveAndCheckTarget()', function() {
++  it('blocks a hostname that resolves to RFC1918', function(done) {
++    stubDNS({'private.internal.test': ['172.19.0.106']});
++    check(loc('private.internal.test'), done, true);
++  });
++
++  it('blocks a hostname that resolves to the IMDS address', function(done) {
++    stubDNS({'imds.attacker.test': ['169.254.169.254']});
++    check(loc('imds.attacker.test'), done, true);
++  });
++
++  it('blocks a sslip.io-style name embedding a private IP', function(done) {
++    stubDNS({'192-168-1-8.sslip.io': ['192.168.1.8']});
++    check(loc('192-168-1-8.sslip.io'), done, true);
++  });
++
++  it('blocks a hostname that resolves to a private IPv6 / IPv4-mapped address', function(done) {
++    stubDNS({'v6.attacker.test': ['fd00:ec2::254'], 'mapped.attacker.test': ['::ffff:10.0.0.1']});
++    resolveAndCheckTarget(loc('v6.attacker.test'), function(forbidden) {
++      assert.strictEqual(forbidden, true);
++      check(loc('mapped.attacker.test'), done, true);
++    });
++  });
++
++  it('blocks if ANY resolved address is private', function(done) {
++    stubDNS({'mixed.attacker.test': ['93.184.216.34', '10.0.0.5']});
++    check(loc('mixed.attacker.test'), done, true);
++  });
++
++  it('allows and pins a hostname that resolves to a public address', function(done) {
++    stubDNS({'public.example.test': ['93.184.216.34']});
++    var location = loc('public.example.test');
++    resolveAndCheckTarget(location, function(forbidden) {
++      assert.strictEqual(forbidden, false);
++      assert.strictEqual(location.pinnedAddress, '93.184.216.34');
++      assert.strictEqual(location.pinnedFamily, 4);
++      done();
++    });
++  });
++
++  it('allows a hostname that resolves to loopback (local proxying)', function(done) {
++    stubDNS({'local.allowed.test': ['127.0.0.1']});
++    check(loc('local.allowed.test'), done, false);
++  });
++
++  it('fails closed on NXDOMAIN', function(done) {
++    stubDNS({});
++    check(loc('nxdomain.test'), done, true);
++  });
++
++  it('fails closed on an empty answer', function(done) {
++    stubDNS({'empty.test': []});
++    check(loc('empty.test'), done, true);
++  });
++
++  it('does not resolve IP literals', function(done) {
++    stubDNS({});
++    resolveAndCheckTarget(loc('93.184.216.34'), function(forbidden) {
++      assert.strictEqual(forbidden, false);
++      assert.deepEqual(lookupCalls, []);
++      done();
++    });
++  });
++});
++
++describe('AIKIDO-J4V64T37 request handler', function() {
++  var server;
++  afterEach(function(done) {
++    if (server) {
++      server.close(function() {
++        server = null;
++        done();
++      });
++    } else {
++      done();
++    }
++  });
++
++  it('GET /http://<name resolving to RFC1918>/ is refused with 400', function(done) {
++    stubDNS({'private.internal.test': ['172.19.0.106']});
++    server = createServer();
++    server.listen(0, function() {
++      request(server)
++        .get('/http://private.internal.test:19310/secret')
++        .expect('Access-Control-Allow-Origin', '*')
++        .expect(400, /not allowed: private\.internal\.test/, done);
++    });
++  });
++
++  it('GET /http://<name resolving to IMDS>/ is refused with 400', function(done) {
++    stubDNS({'imds.attacker.test': ['169.254.169.254']});
++    server = createServer();
++    server.listen(0, function() {
++      request(server)
++        .get('/http://imds.attacker.test/latest/meta-data/')
++        .expect(400, /not allowed/, done);
++    });
++  });
++
++  it('GET /http://<unresolvable name>/ is refused with 400', function(done) {
++    stubDNS({});
++    server = createServer();
++    server.listen(0, function() {
++      request(server)
++        .get('/http://nxdomain.test/')
++        .expect(400, /not allowed/, done);
++    });
++  });
++
++  it('blockPrivateTargets:false skips the DNS check', function(done) {
++    stubDNS({'opt.out.test': ['10.0.0.5']});
++    nock('http://opt.out.test').get('/').reply(200, 'opted out');
++    server = createServer({blockPrivateTargets: false});
++    server.listen(0, function() {
++      request(server)
++        .get('/http://opt.out.test/')
++        .expect(200, 'opted out', function(err) {
++          assert.deepEqual(lookupCalls, []);
++          done(err);
++        });
++    });
++  });
++
++  it('does not follow a redirect to a name resolving to a private address', function(done) {
++    stubDNS({'public.redirector.test': ['93.184.216.34'], 'internal.target.test': ['10.0.0.5']});
++    nock('http://public.redirector.test').get('/').reply(302, 'redirecting', {
++      Location: 'http://internal.target.test/secret',
++    });
++    var internal = nock('http://internal.target.test').get('/secret').reply(200, 'SECRET');
++    server = createServer();
++    server.listen(0, function() {
++      request(server)
++        .get('/http://public.redirector.test/')
++        .redirects(0)
++        .expect('Access-Control-Allow-Origin', '*')
++        .expect('x-final-url', 'http://public.redirector.test/')
++        .expect('location', /\/http:\/\/internal\.target\.test\/secret$/)
++        .expect(302, 'redirecting', function(err) {
++          assert.strictEqual(internal.isDone(), false, 'internal target must not be requested');
++          done(err);
++        });
++    });
++  });
++
++  it('still follows a redirect to a name resolving to a public address', function(done) {
++    stubDNS({'public.redirector.test': ['93.184.216.34'], 'public.target.test': ['93.184.216.35']});
++    nock('http://public.redirector.test').get('/').reply(302, 'redirecting', {
++      Location: 'http://public.target.test/ok',
++    });
++    nock('http://public.target.test').get('/ok').reply(200, 'OK');
++    server = createServer();
++    server.listen(0, function() {
++      request(server)
++        .get('/http://public.redirector.test/')
++        .expect('x-final-url', 'http://public.target.test/ok')
++        .expect('X-CORS-Redirect-1', '302 http://public.target.test/ok')
++        .expect(200, 'OK', done);
++    });
++  });
++});
++
++describe('AIKIDO-J4V64T37 DNS rebinding', function() {
++  var proxyServer;
++  var pinnedServer;
++  var reboundServer;
++  beforeEach(function() {
++    // setup.js only lets nock pass real connections to 127.0.0.1 through.
++    nock.enableNetConnect(/^(127\.0\.0\.1|rebind\.attacker\.test)(:|$)/);
++  });
++  afterEach(function() {
++    nock.enableNetConnect('127.0.0.1');
++    [proxyServer, pinnedServer, reboundServer].forEach(function(s) {
++      if (s) {
++        s.close();
++      }
++    });
++    proxyServer = pinnedServer = reboundServer = null;
++  });
++
++  it('connects to the vetted address, not a second DNS answer', function(done) {
++    // The first answer (checked) is 127.0.0.1; any later answer is 127.0.0.2.
++    // A rebinding attacker would swap the second answer for an internal host.
++    pinnedServer = http.createServer(function(req, res) {
++      res.end('pinned host=' + req.headers.host);
++    });
++    pinnedServer.listen(0, '127.0.0.1', function() {
++      var port = pinnedServer.address().port;
++      reboundServer = http.createServer(function(req, res) {
++        res.end('rebound');
++      });
++      reboundServer.on('error', function() {}); // 127.0.0.2 may be unavailable
++      reboundServer.listen(port, '127.0.0.2');
++      stubDNS({'rebind.attacker.test': function(n) {
++        return n === 1 ? ['127.0.0.1'] : ['127.0.0.2'];
++      }});
++      proxyServer = createServer();
++      proxyServer.listen(0, function() {
++        request(proxyServer)
++          .get('/http://rebind.attacker.test:' + port + '/')
++          .expect(200, 'pinned host=rebind.attacker.test:' + port, function(err) {
++            assert.deepEqual(lookupCalls, ['rebind.attacker.test']);
++            done(err);
++          });
++      });
++    });
++  });
++});
+--- a/test/test-ssrf-notation.js
++++ b/test/test-ssrf-notation.js
+@@ -0,0 +1,21 @@
++'use strict';
++// Regression test: alternate IPv4 notations must not bypass isForbiddenTarget.
++var assert = require('assert');
++var url = require('url');
++var cors = require('../lib/cors-anywhere');
++
++function block(host) {
++  return cors.isForbiddenTarget(url.parse('http://' + host + '/'));
++}
++
++// Reserved/link-local/private spellings must all be blocked.
++['169.254.169.254', '2852039166', '0xa9fea9fe', '0251.0376.0251.0376',
++ '169.254.43518', '10.0.0.1', '167772161', '192.168.0.1', '3232235521',
++].forEach(function (h) { assert.strictEqual(block(h), true, 'should block ' + h); });
++
++// Loopback (any spelling) and public addresses/names stay allowed.
++['127.0.0.1', '2130706433', '0x7f000001', '8.8.8.8', '134744072',
++ 'example.com',
++].forEach(function (h) { assert.strictEqual(block(h), false, 'should allow ' + h); });
++
++console.log('all ssrf-notation assertions passed');
 --- a/test/test-ssrf.js
 +++ b/test/test-ssrf.js
 @@ -0,0 +1,122 @@
@@ -417,27 +1033,3 @@ Last-Update: 2026-07-30
 +    assert.ok(server, 'server created with guard disabled');
 +  });
 +});
---- a/test/test-ssrf-notation.js
-+++ b/test/test-ssrf-notation.js
-@@ -0,0 +1,21 @@
-+'use strict';
-+// Regression test: alternate IPv4 notations must not bypass isForbiddenTarget.
-+var assert = require('assert');
-+var url = require('url');
-+var cors = require('../lib/cors-anywhere');
-+
-+function block(host) {
-+  return cors.isForbiddenTarget(url.parse('http://' + host + '/'));
-+}
-+
-+// Reserved/link-local/private spellings must all be blocked.
-+['169.254.169.254', '2852039166', '0xa9fea9fe', '0251.0376.0251.0376',
-+ '169.254.43518', '10.0.0.1', '167772161', '192.168.0.1', '3232235521',
-+].forEach(function (h) { assert.strictEqual(block(h), true, 'should block ' + h); });
-+
-+// Loopback (any spelling) and public addresses/names stay allowed.
-+['127.0.0.1', '2130706433', '0x7f000001', '8.8.8.8', '134744072',
-+ 'example.com',
-+].forEach(function (h) { assert.strictEqual(block(h), false, 'should allow ' + h); });
-+
-+console.log('all ssrf-notation assertions passed');
