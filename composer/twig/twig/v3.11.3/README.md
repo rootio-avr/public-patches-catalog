@@ -10,6 +10,7 @@ unknown
 - CVE-2026-24425
 - CVE-2026-46638
 - CVE-2026-49981
+- CVE-2026-46636
 
 ## How to Apply:
 1. Clone or download the source code for twig/twig
