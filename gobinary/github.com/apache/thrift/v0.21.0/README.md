@@ -11,6 +11,7 @@ unknown
 - CVE-2026-82458
 - CVE-2026-94637
 - CVE-2026-66055
+- CVE-2026-48586
 
 ## How to Apply:
 1. Clone or download the source code for github.com/apache/thrift
