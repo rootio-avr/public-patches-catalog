@@ -6,6 +6,7 @@ unknown
 ## Affected CVEs:
 - AIKIDO-2026-145090
 - AIKIDO-2026-652035
+- GHSA-2xm2-c8xx-p9vh
 
 ## How to Apply:
 1. Clone or download the source code for grpcio
