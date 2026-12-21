@@ -1,0 +1,296 @@
+diff --git a/lib/core/mergeConfig.js b/lib/core/mergeConfig.js
+index eb7aa39..aa3790a 100644
+--- a/lib/core/mergeConfig.js
++++ b/lib/core/mergeConfig.js
+@@ -91,7 +91,12 @@ module.exports = function mergeConfig(config1, config2) {
+   };
+ 
+   utils.forEach(Object.keys(config1).concat(Object.keys(config2)), function computeConfigValue(prop) {
+-    var merge = mergeMap[prop] || mergeDeepProperties;
++    // Skip dangerous keys to avoid prototype pollution / DoS via a config
++    // object carrying __proto__ as an own property (CVE-2026-25639).
++    if (prop === '__proto__' || prop === 'constructor' || prop === 'prototype') {
++      return;
++    }
++    var merge = Object.prototype.hasOwnProperty.call(mergeMap, prop) ? mergeMap[prop] : mergeDeepProperties;
+     var configValue = merge(prop);
+     (utils.isUndefined(configValue) && merge !== mergeDirectKeys) || (config[prop] = configValue);
+   });
+
+--- a/lib/adapters/http.js
++++ b/lib/adapters/http.js
+@@ -43,6 +43,84 @@
+   };
+ }
+ 
++/**
++ * Compute a normalized origin (protocol//hostname:port) for comparison.
++ *
++ * @param {string} protocol
++ * @param {string} hostname
++ * @param {string|number} port
++ * @returns {string}
++ */
++function buildOrigin(protocol, hostname, port) {
++  var proto = String(protocol || 'http:').toLowerCase();
++  if (proto.slice(-1) !== ':') {
++    proto += ':';
++  }
++  var defaultPort = proto === 'https:' ? '443' : '80';
++  return proto + '//' + String(hostname || '').toLowerCase() + ':' + (port ? String(port) : defaultPort);
++}
++
++/**
++ * Determine whether the redirect target shares the origin of the original request.
++ * Any failure to determine the origin is treated as cross-origin (unsafe).
++ *
++ * @param {string} originalOrigin
++ * @param {Object} redirectOptions
++ * @returns {boolean}
++ */
++function isSameOriginRedirect(originalOrigin, redirectOptions) {
++  try {
++    var target = redirectOptions.href ? url.parse(redirectOptions.href) : redirectOptions;
++    return buildOrigin(target.protocol, target.hostname, target.port) === originalOrigin;
++  } catch (e) {
++    return false;
++  }
++}
++
++/**
++ * Remove (case-insensitively) the headers listed in sensitiveSet.
++ *
++ * @param {Object} headers
++ * @param {Object} sensitiveSet map of lower-cased header names
++ */
++function stripMatchingHeaders(headers, sensitiveSet) {
++  if (!headers) {
++    return;
++  }
++
++  Object.keys(headers).forEach(function stripHeader(header) {
++    if (Object.prototype.hasOwnProperty.call(sensitiveSet, header.toLowerCase())) {
++      delete headers[header];
++    }
++  });
++}
++
++/**
++ * Build a beforeRedirect hook that strips sensitive headers on cross-origin redirects
++ * and then delegates to the previously installed hook (e.g. the proxy hook). The hook
++ * re-installs itself because the proxy hook replaces options.beforeRedirect on each redirect.
++ *
++ * @param {Function} prior
++ * @param {string} originalOrigin
++ * @param {Object} sensitiveSet
++ * @returns {Function}
++ */
++function createSensitiveHeadersRedirect(prior, originalOrigin, sensitiveSet) {
++  return function beforeRedirect(redirection, responseDetails, requestDetails) {
++    if (!isSameOriginRedirect(originalOrigin, redirection)) {
++      stripMatchingHeaders(redirection.headers, sensitiveSet);
++    }
++
++    var next = prior;
++    if (next) {
++      redirection.beforeRedirect = next;
++      next(redirection, responseDetails, requestDetails);
++      next = redirection.beforeRedirect;
++    }
++    redirection.beforeRedirect = createSensitiveHeadersRedirect(next, originalOrigin, sensitiveSet);
++  };
++}
++
+ /*eslint consistent-return:0*/
+ module.exports = function httpAdapter(config) {
+   return new Promise(function dispatchHttpRequest(resolvePromise, rejectPromise) {
+@@ -210,6 +288,36 @@
+     } else {
+       if (config.maxRedirects) {
+         options.maxRedirects = config.maxRedirects;
++      }
++      var sensitiveHeaders = config.sensitiveHeaders;
++      if (sensitiveHeaders !== undefined && sensitiveHeaders !== null) {
++        var sensitiveSet = {};
++        var validSensitiveHeaders = utils.isArray(sensitiveHeaders);
++        if (validSensitiveHeaders) {
++          sensitiveHeaders.forEach(function addSensitiveHeader(header) {
++            if (utils.isString(header)) {
++              sensitiveSet[header.toLowerCase()] = true;
++            } else {
++              validSensitiveHeaders = false;
++            }
++          });
++        }
++
++        if (!validSensitiveHeaders) {
++          return reject(createError(
++            'sensitiveHeaders must be an array of strings',
++            config,
++            'ERR_BAD_OPTION_VALUE'
++          ));
++        }
++
++        if (Object.keys(sensitiveSet).length) {
++          options.beforeRedirect = createSensitiveHeadersRedirect(
++            options.beforeRedirect,
++            buildOrigin(protocol, parsed.hostname, parsed.port),
++            sensitiveSet
++          );
++        }
+       }
+       transport = isHttpsProxy ? httpsFollow : httpFollow;
+     }
+--- a/index.d.ts
++++ b/index.d.ts
+@@ -83,6 +83,7 @@
+   validateStatus?: ((status: number) => boolean) | null;
+   maxBodyLength?: number;
+   maxRedirects?: number;
++  sensitiveHeaders?: string[];
+   socketPath?: string | null;
+   httpAgent?: any;
+   httpsAgent?: any;
+--- a/README.md
++++ b/README.md
+@@ -414,6 +414,12 @@
+   // If set to 0, no redirects will be followed.
+   maxRedirects: 5, // default
+ 
++  // `sensitiveHeaders` (Node only option) lists custom secret-bearing headers
++  // to remove from cross-origin redirects. Matching is case-insensitive.
++  // Same-origin redirects keep these headers. If `maxRedirects` is 0, this
++  // option is not used.
++  sensitiveHeaders: ['X-API-Key'],
++
+   // `socketPath` defines a UNIX Socket to be used in node.js.
+   // e.g. '/var/run/docker.sock' to send requests to the docker daemon.
+   // Only either `socketPath` or `proxy` can be specified.
+--- /dev/null
++++ b/test/unit/adapters/aikido-2026-291630.js
+@@ -0,0 +1,125 @@
++var assert = require('assert');
++var http = require('http');
++var axios = require('../../../index');
++
++function startServer(handler) {
++  return new Promise(function (resolve) {
++    var server = http.createServer(handler);
++    server.listen(0, '127.0.0.1', function () {
++      resolve(server);
++    });
++  });
++}
++
++function stopServer(server) {
++  return new Promise(function (resolve) {
++    server.close(function () {
++      resolve();
++    });
++  });
++}
++
++describe('AIKIDO-2026-291630 sensitiveHeaders on redirect', function () {
++  var servers = [];
++
++  afterEach(function () {
++    return Promise.all(servers.map(stopServer)).then(function () {
++      servers = [];
++    });
++  });
++
++  function crossOriginSetup() {
++    var state = { headers: null };
++    return startServer(function (req, res) {
++      state.headers = req.headers;
++      res.statusCode = 200;
++      res.end('ok');
++    }).then(function (destination) {
++      servers.push(destination);
++      return startServer(function (req, res) {
++        res.setHeader('Location', 'http://127.0.0.1:' + destination.address().port + '/dest');
++        res.statusCode = 302;
++        res.end();
++      }).then(function (origin) {
++        servers.push(origin);
++        state.url = 'http://127.0.0.1:' + origin.address().port + '/src';
++        return state;
++      });
++    });
++  }
++
++  it('strips sensitiveHeaders on cross-origin redirect', function () {
++    return crossOriginSetup().then(function (state) {
++      return axios.get(state.url, {
++        maxRedirects: 5,
++        headers: {'X-API-Key': 'secret', 'X-Other': 'keep'},
++        sensitiveHeaders: ['X-API-Key']
++      }).then(function () {
++        assert.strictEqual(state.headers['x-api-key'], undefined);
++        assert.strictEqual(state.headers['x-other'], 'keep');
++      });
++    });
++  });
++
++  it('strips sensitiveHeaders case-insensitively', function () {
++    return crossOriginSetup().then(function (state) {
++      return axios.get(state.url, {
++        maxRedirects: 5,
++        headers: {'X-Api-Key': 'secret'},
++        sensitiveHeaders: ['x-api-key']
++      }).then(function () {
++        assert.strictEqual(state.headers['x-api-key'], undefined);
++      });
++    });
++  });
++
++  it('strips sensitiveHeaders configured on an instance', function () {
++    return crossOriginSetup().then(function (state) {
++      var client = axios.create({
++        headers: {'X-API-Key': 'secret', 'X-Other': 'keep'},
++        sensitiveHeaders: ['X-API-Key']
++      });
++      return client.get(state.url, {maxRedirects: 5}).then(function () {
++        assert.strictEqual(state.headers['x-api-key'], undefined);
++        assert.strictEqual(state.headers['x-other'], 'keep');
++      });
++    });
++  });
++
++  it('keeps sensitiveHeaders on same-origin redirect', function () {
++    var count = 0;
++    var captured;
++    return startServer(function (req, res) {
++      count++;
++      if (count === 1) {
++        res.setHeader('Location', '/dest');
++        res.statusCode = 302;
++        res.end();
++      } else {
++        captured = req.headers;
++        res.statusCode = 200;
++        res.end('ok');
++      }
++    }).then(function (server) {
++      servers.push(server);
++      return axios.get('http://127.0.0.1:' + server.address().port + '/src', {
++        maxRedirects: 5,
++        headers: {'X-API-Key': 'secret'},
++        sensitiveHeaders: ['X-API-Key']
++      }).then(function () {
++        assert.strictEqual(captured['x-api-key'], 'secret');
++      });
++    });
++  });
++
++  it('rejects an invalid sensitiveHeaders value', function () {
++    return axios.get('http://127.0.0.1:1/', {
++      maxRedirects: 5,
++      sensitiveHeaders: 'X-API-Key'
++    }).then(function () {
++      assert.fail('expected rejection');
++    }, function (err) {
++      assert.strictEqual(err.code, 'ERR_BAD_OPTION_VALUE');
++    });
++  });
++});
