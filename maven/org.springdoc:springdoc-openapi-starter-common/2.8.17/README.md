@@ -5,6 +5,7 @@ unknown
 
 ## Affected CVEs:
 - AIKIDO-2026-371771
+- GHSA-rhhx-6j8h-8cvw
 
 ## How to Apply:
 1. Clone or download the source code for org.springdoc:springdoc-openapi-starter-common
