@@ -1396,3 +1396,227 @@ Last-Update: 2026-06-12
 +    assert.strictEqual(shouldBypassProxy('http://[2001:db8::a]/'), true);
 +  });
 +});
+
+--- a/lib/adapters/http.js
++++ b/lib/adapters/http.js
+@@ -16,6 +16,7 @@
+ var Stream = require('stream');
+ var enhanceError = require('../core/enhanceError');
+ var shouldBypassProxy = require('../helpers/shouldBypassProxy');
++var getDirectAgent = require('../helpers/getDirectAgent');
+ 
+ var isHttps = /https:?/;
+ 
+@@ -119,8 +120,26 @@
+ }
+ 
+ /**
++ * Select an agent that bypasses the environment proxy (`proxy: false`) for the
++ * request's current protocol, including after a redirect changes the scheme.
+  *
+  * @param {http.ClientRequestArgs} options
++ * @param {http.Agent} httpAgent
++ * @param {https.Agent} httpsAgent
++ * @param {string} [protocol] defaults to options.protocol
++ */
++function setDirectAgent(options, httpAgent, httpsAgent, protocol) {
++  var secure = isHttps.test(protocol || options.protocol);
++  var agent = getDirectAgent(secure ? httpsAgent : httpAgent, secure ? https : http);
++  options.agent = agent;
++  if (options.agents) {
++    options.agents[secure ? 'https' : 'http'] = agent;
++  }
++}
++
++/**
++ *
++ * @param {http.ClientRequestArgs} options
+  * @param {AxiosProxyConfig} proxy
+  * @param {string} location
+  * @param {boolean} [isRedirect] true when re-invoked for a redirect; strips
+@@ -297,6 +316,13 @@
+     if (proxy) {
+       options.headers.host = parsed.hostname + (parsed.port ? ':' + parsed.port : '');
+       setProxy(options, proxy, protocol + '//' + parsed.host + options.path);
++    } else if (proxy === false) {
++      // proxy: false must bypass the process-level (native) environment proxy
++      // as well, including on every redirect hop.
++      setDirectAgent(options, config.httpAgent, config.httpsAgent, protocol);
++      options.beforeRedirect = function beforeRedirectDirect(redirection) {
++        setDirectAgent(redirection, config.httpAgent, config.httpsAgent);
++      };
+     }
+ 
+     var transport;
+--- /dev/null
++++ b/lib/helpers/getDirectAgent.js
+@@ -0,0 +1,100 @@
++'use strict';
++
++var utils = require('../utils');
++var createError = require('../core/createError');
++var bind = require('./bind');
++var directAgents = new WeakMap();
++var hasOwn = (function resolver(_hasOwnProperty) {
++  return function(obj, prop) {
++    return _hasOwnProperty.call(obj, prop);
++  };
++})(Object.prototype.hasOwnProperty);
++var directHooks = ['createConnection', 'getName'];
++var nativePoolHooks = [
++  'addRequest', 'createSocket', 'removeSocket', 'keepSocketAlive', 'reuseSocket',
++  '_getSession', '_cacheSession', '_evictSession'
++];
++var agentControls = [
++  'keepAlive', 'keepAliveMsecs', 'maxSockets', 'maxFreeSockets',
++  'maxTotalSockets', 'scheduling', 'maxCachedSessions',
++  'agentKeepAliveTimeoutBuffer', 'defaultPort'
++];
++
++/**
++ * Return an agent that never routes through the process-level environment
++ * proxy (Node's --use-env-proxy / NODE_USE_ENV_PROXY, or an agent configured
++ * with `proxyEnv`). Used to honor `proxy: false`.
++ *
++ * @param {http.Agent|https.Agent|undefined} configuredAgent
++ * @param {Object} transport the `http` or `https` module
++ * @returns {http.Agent|https.Agent|undefined}
++ */
++module.exports = function getDirectAgent(configuredAgent, transport) {
++  if (!process.allowedNodeEnvironmentFlags ||
++    !process.allowedNodeEnvironmentFlags.has('--use-env-proxy')) {
++    return configuredAgent;
++  }
++
++  var agent = configuredAgent || transport.globalAgent;
++  var options = agent && agent.options;
++  if (!(agent instanceof transport.Agent) ||
++    agent.protocol !== transport.globalAgent.protocol) {
++    return configuredAgent;
++  }
++
++  // Node snapshots proxyEnv at construction. Once adapted, retain the direct
++  // pool even if callers remove or replace the source's public proxy options.
++  var direct = directAgents.get(agent);
++  if (!direct && (!options || !hasOwn(options, 'proxyEnv') ||
++    typeof options.proxyEnv !== 'object' || options.proxyEnv === null)) {
++    return configuredAgent;
++  }
++
++  // Pool lifecycle hooks mutate their receiver's queues and socket state.
++  // Binding them to the source pool or copying them without subclass state
++  // cannot preserve their behavior on an independently managed direct pool.
++  for (var i = 0; i < nativePoolHooks.length; i++) {
++    var hook = nativePoolHooks[i];
++    if (utils.isFunction(transport.Agent.prototype[hook]) && agent[hook] !== transport.Agent.prototype[hook]) {
++      throw createError(
++        'proxy: false cannot adapt an agent overriding ' + hook + '; use an agent constructed without proxyEnv',
++        undefined,
++        'ERR_BAD_OPTION_VALUE'
++      );
++    }
++  }
++
++  var directOptions = Object.assign(Object.create(null), options, { proxyEnv: undefined });
++  if (!direct) {
++    direct = new transport.Agent(directOptions);
++    // The configured agent remains the application's cleanup handle for both
++    // pools, including when requests are made after destroy().
++    var destroy = agent.destroy;
++    agent.destroy = function destroyWithDirectAgent() {
++      try {
++        return destroy.apply(this, arguments);
++      } finally {
++        direct.destroy();
++      }
++    };
++    directAgents.set(agent, direct);
++  } else {
++    direct.options = directOptions;
++  }
++
++  // These hooks supply connections and pool keys without owning the direct
++  // pool's queues. Preserve the source receiver, including subclass state.
++  directHooks.forEach(function(key) {
++    direct[key] = agent[key] === transport.Agent.prototype[key]
++      ? transport.Agent.prototype[key] : bind(agent[key], agent);
++  });
++
++  // Public pool controls can change after construction or between requests.
++  // Keep the cached pool in step with the application-owned agent.
++  agentControls.forEach(function(key) {
++    if (hasOwn(agent, key)) {
++      direct[key] = agent[key];
++    }
++  });
++  return direct;
++};
+--- /dev/null
++++ b/test/unit/adapters/ghsa-wwgw-vggh-5g74.test.js
+@@ -0,0 +1,66 @@
++'use strict';
++
++// Regression test for GHSA-wwgw-vggh-5g74: `proxy: false` must bypass the
++// native environment proxy (agent `proxyEnv` / --use-env-proxy), including
++// across redirects.
++var assert = require('assert');
++var http = require('http');
++var axios = require('../../../index');
++var getDirectAgent = require('../../../lib/helpers/getDirectAgent');
++
++var nativeProxySupported =
++  process.allowedNodeEnvironmentFlags && process.allowedNodeEnvironmentFlags.has('--use-env-proxy');
++
++function listen(handler) {
++  var server = http.createServer(handler);
++  return new Promise(function (resolve) {
++    server.listen(0, '127.0.0.1', function () { resolve(server); });
++  });
++}
++
++function close(server) {
++  return new Promise(function (resolve) { server.close(resolve); });
++}
++
++describe('GHSA-wwgw-vggh-5g74 proxy:false bypasses native env proxy', function () {
++  (nativeProxySupported ? it : it.skip)('sends direct requests and redirect hops past the proxy', async function () {
++    var proxy = await listen(function (req, res) { res.end('proxy'); });
++    var origin = await listen(function (req, res) {
++      if (req.url === '/redirect') {
++        res.statusCode = 302;
++        res.setHeader('Location', '/final');
++        res.end();
++        return;
++      }
++      res.end('origin');
++    });
++    var agent = new http.Agent({
++      proxyEnv: { HTTP_PROXY: 'http://127.0.0.1:' + proxy.address().port, NO_PROXY: '' }
++    });
++    var base = 'http://127.0.0.1:' + origin.address().port;
++    try {
++      var response = await axios.get(base + '/', { httpAgent: agent, proxy: false });
++      assert.strictEqual(response.data, 'origin');
++      assert.notStrictEqual(response.request.agent, agent);
++
++      response = await axios.get(base + '/redirect', { httpAgent: agent, proxy: false });
++      assert.strictEqual(response.data, 'origin');
++    } finally {
++      agent.destroy();
++      await close(origin);
++      await close(proxy);
++    }
++  });
++
++  it('leaves agents unchanged when native environment proxying is unavailable', function () {
++    var descriptor = Object.getOwnPropertyDescriptor(process, 'allowedNodeEnvironmentFlags');
++    var agent = new http.Agent({ proxyEnv: { HTTP_PROXY: 'http://127.0.0.1:1' } });
++    try {
++      Object.defineProperty(process, 'allowedNodeEnvironmentFlags', { value: new Set(), configurable: true });
++      assert.strictEqual(getDirectAgent(agent, http), agent);
++    } finally {
++      Object.defineProperty(process, 'allowedNodeEnvironmentFlags', descriptor);
++      agent.destroy();
++    }
++  });
++});
