@@ -4,6 +4,7 @@ This patch is based on github.com/cloudflare/circl version v1.6.1, which is avai
 unknown
 
 ## Affected CVEs:
+- FIPS-VARIANT
 - CVE-2026-1229
 
 ## How to Apply:
