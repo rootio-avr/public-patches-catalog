@@ -6,6 +6,7 @@ unknown
 ## Affected CVEs:
 - GHSA-6xr7-8ph3-q2g2
 - GHSA-mvwv-34qr-qx5x
+- CVE-2026-136410
 
 ## How to Apply:
 1. Clone or download the source code for org.thymeleaf:thymeleaf
