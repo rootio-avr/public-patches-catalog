@@ -15,6 +15,8 @@ unknown
 - GHSA-cxw8-j6xv-42hc
 - GHSA-825q-6m8w-vrfg
 - GHSA-8w96-r9r5-4j3r
+- CVE-2026-150714
+- CVE-2026-150716
 
 ## How to Apply:
 1. Clone or download the source code for com.github.luben:zstd-jni
