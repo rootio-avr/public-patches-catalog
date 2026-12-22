@@ -14,6 +14,7 @@ unknown
 - CVE-2026-97687
 - CVE-2026-97689
 - CVE-2026-141412
+- CVE-2026-141414
 
 ## How to Apply:
 1. Clone or download the source code for urllib3
