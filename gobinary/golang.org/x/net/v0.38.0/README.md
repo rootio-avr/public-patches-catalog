@@ -18,6 +18,8 @@ unknown
 - CVE-2026-78663
 - CVE-2026-78669
 - CVE-2026-78661
+- CVE-2026-97047
+- CVE-2026-97044
 
 ## How to Apply:
 1. Clone or download the source code for golang.org/x/net
