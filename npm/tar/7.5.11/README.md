@@ -11,6 +11,7 @@ unknown
 - CVE-2026-59875
 - CVE-2026-73566
 - GHSA-r292-9mhp-454m
+- CVE-2026-140244
 
 ## How to Apply:
 1. Clone or download the source code for tar
