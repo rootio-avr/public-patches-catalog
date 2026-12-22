@@ -6,6 +6,11 @@ unknown
 ## Affected CVEs:
 - CVE-2024-49203
 - GHSA-wpvf-5mc3-hv6m
+- GHSA-3rx4-26mp-6828
+- GHSA-h58q-2qph-4pw8
+- GHSA-xxg5-xr8f-5hx7
+- GHSA-f9hj-r2mf-xmh2
+- GHSA-g58g-m729-2gwm
 
 ## How to Apply:
 1. Clone or download the source code for com.querydsl:querydsl-root
