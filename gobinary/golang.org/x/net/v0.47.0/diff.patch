@@ -2175,3 +2175,204 @@
 +		})
 +	}
 +}
+
+--- a/http2/server.go
++++ b/http2/server.go
+@@ -43,6 +43,7 @@
+ 	"os"
+ 	"reflect"
+ 	"runtime"
++	"slices"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
+@@ -2646,9 +2647,7 @@
+ 		rws.conn.logf("ignoring invalid trailer %q", k)
+ 		return
+ 	}
+-	if !strSliceContains(rws.trailers, k) {
+-		rws.trailers = append(rws.trailers, k)
+-	}
++	rws.trailers = append(rws.trailers, k)
+ }
+ 
+ // writeChunk writes chunks from the bufio.Writer. But because
+@@ -2739,7 +2738,7 @@
+ 
+ 	// only send trailers if they have actually been defined by the
+ 	// server handler.
+-	hasNonemptyTrailers := rws.hasNonemptyTrailers()
++	hasNonemptyTrailers := rws.handlerDone && rws.hasNonemptyTrailers()
+ 	endStream := rws.handlerDone && !hasNonemptyTrailers
+ 	if len(p) > 0 || endStream {
+ 		// only send a 0 byte DATA frame if we're ending the stream.
+@@ -2748,7 +2747,11 @@
+ 		}
+ 	}
+ 
+-	if rws.handlerDone && hasNonemptyTrailers {
++	if hasNonemptyTrailers {
++		if len(rws.trailers) > 1 {
++			slices.Sort(rws.trailers)
++			rws.trailers = slices.Compact(rws.trailers)
++		}
+ 		err = rws.conn.writeHeaders(rws.stream, &writeResHeaders{
+ 			streamID:  rws.stream.id,
+ 			h:         rws.handlerHeader,
+@@ -2804,12 +2807,6 @@
+ 		trailerKey := strings.TrimPrefix(k, TrailerPrefix)
+ 		rws.declareTrailer(trailerKey)
+ 		rws.handlerHeader[http.CanonicalHeaderKey(trailerKey)] = vv
+-	}
+-
+-	if len(rws.trailers) > 1 {
+-		sorter := sorterPool.Get().(*sorter)
+-		sorter.SortStrings(rws.trailers)
+-		sorterPool.Put(sorter)
+ 	}
+ }
+ 
+--- /dev/null
++++ b/http2/trailer_dedup_test.go
+@@ -0,0 +1,57 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package http2
++
++import (
++	"fmt"
++	"net/http"
++	"strings"
++	"testing"
++)
++
++// TestServerWritesDuplicateDeclaredTrailers verifies that duplicate trailer
++// declarations are collapsed into a single trailer in the response.
++func TestServerWritesDuplicateDeclaredTrailers(t *testing.T) {
++	synctestTest(t, testServerWritesDuplicateDeclaredTrailers)
++}
++func testServerWritesDuplicateDeclaredTrailers(t testing.TB) {
++	const n = 1000
++	var decl []string
++	for i := 0; i < n; i++ {
++		decl = append(decl, "Dup-B", "Dup-A")
++	}
++	testServerResponse(t, func(w http.ResponseWriter, r *http.Request) error {
++		w.Header().Set("Trailer", strings.Join(decl, ", "))
++		w.Header().Set("Dup-A", "a")
++		w.Header().Set("Dup-B", "b")
++		fmt.Fprint(w, "Hello")
++		return nil
++	}, func(st *serverTester) {
++		getSlash(st)
++		st.wantHeaders(wantHeader{
++			streamID:  1,
++			endStream: false,
++			header: http.Header{
++				":status":        []string{"200"},
++				"trailer":        []string{strings.Join(decl, ", ")},
++				"content-type":   []string{"text/plain; charset=utf-8"},
++				"content-length": []string{"5"},
++			},
++		})
++		st.wantData(wantData{
++			streamID:  1,
++			endStream: false,
++			data:      []byte("Hello"),
++		})
++		st.wantHeaders(wantHeader{
++			streamID:  1,
++			endStream: true,
++			header: http.Header{
++				"dup-a": []string{"a"},
++				"dup-b": []string{"b"},
++			},
++		})
++	})
++}
+
+--- a/idna/punycode.go
++++ b/idna/punycode.go
+@@ -28,6 +28,10 @@
+ 	tmin        int32 = 1
+ )
+ 
++// maxPunycodeLen is the maximum number of runes allowed in a Punycode-encoded
++// or decoded label, preventing quadratic behavior on large inputs.
++const maxPunycodeLen = 256
++
+ func punyError(s string) error { return &labelError{s, "A3"} }
+ 
+ // decode decodes a string as specified in section 6.2.
+@@ -40,11 +44,20 @@
+ 		return "", punyError(encoded)
+ 	}
+ 	if pos == len(encoded) {
++		if utf8.RuneCountInString(encoded[:len(encoded)-1]) > maxPunycodeLen {
++			return "", punyError(encoded)
++		}
+ 		return encoded[:len(encoded)-1], nil
+ 	}
+-	output := make([]rune, 0, len(encoded))
++	// [64]rune is enough to hold any DNS-valid label, and will live on the stack.
++	// Longer, invalid labels may move the buffer to the heap on append.
++	var outputBuf [64]rune
++	output := outputBuf[:0]
+ 	if pos != 0 {
+ 		for _, r := range encoded[:pos-1] {
++			if len(output) >= maxPunycodeLen {
++				return "", punyError(encoded)
++			}
+ 			output = append(output, r)
+ 		}
+ 	}
+@@ -79,7 +92,7 @@
+ 				return "", punyError(encoded)
+ 			}
+ 		}
+-		if len(output) >= 1024 {
++		if len(output) >= maxPunycodeLen {
+ 			return "", punyError(encoded)
+ 		}
+ 		x := int32(len(output) + 1)
+@@ -103,11 +116,19 @@
+ // The "while h < length(input)" line in the specification becomes "for
+ // remaining != 0" in the Go code, because len(s) in Go is in bytes, not runes.
+ func encode(prefix, s string) (string, error) {
+-	output := make([]byte, len(prefix), len(prefix)+1+2*len(s))
++	output := make([]byte, len(prefix), min(len(prefix)+1+2*len(s), maxPunycodeLen))
+ 	copy(output, prefix)
+ 	delta, n, bias := int32(0), initialN, initialBias
+ 	b, remaining := int32(0), int32(0)
++	// [64]rune is enough to hold any DNS-valid label, and will live on the stack.
++	// Longer, invalid labels may move the buffer to the heap on append.
++	var inputBuf [64]rune
++	input := inputBuf[:0]
+ 	for _, r := range s {
++		if len(input) >= maxPunycodeLen {
++			return "", punyError(s)
++		}
++		input = append(input, r)
+ 		if r < 0x80 {
+ 			b++
+ 			output = append(output, byte(r))
+@@ -122,7 +143,7 @@
+ 	overflow := false
+ 	for remaining != 0 {
+ 		m := int32(0x7fffffff)
+-		for _, r := range s {
++		for _, r := range input {
+ 			if m > r && r >= n {
+ 				m = r
+ 			}
+@@ -132,7 +153,7 @@
+ 			return "", punyError(s)
+ 		}
+ 		n = m
+-		for _, r := range s {
++		for _, r := range input {
+ 			if r < n {
+ 				delta++
+ 				if delta < 0 {
