@@ -1,0 +1,190 @@
+--- a/lib/token/env-change-token-parser.js
++++ b/lib/token/env-change-token-parser.js
+@@ -7,6 +7,10 @@ exports.default = void 0;
+ var _collation = require("../collation");
+ var _token = require("./token");
+ var _helpers = require("./helpers");
++
++// The range of packet sizes allowed by the TDS protocol.
++const MIN_PACKET_SIZE = 512;
++const MAX_PACKET_SIZE = 32767;
+ const types = {
+   1: {
+     name: 'DATABASE',
+@@ -76,7 +80,17 @@ function _readNewAndOldValue(buf, offset, length, type) {
+         } = (0, _helpers.readBVarChar)(buf, offset));
+         switch (type.name) {
+           case 'PACKET_SIZE':
+-            return new _helpers.Result(new _token.PacketSizeEnvChangeToken(parseInt(newValue), parseInt(oldValue)), offset);
++            {
++              const newPacketSize = Number(newValue);
++
++              // The packet size is used to split outgoing messages into packets. A value
++              // outside the range allowed by the TDS protocol (e.g. 8 or less, which leaves
++              // no room for data after the packet header) can't be used safely.
++              if (!Number.isInteger(newPacketSize) || newPacketSize < MIN_PACKET_SIZE || newPacketSize > MAX_PACKET_SIZE) {
++                throw new Error(`Server sent an invalid packet size: ${JSON.stringify(newValue)} (must be between ${MIN_PACKET_SIZE} and ${MAX_PACKET_SIZE})`);
++              }
++              return new _helpers.Result(new _token.PacketSizeEnvChangeToken(newPacketSize, parseInt(oldValue)), offset);
++            }
+           case 'DATABASE':
+             return new _helpers.Result(new _token.DatabaseEnvChangeToken(newValue, oldValue), offset);
+           case 'LANGUAGE':
+--- a/lib/connection.js
++++ b/lib/connection.js
+@@ -870,6 +870,12 @@
+       this.socketEnd();
+     };
+     this._onSocketError = error => {
++      // Nothing left to route once the connection is closed: `Final` has no
++      // `socketError` handler, and the error would only surface as noise
++      // after `close()`. (Mirrors `socketEnd()`.)
++      if (this.state === this.STATE.FINAL) {
++        return;
++      }
+       this.dispatchEvent('socketError', error);
+       process.nextTick(() => {
+         this.emit('error', this.wrapSocketError(error));
+@@ -2411,7 +2417,13 @@
+       }), signalAborted]);
+       const handler = new _handler.Login7TokenHandler(this);
+       const tokenStreamParser = this.createTokenStreamParser(message, handler);
+-      await Promise.race([(0, _events.once)(tokenStreamParser, 'end'), signalAborted]);
++      // If the abort wins this race, the pending `once()` is left
++      // unobserved, and a parse error landing afterwards would reject it
++      // with nobody listening. Observe it so that cannot become an
++      // unhandled rejection (same idiom as `withAbortRace`).
++      const endOfMessage = (0, _events.once)(tokenStreamParser, 'end');
++      endOfMessage.catch(() => {});
++      await Promise.race([endOfMessage, signalAborted]);
+       if (handler.loginAckReceived) {
+         return handler.routingData;
+       } else if (handler.loginError) {
+@@ -2446,7 +2458,13 @@
+         }), signalAborted]);
+         const handler = new _handler.Login7TokenHandler(this);
+         const tokenStreamParser = this.createTokenStreamParser(message, handler);
+-        await Promise.race([(0, _events.once)(tokenStreamParser, 'end'), signalAborted]);
++        // If the abort wins this race, the pending `once()` is left
++        // unobserved, and a parse error landing afterwards would reject it
++        // with nobody listening. Observe it so that cannot become an
++        // unhandled rejection (same idiom as `withAbortRace`).
++        const endOfMessage = (0, _events.once)(tokenStreamParser, 'end');
++        endOfMessage.catch(() => {});
++        await Promise.race([endOfMessage, signalAborted]);
+         if (handler.loginAckReceived) {
+           return handler.routingData;
+         } else if (this.ntlmpacket) {
+@@ -2494,7 +2512,13 @@
+       }), signalAborted]);
+       const handler = new _handler.Login7TokenHandler(this);
+       const tokenStreamParser = this.createTokenStreamParser(message, handler);
+-      await Promise.race([(0, _events.once)(tokenStreamParser, 'end'), signalAborted]);
++      // If the abort wins this race, the pending `once()` is left
++      // unobserved, and a parse error landing afterwards would reject it
++      // with nobody listening. Observe it so that cannot become an
++      // unhandled rejection (same idiom as `withAbortRace`).
++      const endOfMessage = (0, _events.once)(tokenStreamParser, 'end');
++      endOfMessage.catch(() => {});
++      await Promise.race([endOfMessage, signalAborted]);
+       if (handler.loginAckReceived) {
+         return handler.routingData;
+       }
+@@ -2578,7 +2602,13 @@
+         throw this.wrapSocketError(err);
+       }), signalAborted]);
+       const tokenStreamParser = this.createTokenStreamParser(message, new _handler.InitialSqlTokenHandler(this));
+-      await Promise.race([(0, _events.once)(tokenStreamParser, 'end'), signalAborted]);
++      // If the abort wins this race, the pending `once()` is left
++      // unobserved, and a parse error landing afterwards would reject it
++      // with nobody listening. Observe it so that cannot become an
++      // unhandled rejection (same idiom as `withAbortRace`).
++      const endOfMessage = (0, _events.once)(tokenStreamParser, 'end');
++      endOfMessage.catch(() => {});
++      await Promise.race([endOfMessage, signalAborted]);
+     } finally {
+       signal.removeEventListener('abort', onAbort);
+     }
+@@ -2650,16 +2680,31 @@
+         try {
+           message = await this.messageIo.readMessage();
+         } catch (err) {
+-          this.dispatchEvent('socketError', err);
+-          process.nextTick(() => {
+-            this.emit('error', this.wrapSocketError(err));
+-          });
++          this._onSocketError(err);
+           return;
+         }
+         // request timer is stopped on first data package
+         this.clearRequestTimer();
+         const tokenStreamParser = this.createTokenStreamParser(message, new _handler.RequestTokenHandler(this, this.request));
+ 
++        // A token parse failure leaves the connection at an undefined
++        // position in the TDS stream, so it cannot be recovered at the
++        // request level — treat it like a socket error. Without a listener
++        // here, a parse failure would surface as an unhandled `'error'`
++        // event on the parser's internal stream and crash the process.
++        const onParserError = err => {
++          // The request is about to fail through the socket error path, so
++          // detach its listeners first: a late `cancel()` must not write an
++          // attention packet to the destroyed socket. (On the canceled-drain
++          // path below these were never attached, and removal is a no-op.)
++          this.request?.removeListener('cancel', this._cancelAfterRequestSent);
++          this.request?.removeListener('cancel', onCancel);
++          this.request?.removeListener('pause', onPause);
++          this.request?.removeListener('resume', onResume);
++          this._onSocketError(err);
++        };
++        tokenStreamParser.on('error', onParserError);
++
+         // If the request was canceled after the request message was
+         // fully sent off, an attention message was sent to the server.
+         //
+@@ -2705,6 +2750,7 @@
+           this.transitionTo(this.STATE.SENT_ATTENTION);
+         };
+         const onEndOfMessage = () => {
++          tokenStreamParser.removeListener('error', onParserError);
+           this.request?.removeListener('cancel', this._cancelAfterRequestSent);
+           this.request?.removeListener('cancel', onCancel);
+           this.request?.removeListener('pause', onPause);
+@@ -2757,15 +2803,21 @@
+         try {
+           message = await this.messageIo.readMessage();
+         } catch (err) {
+-          this.dispatchEvent('socketError', err);
+-          process.nextTick(() => {
+-            this.emit('error', this.wrapSocketError(err));
+-          });
++          this._onSocketError(err);
+           return;
+         }
+         const handler = new _handler.AttentionTokenHandler(this, this.request);
+         const tokenStreamParser = this.createTokenStreamParser(message, handler);
+-        await (0, _events.once)(tokenStreamParser, 'end');
++        try {
++          await (0, _events.once)(tokenStreamParser, 'end');
++        } catch (err) {
++          // A token parse failure in the attention response rejects the
++          // `once()`. Treat it like a socket error - the request fails with
++          // the parse error and the connection is closed - instead of the
++          // process dying on an unhandled rejection.
++          this._onSocketError(err);
++          return;
++        }
+         // 3.2.5.7 Sent Attention State
+         // Discard any data contained in the response, until we receive the attention response
+         if (handler.attentionReceived) {
+--- a/lib/token/token-stream-parser.js
++++ b/lib/token/token-stream-parser.js
+@@ -24,6 +24,9 @@
+     this.parser.on('end', () => {
+       this.emit('end');
+     });
++    this.parser.on('error', error => {
++      this.emit('error', error);
++    });
+   }
+   pause() {
+     return this.parser.pause();
