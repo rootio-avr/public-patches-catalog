@@ -5,6 +5,7 @@ unknown
 
 ## Affected CVEs:
 - GHSA-j95f-988m-3j2f
+- AIKIDO-2026-65180
 
 ## How to Apply:
 1. Clone or download the source code for @tiptap/core
