@@ -6,6 +6,7 @@ unknown
 ## Affected CVEs:
 - AIKIDO-2026-463717
 - GHSA-f56c-v883-vx8r
+- CVE-2026-155328
 
 ## How to Apply:
 1. Clone or download the source code for fastapi
