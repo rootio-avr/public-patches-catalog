@@ -20,6 +20,7 @@ unknown
 - CVE-2026-94644
 - CVE-2026-41606
 - CVE-2026-58023
+- CVE-2026-48145
 
 ## How to Apply:
 1. Clone or download the source code for org.apache.thrift:libthrift
