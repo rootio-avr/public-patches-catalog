@@ -7,6 +7,9 @@ unknown
 - CVE-2026-114149
 - CVE-2026-114146
 - CVE-2026-114147
+- CVE-2026-133289
+- CVE-2026-133298
+- CVE-2026-136568
 
 ## How to Apply:
 1. Clone or download the source code for Microsoft.AspNetCore.App.Runtime.linux-x64
