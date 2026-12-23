@@ -10,6 +10,9 @@ unknown
 - AIKIDO-2026-740601
 - CVE-2026-97687
 - AIKIDO-2026-499214
+- CVE-2026-141414
+- CVE-2026-141412
+- CVE-2026-141413
 
 ## How to Apply:
 1. Clone or download the source code for urllib3
