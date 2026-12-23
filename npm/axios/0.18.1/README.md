@@ -16,6 +16,8 @@ unknown
 - CVE-2021-3749
 - CVE-2025-62718
 - CVE-2026-40175
+- CVE-2026-67316
+- CVE-2026-67319
 
 ## How to Apply:
 1. Clone or download the source code for axios
