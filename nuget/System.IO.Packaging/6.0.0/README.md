@@ -5,6 +5,7 @@ unknown
 
 ## Affected CVEs:
 - CVE-2024-43483
+- CVE-2024-43484
 
 ## How to Apply:
 1. Clone or download the source code for System.IO.Packaging
