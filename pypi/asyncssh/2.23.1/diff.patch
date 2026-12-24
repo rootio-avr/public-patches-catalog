@@ -1,0 +1,560 @@
+--- a/asyncssh/sftp.py
++++ b/asyncssh/sftp.py
+@@ -7031,6 +7031,31 @@ class SFTPServerHandler(SFTPHandler):
+         return SFTPLimits(MAX_SFTP_PACKET_LEN, MAX_SFTP_READ_LEN,
+                           MAX_SFTP_WRITE_LEN, nfiles)
+ 
++    async def _same_file(self, src: object, dst: object) -> bool:
++        """Return whether two open files refer to the same file"""
++
++        if src is dst:
++            return True
++
++        try:
++            src_attrs = self._server.fstat(src)
++
++            if inspect.isawaitable(src_attrs):
++                src_attrs = await src_attrs
++
++            dst_attrs = self._server.fstat(dst)
++
++            if inspect.isawaitable(dst_attrs):
++                dst_attrs = await dst_attrs
++        except (OSError, SFTPError, NotImplementedError):
++            return False
++
++        return (isinstance(src_attrs, os.stat_result) and
++                isinstance(dst_attrs, os.stat_result) and
++                src_attrs.st_ino != 0 and
++                src_attrs.st_ino == dst_attrs.st_ino and
++                src_attrs.st_dev == dst_attrs.st_dev)
++
+     async def _process_copy_data(self, packet: SSHPacket) -> None:
+         """Process an incoming copy data request"""
+ 
+@@ -7053,7 +7078,19 @@ class SFTPServerHandler(SFTPHandler):
+         if src and dst:
+             read_to_end = read_from_length == 0
+ 
++            if (write_to_offset > read_from_offset and
++                    (read_to_end or write_to_offset <
++                     read_from_offset + read_from_length) and
++                    await self._same_file(src, dst)):
++                raise SFTPInvalidParameter('Overlapping source and '
++                                           'destination ranges')
++
++            assert self._writer is not None
++
+             while read_to_end or read_from_length:
++                if self._writer.channel.is_closing():
++                    raise SFTPConnectionLost('Connection closed')
++
+                 if read_to_end:
+                     size = _COPY_DATA_BLOCK_SIZE
+                 else:
+@@ -7071,6 +7108,9 @@ class SFTPServerHandler(SFTPHandler):
+                 if inspect.isawaitable(result):
+                     await result
+ 
++                # Let other sessions run between blocks
++                await asyncio.sleep(0)
++
+                 if len(data) < size:
+                     break
+ 
+--- a/tests/test_sftp.py
++++ b/tests/test_sftp.py
+@@ -352,6 +352,52 @@ class _TruncateSFTPServer(SFTPServer):
+         return super().read(file_obj, offset, size)
+ 
+ 
++class _CopyDataCheckSFTPServer(SFTPServer):
++    """Limit file size and track yielding between reads"""
++
++    yields: list[bool] = []
++
++    def __init__(self, chan):
++        super().__init__(chan)
++
++        self._ran = None
++
++    def read(self, file_obj, offset, size):
++        """Record whether a callback scheduled on the last read ran"""
++
++        if self._ran is not None:
++            self.yields.append(bool(self._ran))
++
++        ran = []
++        asyncio.get_running_loop().call_soon(ran.append, True)
++        self._ran = ran
++
++        return super().read(file_obj, offset, size)
++
++    def write(self, file_obj, offset, data):
++        """Fail writes which would grow a file beyond 1 MiB"""
++
++        if offset + len(data) > 1024*1024:
++            raise SFTPFailure('File too large')
++
++        return super().write(file_obj, offset, data)
++
++
++class _EndlessSFTPServer(SFTPServer):
++    """Return endless data on reads and discard writes"""
++
++    reads = 0
++
++    def read(self, file_obj, offset, size):
++        """Return a full block of zeroes"""
++
++        _EndlessSFTPServer.reads += 1
++        return bytes(size)
++
++    def write(self, file_obj, offset, data):
++        """Discard written data"""
++
++
+ class _NotImplSFTPServer(SFTPServer):
+     """Return an error that a request is not implemented"""
+ 
+@@ -5698,6 +5744,206 @@ class _TestSFTPEOFDuringCopy(_CheckSFTP):
+             remove('src dst')
+ 
+ 
++class _TestSFTPCopyData(_CheckSFTP):
++    """Unit tests for SFTP server copy-data handling"""
++
++    @classmethod
++    async def start_server(cls):
++        """Start an SFTP server which limits file size"""
++
++        return await cls.create_server(sftp_factory=_CopyDataCheckSFTPServer,
++                                       sftp_version=6)
++
++    @sftp_test
++    async def test_remote_copy_same_file(self, sftp):
++        """Test remote copy between non-overlapping ranges of a file"""
++
++        try:
++            data = os.urandom(256*1024)
++            self._create_file('file', data + bytes(256*1024))
++
++            async with sftp.open('file', 'r+b') as f:
++                await sftp.remote_copy(f, f, 0, 256*1024, 256*1024)
++                await sftp.remote_copy(f, f, 1024, 0, 0)
++
++            with open('file', 'rb') as f:
++                result = f.read()
++
++            self.assertEqual(result, data[1024:] + data + data[-1024:])
++        finally:
++            remove('file')
++
++    @sftp_test
++    async def test_remote_copy_overlap(self, sftp):
++        """Test remote copy to an overlapping range of the same file"""
++
++        try:
++            data = os.urandom(1024)
++            self._create_file('file', data)
++
++            async with sftp.open('file', 'r+b') as f:
++                with self.assertRaises(SFTPFailure):
++                    await sftp.remote_copy(f, f, 0, 1024, 512)
++
++            with open('file', 'rb') as f:
++                self.assertEqual(f.read(), data)
++        finally:
++            remove('file')
++
++    @sftp_test
++    async def test_remote_copy_overlap_to_end(self, sftp):
++        """Test remote copy to end of file onto the same file"""
++
++        try:
++            data = os.urandom(256*1024)
++            self._create_file('file', data)
++
++            async with sftp.open('file', 'r+b') as f:
++                with self.assertRaises(SFTPFailure):
++                    await sftp.remote_copy(f, f, 0, 0, 256*1024)
++
++            self.assertEqual(os.path.getsize('file'), 256*1024)
++        finally:
++            remove('file')
++
++    @sftp_test
++    async def test_remote_copy_overlap_other_handle(self, sftp):
++        """Test remote copy to end of file onto another handle to it"""
++
++        try:
++            data = os.urandom(256*1024)
++            self._create_file('file', data)
++
++            async with sftp.open('file', 'rb') as src:
++                async with sftp.open('file', 'r+b') as dst:
++                    with self.assertRaises(SFTPFailure):
++                        await sftp.remote_copy(src, dst, 0, 0, 256*1024)
++
++            self.assertEqual(os.path.getsize('file'), 256*1024)
++        finally:
++            remove('file')
++
++    def test_remote_copy_overlap_async_fstat(self):
++        """Test remote copy overlap check with an async fstat"""
++
++        async def _fstat(self, file_obj):
++            """Return attributes of an open file asynchronously"""
++
++            return SFTPServer.fstat(self, file_obj)
++
++        @sftp_test
++        async def _test_remote_copy_overlap_async_fstat(self, sftp):
++            """Test remote copy to end of file onto another handle to it"""
++
++            try:
++                self._create_file('file', os.urandom(256*1024))
++
++                async with sftp.open('file', 'rb') as src:
++                    async with sftp.open('file', 'r+b') as dst:
++                        with self.assertRaises(SFTPFailure):
++                            await sftp.remote_copy(src, dst, 0, 0, 256*1024)
++
++                self.assertEqual(os.path.getsize('file'), 256*1024)
++            finally:
++                remove('file')
++
++        with patch.object(_CopyDataCheckSFTPServer, 'fstat', _fstat):
++            # pylint: disable=no-value-for-parameter
++            _test_remote_copy_overlap_async_fstat(self)
++
++    def test_remote_copy_overlap_fstat_error(self):
++        """Test remote copy overlap check when fstat fails"""
++
++        def _fstat(self, file_obj):
++            """Fail to return attributes of an open file"""
++
++            raise SFTPFailure('fstat failed')
++
++        @sftp_test
++        async def _test_remote_copy_overlap_fstat_error(self, sftp):
++            """Test remote copy to end of file onto another handle to it"""
++
++            try:
++                self._create_file('file', os.urandom(256*1024))
++
++                async with sftp.open('file', 'rb') as src:
++                    async with sftp.open('file', 'r+b') as dst:
++                        with self.assertRaises(SFTPFailure):
++                            await sftp.remote_copy(src, dst, 0, 0, 256*1024)
++
++                self.assertEqual(os.path.getsize('file'), 1024*1024)
++            finally:
++                remove('file')
++
++        with patch.object(_CopyDataCheckSFTPServer, 'fstat', _fstat):
++            # pylint: disable=no-value-for-parameter
++            _test_remote_copy_overlap_fstat_error(self)
++
++    @sftp_test_v6
++    async def test_remote_copy_overlap_v6(self, sftp):
++        """Test remote copy overlap error code in SFTPv6"""
++
++        try:
++            self._create_file('file')
++
++            async with sftp.open('file', 'r+b') as f:
++                with self.assertRaises(SFTPInvalidParameter):
++                    await sftp.remote_copy(f, f, 0, 0, 1)
++        finally:
++            remove('file')
++
++    @sftp_test
++    async def test_remote_copy_yields(self, sftp):
++        """Test remote copy yielding to the event loop between blocks"""
++
++        try:
++            self._create_file('src', os.urandom(1024*1024))
++            _CopyDataCheckSFTPServer.yields.clear()
++
++            await sftp.remote_copy('src', 'dst')
++
++            self._check_file('src', 'dst')
++            self.assertGreater(len(_CopyDataCheckSFTPServer.yields), 1)
++            self.assertTrue(all(_CopyDataCheckSFTPServer.yields))
++        finally:
++            remove('src dst')
++
++
++class _TestSFTPEndlessCopy(_CheckSFTP):
++    """Unit test for SFTP server stopping a copy when the client exits"""
++
++    @classmethod
++    async def start_server(cls):
++        """Start an SFTP server which returns endless data"""
++
++        return await cls.create_server(sftp_factory=_EndlessSFTPServer)
++
++    @asynctest
++    async def test_remote_copy_disconnect(self):
++        """Test endless remote copy stopping when the client disconnects"""
++
++        try:
++            self._create_file('src')
++            _EndlessSFTPServer.reads = 0
++
++            async with self.connect() as conn:
++                sftp = await conn.start_sftp_client()
++                task = asyncio.ensure_future(sftp.remote_copy('src', 'dst'))
++
++                while _EndlessSFTPServer.reads < 10:
++                    await asyncio.sleep(0.01)
++
++            await asyncio.gather(task, return_exceptions=True)
++            await asyncio.sleep(0.1)
++
++            reads = _EndlessSFTPServer.reads
++            await asyncio.sleep(0.1)
++
++            self.assertEqual(_EndlessSFTPServer.reads, reads)
++        finally:
++            remove('src dst')
++
++
+ class _TestSFTPNotImplemented(_CheckSFTP):
+     """Unit test for SFTP server returning not-implemented error"""
+ 
+
+--- a/asyncssh/sftp.py
++++ b/asyncssh/sftp.py
+@@ -7831,10 +7831,35 @@
+ 
+         """
+ 
+-        oldpath = _to_local_path(self.map_path(oldpath))
+-        newpath = _to_local_path(self.map_path(newpath))
++        local_oldpath = _to_local_path(self.map_path(oldpath))
++        local_newpath = _to_local_path(self.map_path(newpath))
+ 
+-        os.link(oldpath, newpath)
++        # Some platforms hard link a symlink itself rather than its
++        # target, so copy the link instead, keeping its target within
++        # the chroot from the new link's directory
++        if self._chroot and os.path.islink(local_oldpath):
++            target = os.readlink(local_oldpath)
++
++            # Resolve the target as the OS does, from the old link's directory
++            abs_olddir = os.path.realpath(os.path.dirname(local_oldpath))
++            abs_target = os.path.realpath(os.path.join(abs_olddir, target))
++
++            # Make sure the symlink doesn't point outside the chroot
++            self.reverse_map_path(_from_local_path(abs_target))
++
++            if os.path.isabs(target):
++                target = abs_target
++            else:
++                abs_newdir = os.path.realpath(os.path.dirname(local_newpath))
++                target = os.path.relpath(abs_target, start=abs_newdir)
++
++            if os.path.lexists(local_newpath):
++                raise SFTPFileAlreadyExists('File already exists')
++
++            os.symlink(target, local_newpath)
++        else:
++            os.link(local_oldpath, local_newpath)
++
+         return None
+ 
+     def lock(self, file_obj: object, offset: int, length: int,
+--- a/tests/test_sftp.py
++++ b/tests/test_sftp.py
+@@ -4429,6 +4429,31 @@
+             remove('chroot/link1 chroot/link2')
+ 
+     @sftp_test
++    async def test_chroot_link_symlink(self, sftp):
++        """Test hard linking a symlink on an SFTP server with a changed root"""
++
++        if not self._symlink_supported: # pragma: no cover
++            raise unittest.SkipTest('symlink not available')
++
++        try:
++            os.makedirs('chroot/dir1/dir2')
++
++            await sftp.symlink('../..', 'dir1/dir2/link1')
++            await sftp.link('dir1/dir2/link1', 'link2')
++
++            self.assertEqual(os.path.realpath('chroot/link2'),
++                             os.path.realpath('chroot'))
++
++            await sftp.symlink('/file', 'dir1/link3')
++            await sftp.link('dir1/link3', 'link4')
++            self._check_link('chroot/link4', os.path.abspath('chroot/file'))
++
++            with self.assertRaises(SFTPFailure):
++                await sftp.link('dir1/link3', 'link4')
++        finally:
++            remove('chroot/dir1 chroot/link2 chroot/link4')
++
++    @sftp_test
+     async def test_chroot_makedirs(self, sftp):
+         """Test creating a directory path"""
+ 
+
+--- a/asyncssh/sftp.py
++++ b/asyncssh/sftp.py
+@@ -6124,6 +6124,10 @@
+ 
+         self.send_packet(return_type, pktid, UInt32(pktid), response)
+ 
++        # Stop processing requests until the client reads responses
++        assert self._writer is not None
++        await self._writer.drain()
++
+     async def _process_open(self, packet: SSHPacket) -> bytes:
+         """Process an incoming SFTP open request"""
+ 
+@@ -6198,7 +6202,7 @@
+ 
+         handle = packet.get_string()
+         offset = packet.get_uint64()
+-        length = packet.get_uint32()
++        length = min(packet.get_uint32(), MAX_SFTP_READ_LEN)
+ 
+         if self._version < 6:
+             packet.check_end()
+--- a/tests/test_sftp.py
++++ b/tests/test_sftp.py
+@@ -51,7 +51,7 @@
+ from asyncssh import SEEK_CUR, SEEK_END
+ from asyncssh import FXP_INIT, FXP_VERSION, FXP_OPEN, FXP_READ
+ from asyncssh import FXP_WRITE, FXP_STATUS, FXP_HANDLE, FXP_DATA
+-from asyncssh import FXF_WRITE, FXF_APPEND, FXF_CREAT, FXF_TRUNC
++from asyncssh import FXF_READ, FXF_WRITE, FXF_APPEND, FXF_CREAT, FXF_TRUNC
+ from asyncssh import FXF_CREATE_NEW, FXF_CREATE_TRUNCATE, FXF_OPEN_EXISTING
+ from asyncssh import FXF_OPEN_OR_CREATE, FXF_TRUNCATE_EXISTING
+ from asyncssh import FXF_APPEND_DATA, FXF_BLOCK_READ
+@@ -69,7 +69,7 @@
+ 
+ from asyncssh.misc import make_sparse_file
+ 
+-from asyncssh.packet import SSHPacket, String, UInt32
++from asyncssh.packet import Byte, SSHPacket, String, UInt32, UInt64
+ 
+ from asyncssh.sftp import SAFE_SFTP_READ_LEN, SAFE_SFTP_WRITE_LEN
+ from asyncssh.sftp import LocalFile, SFTPHandler, SFTPLimits, SFTPServerHandler
+@@ -332,6 +332,18 @@
+         return super().read(file_obj, offset, size)
+ 
+ 
++class _CountReadSFTPServer(SFTPServer):
++    """Count the number of reads performed"""
++
++    reads = 0
++
++    def read(self, file_obj, offset, size):
++        """Count a read and return data from the file"""
++
++        _CountReadSFTPServer.reads += 1
++        return super().read(file_obj, offset, size)
++
++
+ class _NotImplSFTPServer(SFTPServer):
+     """Return an error that a request is not implemented"""
+ 
+@@ -2321,6 +2333,21 @@
+             remove('file')
+ 
+     @sftp_test
++    async def test_open_read_max_len(self, sftp):
++        """Test a read larger than the server's max read length"""
++
++        try:
++            data = os.urandom(8*1024*1024)
++            self._create_file('file', data)
++
++            async with sftp.open('file', 'rb', block_size=0) as f:
++                result = await f.read(len(data))
++
++            self.assertEqual(result, data[:sftp.limits.max_read_len])
++        finally:
++            remove('file')
++
++    @sftp_test
+     async def test_open_read_bytes(self, sftp):
+         """Test reading bytes from a file"""
+ 
+@@ -4657,6 +4684,73 @@
+                 await sftp.get('src', 'dst', sparse=False)
+         finally:
+             remove('src dst')
++
++
++class _TestSFTPReadBackpressure(_CheckSFTP):
++    """Unit test for SFTP server flow control on read responses"""
++
++    @classmethod
++    async def start_server(cls):
++        """Start an SFTP server which counts reads"""
++
++        return await cls.create_server(sftp_factory=_CountReadSFTPServer)
++
++    @asynctest
++    async def test_read_backpressure(self):
++        """Test server stops reading when the client stops consuming data"""
++
++        def send(pkttype, *args):
++            """Send an SFTP packet"""
++
++            payload = Byte(pkttype) + b''.join(args)
++            writer.write(UInt32(len(payload)) + payload)
++
++        async def recv():
++            """Receive an SFTP packet"""
++
++            pktlen = int.from_bytes(await reader.readexactly(4), 'big')
++            return SSHPacket(await reader.readexactly(pktlen))
++
++        try:
++            self._create_file('file', os.urandom(1024*1024))
++            _CountReadSFTPServer.reads = 0
++
++            async with self.connect() as conn:
++                writer, reader, _ = await conn.open_session(
++                    subsystem='sftp', encoding=None)
++
++                send(FXP_INIT, UInt32(3))
++                self.assertEqual((await recv()).get_byte(), FXP_VERSION)
++
++                send(FXP_OPEN, UInt32(0), String('file'),
++                     UInt32(FXF_READ), UInt32(0))
++                packet = await recv()
++                self.assertEqual(packet.get_byte(), FXP_HANDLE)
++                packet.get_uint32()
++                handle = packet.get_string()
++
++                reader.channel.pause_reading()
++
++                for i in range(32):
++                    send(FXP_READ, UInt32(i + 1), String(handle),
++                         UInt64(0), UInt32(1024*1024))
++
++                await asyncio.sleep(0.5)
++                self.assertLess(_CountReadSFTPServer.reads, 32)
++
++                reader.channel.resume_reading()
++
++                for _ in range(32):
++                    packet = await recv()
++                    self.assertEqual(packet.get_byte(), FXP_DATA)
++                    packet.get_uint32()
++                    self.assertEqual(len(packet.get_string()), 1024*1024)
++
++                self.assertEqual(_CountReadSFTPServer.reads, 32)
++
++                writer.close()
++        finally:
++            remove('file')
+ 
+ 
+ class _TestSFTPNotImplemented(_CheckSFTP):
