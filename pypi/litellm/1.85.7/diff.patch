@@ -1,0 +1,1757 @@
+--- a/litellm/litellm_core_utils/url_utils.py
++++ b/litellm/litellm_core_utils/url_utils.py
+@@ -19,6 +19,7 @@
+   check but still resolve DNS and still rewrite HTTP to the resolved IP.
+ """
+ 
++import asyncio
+ import socket
+ from ipaddress import ip_address, ip_network
+ from typing import Any, List, Optional, Set, Tuple
+@@ -37,6 +38,8 @@
+     ip_network("168.63.129.16/32"),  # Azure Wire Server
+ ]
+ 
++_NAT64_WELL_KNOWN_PREFIX = ip_network("64:ff9b::/96")  # RFC 6052
++
+ _ALLOWED_SCHEMES = ("http", "https")
+ 
+ 
+@@ -98,9 +101,16 @@
+         ip = ip_address(addr)
+     except ValueError:
+         return True  # fail-closed: unparseable addresses are blocked
+-    if ip.version == 6 and hasattr(ip, "ipv4_mapped") and ip.ipv4_mapped:
+-        ip = ip.ipv4_mapped
+-    if not ip.is_global or ip.is_multicast:
++    if ip.version == 6:
++        ipv4_mapped = getattr(ip, "ipv4_mapped", None)
++        if ipv4_mapped is not None:
++            ip = ipv4_mapped
++        elif ip in _NAT64_WELL_KNOWN_PREFIX:
++            # NAT64 (RFC 6052) embeds an IPv4 address in the low 32 bits;
++            # judge the embedded address so 64:ff9b::a9fe:a9fe is treated
++            # like 169.254.169.254.
++            ip = ip_address(ip.packed[-4:])
++    if not ip.is_global or ip.is_multicast or ip.is_reserved:
+         return True
+     return any(ip in net for net in _CLOUD_METADATA_EXCEPTIONS)
+ 
+@@ -316,6 +326,42 @@
+     )
+ 
+     return rewritten, host_header
++
++
++def _origin_of(url: str) -> Optional[Tuple[str, str, int]]:
++    """Return ``(scheme, host, port)`` for an http(s) URL, or ``None``.
++
++    Default ports are made explicit and the host is lowercased with any
++    trailing dot removed, so equivalent spellings of one origin compare equal.
++    URLs carrying userinfo are not given an origin.
++    """
++    try:
++        parsed = urlparse(url)
++        port = parsed.port
++    except ValueError:
++        return None
++    if parsed.scheme not in _ALLOWED_SCHEMES or not parsed.hostname:
++        return None
++    if parsed.username is not None or parsed.password is not None:
++        return None
++    return (
++        parsed.scheme,
++        _normalize_host(parsed.hostname),
++        port if port is not None else _default_port_for_scheme(parsed.scheme),
++    )
++
++
++async def async_validate_outbound_url(url: str) -> None:
++    """Validate a server-side outbound URL without blocking the event loop.
++
++    Runs :func:`validate_url` (DNS resolution + blocked-network check) in the
++    default executor. Raises :class:`SSRFError` when the URL is not allowed.
++    Honours ``litellm.user_url_validation`` and ``user_url_allowed_hosts`` the
++    same way ``safe_get`` does.
++    """
++    if not getattr(litellm, "user_url_validation", True):
++        return
++    await asyncio.get_running_loop().run_in_executor(None, validate_url, url)
+ 
+ 
+ def assert_same_origin(candidate_url: str, expected_url: str) -> None:
+--- a/litellm/llms/custom_httpx/http_handler.py
++++ b/litellm/llms/custom_httpx/http_handler.py
+@@ -616,8 +616,12 @@
+         logging_obj: Optional[LiteLLMLoggingObject] = None,
+         files: Optional[RequestFiles] = None,
+         content: Any = None,
++        follow_redirects: Optional[bool] = None,
+     ):
+         start_time = time.time()
++        _follow_redirects = (
++            follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
++        )
+         try:
+             if timeout is None:
+                 timeout = self.timeout
+@@ -638,7 +642,9 @@
+                 files=files,
+                 content=request_content,
+             )
+-            response = await self.client.send(req, stream=stream)
++            response = await self.client.send(
++                req, stream=stream, follow_redirects=_follow_redirects
++            )
+             response.raise_for_status()
+             return response
+         except (httpx.RemoteProtocolError, httpx.ConnectError):
+@@ -655,6 +661,7 @@
+                     params=params,
+                     headers=headers,
+                     stream=stream,
++                    follow_redirects=follow_redirects,
+                 )
+             finally:
+                 await new_client.aclose()
+@@ -858,19 +865,25 @@
+         headers: Optional[dict] = None,
+         stream: bool = False,
+         content: Any = None,
++        follow_redirects: Optional[bool] = None,
+     ):
+         """
+         Making POST request for a single connection client.
+ 
+         Used for retrying connection client errors.
+         """
++        _follow_redirects = (
++            follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
++        )
+         # Prepare data/content parameters to prevent httpx DeprecationWarning (memory leak fix)
+         request_data, request_content = _prepare_request_data_and_content(data, content)
+ 
+         req = client.build_request(
+             "POST", url, data=request_data, json=json, params=params, headers=headers, content=request_content  # type: ignore
+         )
+-        response = await client.send(req, stream=stream)
++        response = await client.send(
++            req, stream=stream, follow_redirects=_follow_redirects
++        )
+         response.raise_for_status()
+         return response
+ 
+--- a/litellm/proxy/_experimental/mcp_server/auth/token_exchange.py
++++ b/litellm/proxy/_experimental/mcp_server/auth/token_exchange.py
+@@ -135,9 +135,18 @@
+             server.audience,
+         )
+ 
++        if not server.token_exchange_endpoint:
++            # Falling back to ``token_url``, which may have come from the MCP
++            # server's discovery metadata rather than from admin config.
++            from litellm.proxy._experimental.mcp_server.oauth_utils import (
++                validate_mcp_oauth_endpoint,
++            )
++
++            await validate_mcp_oauth_endpoint(endpoint, server, "token")
++
+         client = get_async_httpx_client(llm_provider=httpxSpecialProvider.MCP)
+         try:
+-            response = await client.post(endpoint, data=data)
++            response = await client.post(endpoint, data=data, follow_redirects=False)
+             response.raise_for_status()
+         except httpx.HTTPStatusError as exc:
+             verbose_logger.debug(
+--- a/litellm/proxy/_experimental/mcp_server/db.py
++++ b/litellm/proxy/_experimental/mcp_server/db.py
+@@ -806,6 +806,11 @@
+         token_data["client_secret"] = client_secret
+ 
+     try:
++        from litellm.proxy._experimental.mcp_server.oauth_utils import (
++            validate_mcp_oauth_endpoint,
++        )
++
++        await validate_mcp_oauth_endpoint(token_url, server, "token")
+         async_client = get_async_httpx_client(
+             llm_provider=httpxSpecialProvider.Oauth2Check
+         )
+@@ -813,6 +818,7 @@
+             token_url,
+             headers={"Accept": "application/json"},
+             data=token_data,
++            follow_redirects=False,
+         )
+         response.raise_for_status()
+         body: Dict[str, Any] = response.json()
+--- a/litellm/proxy/_experimental/mcp_server/discoverable_endpoints.py
++++ b/litellm/proxy/_experimental/mcp_server/discoverable_endpoints.py
+@@ -6,6 +6,7 @@
+ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+ 
+ from litellm._logging import verbose_logger
++from litellm.litellm_core_utils.url_utils import SSRFError
+ from litellm.llms.custom_httpx.http_handler import (
+     get_async_httpx_client,
+     httpxSpecialProvider,
+@@ -13,6 +14,7 @@
+ from litellm.proxy._experimental.mcp_server.oauth_utils import (
+     TOKEN_NO_CACHE_HEADERS,
+     get_request_base_url,
++    validate_mcp_oauth_endpoint,
+     validate_trusted_redirect_uri,
+ )
+ from litellm.proxy.auth.ip_address_utils import IPAddressUtils
+@@ -392,11 +394,24 @@
+         if code_verifier:
+             token_data["code_verifier"] = code_verifier
+ 
++    try:
++        await validate_mcp_oauth_endpoint(mcp_server.token_url, mcp_server, "token")
++    except SSRFError as exc:
++        verbose_logger.warning(
++            "Blocked OAuth token endpoint URL for server %s: %s",
++            mcp_server.server_id,
++            exc,
++        )
++        raise HTTPException(
++            status_code=400, detail="Blocked OAuth token endpoint URL"
++        ) from exc
++
+     async_client = get_async_httpx_client(llm_provider=httpxSpecialProvider.Oauth2Check)
+     response = await async_client.post(
+         mcp_server.token_url,
+         headers={"Accept": "application/json"},
+         data=token_data,
++        follow_redirects=False,
+     )
+ 
+     response.raise_for_status()
+@@ -495,6 +510,20 @@
+         "Accept": "application/json",
+     }
+ 
++    try:
++        await validate_mcp_oauth_endpoint(
++            mcp_server.registration_url, mcp_server, "registration"
++        )
++    except SSRFError as exc:
++        verbose_logger.warning(
++            "Blocked OAuth registration endpoint URL for server %s: %s",
++            mcp_server.server_id,
++            exc,
++        )
++        raise HTTPException(
++            status_code=400, detail="Blocked OAuth registration endpoint URL"
++        ) from exc
++
+     async_client = get_async_httpx_client(
+         llm_provider=httpxSpecialProvider.Oauth2Register
+     )
+@@ -502,6 +531,7 @@
+         mcp_server.registration_url,
+         headers=headers,
+         json=register_data,
++        follow_redirects=False,
+     )
+     response.raise_for_status()
+ 
+--- a/litellm/proxy/_experimental/mcp_server/mcp_server_manager.py
++++ b/litellm/proxy/_experimental/mcp_server/mcp_server_manager.py
+@@ -41,7 +41,7 @@
+     MCP_TOOL_LISTING_TIMEOUT,
+ )
+ from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
+-from litellm.litellm_core_utils.url_utils import SSRFError, async_safe_get
++from litellm.litellm_core_utils.url_utils import SSRFError, _origin_of, async_safe_get
+ from litellm.experimental_mcp_client.client import MCPClient, MCPSigV4Auth
+ from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+ from litellm.proxy._experimental.mcp_server.auth.user_api_key_auth_mcp import (
+@@ -385,6 +385,10 @@
+                 authorization_url=resolved_authorization_url,
+                 token_url=resolved_token_url,
+                 registration_url=resolved_registration_url,
++                configured_token_url=server_config.get("token_url") or None,
++                configured_registration_url=server_config.get("registration_url")
++                or None,
++                registered_oauth_origin=_origin_of(server_url) if server_url else None,
+                 # TODO: utility fn the default values
+                 transport=server_config.get("transport", MCPTransport.http),
+                 auth_type=auth_type,
+@@ -789,6 +793,11 @@
+             or getattr(mcp_oauth_metadata, "token_url", None),
+             registration_url=mcp_server.registration_url
+             or getattr(mcp_oauth_metadata, "registration_url", None),
++            configured_token_url=mcp_server.token_url or None,
++            configured_registration_url=mcp_server.registration_url or None,
++            registered_oauth_origin=(
++                _origin_of(mcp_server.url) if mcp_server.url else None
++            ),
+             command=getattr(mcp_server, "command", None),
+             args=getattr(mcp_server, "args", None) or [],
+             env=env_dict,
+--- a/litellm/proxy/_experimental/mcp_server/oauth2_token_cache.py
++++ b/litellm/proxy/_experimental/mcp_server/oauth2_token_cache.py
+@@ -27,6 +27,9 @@
+     encrypt_value_helper,
+ )
+ from litellm.proxy._experimental.mcp_server.auth import token_exchange
++from litellm.proxy._experimental.mcp_server.oauth_utils import (
++    validate_mcp_oauth_endpoint,
++)
+ from litellm.types.llms.custom_http import httpxSpecialProvider
+ 
+ if TYPE_CHECKING:
+@@ -116,8 +119,12 @@
+             server.server_id,
+         )
+ 
++        await validate_mcp_oauth_endpoint(server.token_url, server, "token")
++
+         try:
+-            response = await client.post(server.token_url, data=data)
++            response = await client.post(
++                server.token_url, data=data, follow_redirects=False
++            )
+             response.raise_for_status()
+         except httpx.HTTPStatusError as exc:
+             raise ValueError(
+--- a/litellm/proxy/_experimental/mcp_server/oauth_utils.py
++++ b/litellm/proxy/_experimental/mcp_server/oauth_utils.py
+@@ -2,12 +2,59 @@
+ (BYOK + discoverable / pass-through OAuth proxy)."""
+ 
+ from ipaddress import ip_address
++from typing import TYPE_CHECKING, Any, Literal, Optional, Tuple
+ from urllib.parse import urlparse, urlunparse
+ 
+ from fastapi import HTTPException, Request
+ 
+ from litellm._logging import verbose_logger
++from litellm.litellm_core_utils.url_utils import _origin_of, async_validate_outbound_url
+ from litellm.proxy.auth.ip_address_utils import IPAddressUtils
++
++if TYPE_CHECKING:
++    from litellm.types.mcp_server.mcp_server_manager import MCPServer
++
++
++async def validate_discovered_oauth_endpoint(
++    url: str, approved_origin: Optional[Tuple[str, str, int]]
++) -> None:
++    """Raise ``SSRFError`` unless ``url`` is safe for the proxy to POST to.
++
++    An endpoint on the registered MCP server's own origin is trusted (the
++    admin already chose to talk to that origin); anything else must resolve
++    to a public address.
++    """
++    origin = _origin_of(url)
++    if origin is None or origin != approved_origin:
++        await async_validate_outbound_url(url)
++
++
++async def validate_mcp_oauth_endpoint(
++    url: str,
++    server: "Optional[MCPServer] | Any",
++    kind: Literal["registration", "token"],
++) -> None:
++    """Validate a token / registration endpoint before the proxy POSTs to it.
++
++    URLs an admin configured explicitly (``configured_token_url`` /
++    ``configured_registration_url``) are trusted as-is. URLs that came from
++    the MCP server's discovery metadata are untrusted input and are checked
++    against the SSRF block list.
++    """
++    if server is not None and _origin_of(url) is not None:
++        configured = getattr(
++            server,
++            "configured_registration_url"
++            if kind == "registration"
++            else "configured_token_url",
++            None,
++        )
++        if configured and url == configured:
++            return
++    await validate_discovered_oauth_endpoint(
++        url, getattr(server, "registered_oauth_origin", None)
++    )
++
+ 
+ # RFC 6749 §5.1 / OAuth 2.1 draft-15 §4.1.3: token-endpoint responses
+ # must not be cached — both success and error bodies may reveal secrets.
+--- a/litellm/proxy/_experimental/mcp_server/rest_endpoints.py
++++ b/litellm/proxy/_experimental/mcp_server/rest_endpoints.py
+@@ -935,6 +935,8 @@
+                 scopes=scopes,
+                 authorization_url=request.authorization_url,
+                 registration_url=request.registration_url,
++                configured_token_url=request.token_url,
++                configured_registration_url=request.registration_url,
+                 oauth2_flow=_oauth2_flow,
+                 instructions=request.instructions,
+             )
+--- a/litellm/types/mcp_server/mcp_server_manager.py
++++ b/litellm/types/mcp_server/mcp_server_manager.py
+@@ -1,7 +1,7 @@
+ from datetime import datetime
+-from typing import Any, Dict, List, Literal, Optional
++from typing import Any, Dict, List, Literal, Optional, Tuple
+ 
+-from pydantic import BaseModel, ConfigDict
++from pydantic import BaseModel, ConfigDict, Field
+ 
+ from litellm.proxy._types import MCPAuthType, MCPTransportType
+ from litellm.types.mcp import MCPAuth
+@@ -49,6 +49,16 @@
+     authorization_url: Optional[str] = None
+     token_url: Optional[str] = None
+     registration_url: Optional[str] = None
++    # Endpoint URLs set explicitly by an admin (config file / DB), as opposed to
++    # ones filled in from the MCP server's own discovery document. Only these
++    # skip the SSRF check when the proxy POSTs to the endpoint.
++    configured_token_url: Optional[str] = Field(default=None, exclude=True)
++    configured_registration_url: Optional[str] = Field(default=None, exclude=True)
++    # (scheme, host, port) of the registered MCP server URL. A discovered
++    # endpoint on this same origin is not treated as an SSRF target.
++    registered_oauth_origin: Optional[Tuple[str, str, int]] = Field(
++        default=None, exclude=True
++    )
+     # AWS SigV4 fields
+     aws_access_key_id: Optional[str] = None
+     aws_secret_access_key: Optional[str] = None
+
+--- a/litellm/proxy/common_utils/http_parsing_utils.py
++++ b/litellm/proxy/common_utils/http_parsing_utils.py
+@@ -5,6 +5,8 @@
+ import orjson
+ from fastapi import Request, UploadFile, status
+ 
++from python_multipart.multipart import parse_options_header
++
+ from litellm._logging import verbose_proxy_logger
+ from litellm.proxy._types import ProxyException
+ from litellm.proxy.common_utils.callback_utils import (
+@@ -12,7 +14,75 @@
+ )
+ from litellm.types.router import Deployment
+ 
++# The media types Starlette's ``Request.form()`` parses. Starlette compares the
++# media type case-sensitively, so a differently-cased label (e.g.
++# ``Multipart/form-data``) is NOT parsed as a form by route handlers, which then
++# read the very same bytes as JSON.
++_STARLETTE_FORM_MEDIA_TYPES = frozenset(
++    {b"multipart/form-data", b"application/x-www-form-urlencoded"}
++)
++_FORM_MEDIA_TYPES = frozenset(
++    media_type.decode() for media_type in _STARLETTE_FORM_MEDIA_TYPES
++)
+ 
++
++def _is_starlette_form_content_type(content_type: str) -> bool:
++    """
++    True iff ``request.form()`` would parse a body sent with this Content-Type.
++
++    Uses the same check as Starlette so authentication reads the body the same
++    way the route handlers do.
++    """
++    try:
++        return parse_options_header(content_type)[0] in _STARLETTE_FORM_MEDIA_TYPES
++    except Exception:
++        return False
++
++
++def _is_unparsed_form_label(content_type: str) -> bool:
++    """
++    True iff the Content-Type claims a form media type (case-insensitively) that
++    Starlette will not parse as a form. Handlers read such bodies as JSON.
++    """
++    media_type = content_type.split(";", 1)[0].strip().lower()
++    return media_type in _FORM_MEDIA_TYPES and not _is_starlette_form_content_type(
++        content_type
++    )
++
++
++def _parse_non_utf8_json_body(body: bytes, error: Exception) -> dict:
++    """
++    Read a body that is not valid UTF-8 the way the route handlers do
++    (``json.loads`` on the raw bytes, which keeps lone surrogates) instead of
++    "repairing" it, so authorization checks see the same fields the handler will.
++    """
++    try:
++        parsed = json.loads(body)
++    except (ValueError, RecursionError):
++        return {}
++    if not isinstance(parsed, dict):
++        return {}
++    try:
++        json.dumps(parsed, ensure_ascii=False).encode("utf-8")
++    except UnicodeEncodeError:
++        verbose_proxy_logger.error(f"Invalid JSON payload received: {str(error)}")
++        raise ProxyException(
++            message=f"Invalid JSON payload: {str(error)}",
++            type="invalid_request_error",
++            param="request_body",
++            code=status.HTTP_400_BAD_REQUEST,
++        )
++    return parsed
++
++
++def _is_utf8(body: bytes) -> bool:
++    try:
++        body.decode("utf-8")
++    except UnicodeDecodeError:
++        return False
++    return True
++
++
+ async def _read_request_body(request: Optional[Request]) -> Dict:
+     """
+     Safely read the request body and parse it as JSON.
+@@ -35,9 +105,13 @@
+             return _cached_request_body
+ 
+         _request_headers: dict = _safe_get_request_headers(request=request)
+-        content_type = _request_headers.get("content-type", "")
++        content_type = str(_request_headers.get("content-type", ""))
+ 
+-        if "form" in content_type:
++        # Only treat the body as a form when Starlette would (exact media type).
++        # Anything else is read as JSON, exactly like the route handlers do.
++        unparsed_form_label = _is_unparsed_form_label(content_type)
++
++        if _is_starlette_form_content_type(content_type):
+             parsed_body = dict(await request.form())
+             if "metadata" in parsed_body and isinstance(parsed_body["metadata"], str):
+                 parsed_body["metadata"] = json.loads(parsed_body["metadata"])
+@@ -52,6 +126,21 @@
+                 try:
+                     parsed_body = orjson.loads(body)
+                 except orjson.JSONDecodeError as e:
++                    if unparsed_form_label:
++                        # A form label Starlette does not parse as a form: handlers
++                        # read these bytes as JSON, anything else carries no params.
++                        parsed_body = _parse_non_utf8_json_body(body, e)
++                        _safe_set_request_parsed_body(
++                            request=request, parsed_body=parsed_body
++                        )
++                        return parsed_body
++                    if not _is_utf8(body):
++                        parsed_body = _parse_non_utf8_json_body(body, e)
++                        _safe_set_request_parsed_body(
++                            request=request, parsed_body=parsed_body
++                        )
++                        return parsed_body
++
+                     # First try the standard json module which is more forgiving
+                     # First decode bytes to string if needed
+                     body_str = body.decode("utf-8") if isinstance(body, bytes) else body
+--- a/litellm/proxy/pass_through_endpoints/pass_through_endpoints.py
++++ b/litellm/proxy/pass_through_endpoints/pass_through_endpoints.py
+@@ -1,4 +1,3 @@
+-import ast
+ import asyncio
+ import copy
+ import json
+@@ -160,12 +159,11 @@
+ 
+     data = {}
+     try:
+-        body = await request.body()
+-        body_str = body.decode()
+-        try:
+-            data = ast.literal_eval(body_str)
+-        except Exception:
+-            data = json.loads(body_str)
++        # Reuse the body parsed at sign-in so authorization and the handler agree
++        parsed_body = await _read_request_body(request=request)
++        if not isinstance(parsed_body, dict):
++            raise ValueError("Request body must be a JSON object")
++        data = dict(parsed_body)
+ 
+         data["adapter_id"] = adapter_id
+ 
+--- a/litellm/proxy/rerank_endpoints/endpoints.py
++++ b/litellm/proxy/rerank_endpoints/endpoints.py
+@@ -1,6 +1,5 @@
+ #### Rerank Endpoints #####
+ 
+-import orjson
+ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+ from fastapi.responses import ORJSONResponse
+ 
+@@ -8,6 +7,7 @@
+ from litellm.proxy._types import *
+ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+ from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
++from litellm.proxy.common_utils.http_parsing_utils import _read_request_body
+ 
+ router = APIRouter()
+ import asyncio
+@@ -49,8 +49,11 @@
+ 
+     data = {}
+     try:
+-        body = await request.body()
+-        data = orjson.loads(body)
++        # Reuse the body parsed at sign-in so authorization and the handler agree
++        parsed_body = await _read_request_body(request=request)
++        if not isinstance(parsed_body, dict):
++            raise ValueError("Request body must be a JSON object")
++        data = dict(parsed_body)
+ 
+         # Include original request and headers in the data
+         data = await add_litellm_data_to_request(
+
+--- a/litellm/constants.py
++++ b/litellm/constants.py
+@@ -1313,6 +1313,11 @@
+ 
+ # Standard headers that are always checked for customer/end-user ID (no configuration required)
+ # These headers work out-of-the-box for tools like Claude Code that support custom headers
++# Stamped on exceptions raised before the caller's credential authenticated, so
++# the proxy never writes a spend-log row for them (unauthenticated callers must
++# not be able to create DB rows from request fields).
++AUTHENTICATION_FAILURE_MARKER = "_litellm_authentication_failure"
++
+ STANDARD_CUSTOMER_ID_HEADERS = [
+     "x-litellm-customer-id",
+     "x-litellm-end-user-id",
+--- a/litellm/proxy/auth/auth_utils.py
++++ b/litellm/proxy/auth/auth_utils.py
+@@ -1,19 +1,58 @@
+ import os
+ import re
+ import sys
++from contextlib import contextmanager
+ from functools import lru_cache
+-from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple, Union
++from typing import (
++    Any,
++    Dict,
++    FrozenSet,
++    Generator,
++    List,
++    Mapping,
++    Optional,
++    Tuple,
++    Union,
++)
+ 
+ from fastapi import HTTPException, Request, status
+ 
+ import litellm
+ from litellm import Router, provider_list
+ from litellm._logging import verbose_proxy_logger
+-from litellm.constants import STANDARD_CUSTOMER_ID_HEADERS
++from litellm.constants import (
++    AUTHENTICATION_FAILURE_MARKER,
++    STANDARD_CUSTOMER_ID_HEADERS,
++)
+ from litellm.litellm_core_utils.url_utils import SSRFError, validate_url
+ from litellm.proxy._types import *
+ from litellm.types.router import CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS
+ from litellm.types.utils import CustomPricingLiteLLMParams
++
++
++def mark_authentication_failure(exception: BaseException) -> None:
++    """
++    Stamp a refusal made before the caller's credential authenticated, so it
++    leaves no spend log row.
++    """
++    setattr(exception, AUTHENTICATION_FAILURE_MARKER, True)
++
++
++def is_authentication_failure(exception: Optional[BaseException]) -> bool:
++    return getattr(exception, AUTHENTICATION_FAILURE_MARKER, False) is True
++
++
++@contextmanager
++def refusals_fail_authentication() -> Generator[None, None, None]:
++    """
++    Marks whatever the block raises, for code that runs before the caller's
++    credential authenticates.
++    """
++    try:
++        yield
++    except Exception as e:
++        mark_authentication_failure(e)
++        raise
+ 
+ 
+ def _get_request_ip_address(
+--- a/litellm/proxy/auth/handle_jwt.py
++++ b/litellm/proxy/auth/handle_jwt.py
+@@ -46,6 +46,7 @@
+     UserAPIKeyAuth,
+ )
+ from litellm.proxy.auth.auth_checks import can_team_access_model
++from litellm.proxy.auth.auth_utils import refusals_fail_authentication
+ from litellm.proxy.auth.route_checks import RouteChecks
+ from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+ from litellm.proxy.utils import PrismaClient, ProxyLogging
+@@ -1596,26 +1597,31 @@
+         """Main authentication and authorization builder"""
+         # Check if OIDC UserInfo endpoint is enabled, but fall back to standard
+         # JWT auth if the token itself is a well-formed JWT (3-part structure).
+-        if (
+-            jwt_handler.litellm_jwtauth.oidc_userinfo_enabled
+-            and not jwt_handler.is_jwt(token=api_key)
+-        ):
+-            verbose_proxy_logger.debug(
+-                "OIDC UserInfo is enabled. Fetching user info from UserInfo endpoint."
+-            )
+-            # Use the access token to fetch user info from OIDC UserInfo endpoint
+-            jwt_valid_token: dict = await jwt_handler.get_oidc_userinfo(token=api_key)
+-        else:
+-            # Default behavior: decode and validate the JWT token
+-            jwt_valid_token = await jwt_handler.auth_jwt(token=api_key)
+-
+-        # Check custom validate
+-        if jwt_handler.litellm_jwtauth.custom_validate:
+-            if not jwt_handler.litellm_jwtauth.custom_validate(jwt_valid_token):
+-                raise HTTPException(
+-                    status_code=403,
+-                    detail="Invalid JWT token",
++        # A refusal here means the JWT itself did not authenticate, so it must
++        # not leave a spend log row.
++        with refusals_fail_authentication():
++            if (
++                jwt_handler.litellm_jwtauth.oidc_userinfo_enabled
++                and not jwt_handler.is_jwt(token=api_key)
++            ):
++                verbose_proxy_logger.debug(
++                    "OIDC UserInfo is enabled. Fetching user info from UserInfo endpoint."
+                 )
++                # Use the access token to fetch user info from OIDC UserInfo endpoint
++                jwt_valid_token: dict = await jwt_handler.get_oidc_userinfo(
++                    token=api_key
++                )
++            else:
++                # Default behavior: decode and validate the JWT token
++                jwt_valid_token = await jwt_handler.auth_jwt(token=api_key)
++
++            # Check custom validate
++            if jwt_handler.litellm_jwtauth.custom_validate:
++                if not jwt_handler.litellm_jwtauth.custom_validate(jwt_valid_token):
++                    raise HTTPException(
++                        status_code=403,
++                        detail="Invalid JWT token",
++                    )
+ 
+         # Check RBAC
+         rbac_role = jwt_handler.get_rbac_role(token=jwt_valid_token)
+--- a/litellm/proxy/auth/user_api_key_auth.py
++++ b/litellm/proxy/auth/user_api_key_auth.py
+@@ -51,6 +51,7 @@
+     get_end_user_id_from_request_body,
+     get_model_from_request,
+     get_request_route,
++    mark_authentication_failure,
+     normalize_request_route,
+     pre_db_read_auth_checks,
+     route_in_additonal_public_routes,
+@@ -687,6 +688,11 @@
+     route: str = get_request_route(request=request)
+     valid_token: Optional[UserAPIKeyAuth] = None
+     custom_auth_api_key: bool = False
++    # Set once the caller's credential has authenticated through a path that does
++    # not resolve ``valid_token`` (custom auth, JWT). Until either this is set or
++    # ``valid_token`` is resolved, any refusal is an authentication failure and
++    # must not leave a spend-log row.
++    credential_authenticated: bool = False
+ 
+     try:
+         with tracer.trace("litellm.proxy.auth.pre_db_read_auth_checks"):
+@@ -734,6 +740,7 @@
+                 )
+             if response is not None and isinstance(response, UserAPIKeyAuth):
+                 validated = UserAPIKeyAuth.model_validate(response)
++                credential_authenticated = True
+                 if getattr(litellm, "enable_post_custom_auth_checks", False):
+                     validated = await _run_post_custom_auth_checks(
+                         valid_token=validated,
+@@ -749,6 +756,7 @@
+         elif user_custom_auth is not None:
+             response = await user_custom_auth(request=request, api_key=api_key)  # type: ignore
+             validated = UserAPIKeyAuth.model_validate(response)
++            credential_authenticated = True
+             if getattr(litellm, "enable_post_custom_auth_checks", False):
+                 validated = await _run_post_custom_auth_checks(
+                     valid_token=validated,
+@@ -854,6 +862,9 @@
+                         # Fall through to virtual key checks
+ 
+                 if do_standard_jwt_auth:
++                    # JWT validation inside auth_builder marks its own refusals;
++                    # later refusals are for an authenticated identity.
++                    credential_authenticated = True
+                     with tracer.trace("litellm.proxy.auth.jwt_auth_builder"):
+                         result = await JWTAuthManager.auth_builder(
+                             request_data=request_data,
+@@ -1146,12 +1157,14 @@
+                         user_api_key_cache=user_api_key_cache,
+                         proxy_logging_obj=proxy_logging_obj,
+                     )
+-                    raise ProxyException(
++                    admin_key_expired = ProxyException(
+                         message=f"Authentication Error - Expired Key. Key Expiry time {expiry_time} and current time {current_time}",
+                         type=ProxyErrorTypes.expired_key,
+                         code=status.HTTP_401_UNAUTHORIZED,
+                         param=abbreviate_api_key(api_key=api_key),
+                     )
++                    mark_authentication_failure(admin_key_expired)
++                    raise admin_key_expired
+             valid_token = update_valid_token_with_end_user_params(
+                 valid_token=valid_token, end_user_params=end_user_params
+             )
+@@ -1246,21 +1259,25 @@
+         ## IF it's not a master key
+         ## Route should not be in master_key_only_routes
+         if route in LiteLLMRoutes.master_key_only_routes.value:  # type: ignore
+-            raise Exception(
++            master_key_only = Exception(
+                 f"Tried to access route={route}, which is only for MASTER KEY"
+             )
++            mark_authentication_failure(master_key_only)
++            raise master_key_only
+ 
+         ## Check DB
+ 
+         if (
+             prisma_client is None
+         ):  # if both master key + user key submitted, and user key != master key, and no db connected, raise an error
+-            raise ProxyException(
++            no_db = ProxyException(
+                 message="No connected db.",
+                 type=ProxyErrorTypes.no_db_connection,
+                 code=400,
+                 param=None,
+             )
++            mark_authentication_failure(no_db)
++            raise no_db
+ 
+         if valid_token is None:
+             if isinstance(
+@@ -1336,9 +1353,38 @@
+ 
+             ## base case ## key is disabled
+             if valid_token.blocked is True:
+-                raise Exception(
++                blocked_key = Exception(
+                     "Key is blocked. Update via `/key/unblock` if you're an admin."
+                 )
++                mark_authentication_failure(blocked_key)
++                raise blocked_key
++            # Check 3. If token is expired. An expired key is not an authenticated
++            # credential: refuse it before any model-access / budget check can
++            # log a failure row.
++            if valid_token.expires is not None:
++                current_time = datetime.now(timezone.utc)
++                if isinstance(valid_token.expires, datetime):
++                    expiry_time = valid_token.expires
++                else:
++                    expiry_time = datetime.fromisoformat(valid_token.expires)
++                if (
++                    expiry_time.tzinfo is None
++                    or expiry_time.tzinfo.utcoffset(expiry_time) is None
++                ):
++                    expiry_time = expiry_time.replace(tzinfo=timezone.utc)
++                verbose_proxy_logger.debug(
++                    f"Checking if token expired, expiry time {expiry_time} and current time {current_time}"
++                )
++                if expiry_time < current_time:
++                    # Token exists but is expired.
++                    expired_key = ProxyException(
++                        message=f"Authentication Error - Expired Key. Key Expiry time {expiry_time} and current time {current_time}",
++                        type=ProxyErrorTypes.expired_key,
++                        code=status.HTTP_401_UNAUTHORIZED,
++                        param=abbreviate_api_key(api_key=api_key),
++                    )
++                    mark_authentication_failure(expired_key)
++                    raise expired_key
+             await _enforce_key_and_fallback_model_access(
+                 valid_token=valid_token,
+                 request_data=request_data,
+@@ -1373,9 +1419,11 @@
+                     and isinstance(user_obj.metadata, dict)
+                     and user_obj.metadata.get("scim_active") is False
+                 ):
+-                    raise Exception(
++                    scim_deactivated = Exception(
+                         f"User={valid_token.user_id} has been deactivated via SCIM. Keys owned by this user cannot be used."
+                     )
++                    mark_authentication_failure(scim_deactivated)
++                    raise scim_deactivated
+ 
+             # Check 2a. Check if model has zero cost - if so, skip all budget checks
+             model = _get_model_from_request_context(
+@@ -1455,30 +1503,6 @@
+                                     max_budget=team_member_budget,
+                                 )
+ 
+-            # Check 3. If token is expired
+-            if valid_token.expires is not None:
+-                current_time = datetime.now(timezone.utc)
+-                if isinstance(valid_token.expires, datetime):
+-                    expiry_time = valid_token.expires
+-                else:
+-                    expiry_time = datetime.fromisoformat(valid_token.expires)
+-                if (
+-                    expiry_time.tzinfo is None
+-                    or expiry_time.tzinfo.utcoffset(expiry_time) is None
+-                ):
+-                    expiry_time = expiry_time.replace(tzinfo=timezone.utc)
+-                verbose_proxy_logger.debug(
+-                    f"Checking if token expired, expiry time {expiry_time} and current time {current_time}"
+-                )
+-                if expiry_time < current_time:
+-                    # Token exists but is expired.
+-                    raise ProxyException(
+-                        message=f"Authentication Error - Expired Key. Key Expiry time {expiry_time} and current time {current_time}",
+-                        type=ProxyErrorTypes.expired_key,
+-                        code=status.HTTP_401_UNAUTHORIZED,
+-                        param=abbreviate_api_key(api_key=api_key),
+-                    )
+-
+             if not skip_budget_checks:
+                 with tracer.trace("litellm.proxy.auth.budget_checks"):
+                     # Check 4. Max Budget Alert Check (runs before budget enforcement
+@@ -1677,6 +1701,10 @@
+                 start_time=start_time,
+             )
+     except Exception as e:
++        if valid_token is None and not credential_authenticated:
++            # No credential authenticated yet: whatever was refused is an
++            # authentication failure, which must leave no spend-log row.
++            mark_authentication_failure(e)
+         return await UserAPIKeyAuthExceptionHandler._handle_authentication_error(
+             e=e,
+             request=request,
+@@ -2470,7 +2498,7 @@
+         ):
+             expiry_time = expiry_time.replace(tzinfo=timezone.utc)
+         if expiry_time < current_time:
+-            raise ProxyException(
++            expired = ProxyException(
+                 message=f"Authentication Error - Expired Key. Key Expiry time {expiry_time} and current time {current_time}",
+                 type=ProxyErrorTypes.expired_key,
+                 code=status.HTTP_401_UNAUTHORIZED,
+@@ -2480,6 +2508,8 @@
+                     else ""
+                 ),
+             )
++            mark_authentication_failure(expired)
++            raise expired
+ 
+     if general_settings.get("custom_auth_run_common_checks", False):
+         await _enforce_key_and_fallback_model_access(
+--- a/litellm/proxy/hooks/proxy_track_cost_callback.py
++++ b/litellm/proxy/hooks/proxy_track_cost_callback.py
+@@ -17,6 +17,7 @@
+     get_team_object,
+     log_db_metrics,
+ )
++from litellm.proxy.auth.auth_utils import is_authentication_failure
+ from litellm.proxy.auth.route_checks import RouteChecks
+ from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+ from litellm.proxy.spend_tracking.spend_log_error_logger import (
+@@ -67,7 +68,11 @@
+                 )
+ 
+         request_route = user_api_key_dict.request_route
+-        if _ProxyDBLogger._should_track_errors_in_db() is False:
++        if is_authentication_failure(original_exception):
++            # The caller never authenticated: writing a spend-log row here would
++            # let an unauthenticated request persist request-derived fields.
++            return
++        elif _ProxyDBLogger._should_track_errors_in_db() is False:
+             return
+         elif request_route is not None and not (
+             RouteChecks.is_llm_api_route(route=request_route)
+
+--- a/litellm/proxy/utils.py
++++ b/litellm/proxy/utils.py
+@@ -1826,6 +1826,14 @@
+                 original_exception=original_exception,
+             )
+ 
++        # ``request_data`` is built from the client's request body, so any
++        # cost/usage keys already in it are caller-controlled. Failure rows
++        # may only be billed for what the proxy itself recovered below, never
++        # for values supplied in the body (including on unauthenticated
++        # requests that fail before a logging object exists).
++        request_data.pop("combined_usage_object", None)
++        request_data.pop("response_cost", None)
++
+         _logging_obj = request_data.get("litellm_logging_obj")
+         if _logging_obj is not None:
+             _model_call_details = getattr(_logging_obj, "model_call_details", {})
+
+--- /dev/null
++++ b/litellm/proxy/db/column_types.py
+@@ -0,0 +1,105 @@
++import os
++import re
++from collections.abc import Iterable, Mapping, Sequence
++from collections.abc import Set as AbstractSet
++from datetime import datetime, timezone
++from pathlib import Path
++from types import MappingProxyType
++from typing import Final
++
++_SPEND_LOGS_BLOCK: Final = re.compile(r"model\s+LiteLLM_SpendLogs\s*\{(.*?)\n\s*\}", re.DOTALL)
++_SCALAR_FIELD: Final = re.compile(r"^\s*(\w+)\s+(String|Int|Float|DateTime|Boolean)(\?)?(?=\s|$)", re.MULTILINE)
++_MODULE_SCHEMA_PATH: Final = Path(__file__).resolve().parent.parent / "schema.prisma"
++_APP_SCHEMA_PATH: Final = Path("/app/schema.prisma")
++_EPOCH_UTC: Final = datetime(1970, 1, 1, tzinfo=timezone.utc)
++_EMPTY_BY_TYPE: Final[Mapping[str, object]] = MappingProxyType(
++    {
++        "String": "",
++        "Int": 0,
++        "Float": 0,
++        "Boolean": False,
++        "DateTime": _EPOCH_UTC,
++    }
++)
++_STRING_OR_BYTES: Final = (str, bytes, bytearray)
++_CONTAINER_TYPES: Final = (Mapping, Sequence, AbstractSet)
++FALLBACK_SPEND_LOG_COLUMNS: Final[Mapping[str, tuple[str, bool]]] = MappingProxyType(
++    {
++        "request_id": ("String", False),
++        "call_type": ("String", False),
++        "api_key": ("String", False),
++        "spend": ("Float", False),
++        "total_tokens": ("Int", False),
++        "prompt_tokens": ("Int", False),
++        "completion_tokens": ("Int", False),
++        "startTime": ("DateTime", False),
++        "endTime": ("DateTime", False),
++        "request_duration_ms": ("Int", True),
++        "completionStartTime": ("DateTime", True),
++        "model": ("String", False),
++        "model_id": ("String", True),
++        "model_group": ("String", True),
++        "custom_llm_provider": ("String", True),
++        "api_base": ("String", True),
++        "user": ("String", True),
++        "cache_hit": ("String", True),
++        "cache_key": ("String", True),
++        "team_id": ("String", True),
++        "organization_id": ("String", True),
++        "end_user": ("String", True),
++        "requester_ip_address": ("String", True),
++        "session_id": ("String", True),
++        "status": ("String", True),
++        "mcp_namespaced_tool_name": ("String", True),
++        "agent_id": ("String", True),
++        "created_at": ("DateTime", False),
++        "updated_at": ("DateTime", False),
++    }
++)
++
++
++def _schema_candidates() -> tuple[Path, ...]:
++    env_path: Final = os.environ.get("PRISMA_SCHEMA_PATH")
++    return (
++        *((Path(env_path),) if env_path else ()),
++        _MODULE_SCHEMA_PATH,
++        _APP_SCHEMA_PATH,
++    )
++
++
++def _spend_log_scalar_columns(schema_path: Path) -> Mapping[str, tuple[str, bool]]:
++    block: Final = _SPEND_LOGS_BLOCK.search(schema_path.read_text(encoding="utf-8"))
++    if block is None:
++        raise RuntimeError(f"model LiteLLM_SpendLogs not found in {schema_path}")
++    return MappingProxyType(
++        {field.group(1): (field.group(2), field.group(3) == "?") for field in _SCALAR_FIELD.finditer(block.group(1))}
++    )
++
++
++def load_spend_log_scalar_columns(
++    candidates: Iterable[Path] | None = None,
++) -> Mapping[str, tuple[str, bool]]:
++    paths: Final = _schema_candidates() if candidates is None else candidates
++    for path in paths:
++        try:
++            if path.is_file():
++                return _spend_log_scalar_columns(path)
++        except OSError:
++            continue
++    return FALLBACK_SPEND_LOG_COLUMNS
++
++
++_SPEND_LOG_COLUMNS: Final = load_spend_log_scalar_columns()
++
++
++def _is_container(value: object) -> bool:
++    return not isinstance(value, _STRING_OR_BYTES) and isinstance(value, _CONTAINER_TYPES)
++
++
++def conform_spend_log_columns(row: Mapping[str, object]) -> Mapping[str, object]:
++    replacements: Final = {
++        column: None if optional else _EMPTY_BY_TYPE[column_type]
++        for column, (column_type, optional) in _SPEND_LOG_COLUMNS.items()
++        if _is_container(row.get(column))
++    }
++    return {**row, **replacements} if replacements else row
+--- a/litellm/proxy/db/db_spend_update_writer.py
++++ b/litellm/proxy/db/db_spend_update_writer.py
+@@ -50,6 +50,7 @@
+     SpendUpdateQueueItem,
+     ToolDiscoveryQueueItem,
+ )
++from litellm.proxy.db.column_types import conform_spend_log_columns
+ from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import (
+     DailySpendUpdateQueue,
+ )
+@@ -132,24 +133,28 @@
+                 get_logging_payload,
+             )
+ 
+-            payload = get_logging_payload(
++            raw_payload = get_logging_payload(
+                 kwargs=kwargs,
+                 response_obj=completion_response,
+                 start_time=start_time,
+                 end_time=end_time,
+             )
+-            payload["spend"] = response_cost or 0.0
+-            if isinstance(payload["startTime"], datetime):
+-                payload["startTime"] = payload["startTime"].isoformat()
+-            if isinstance(payload["endTime"], datetime):
+-                payload["endTime"] = payload["endTime"].isoformat()
++            raw_payload["spend"] = response_cost or 0.0
++            if isinstance(raw_payload["startTime"], datetime):
++                raw_payload["startTime"] = raw_payload["startTime"].isoformat()
++            if isinstance(raw_payload["endTime"], datetime):
++                raw_payload["endTime"] = raw_payload["endTime"].isoformat()
+ 
+             if org_id is not None and org_id != "":
+-                payload["organization_id"] = org_id
++                raw_payload["organization_id"] = org_id
+ 
+             if team_id is not None and team_id != "":
+-                payload["team_id"] = team_id
++                raw_payload["team_id"] = team_id
+ 
++            # Keep container-valued scalar columns (e.g. a dict smuggled into
++            # team_id/organization_id) out of the spend log row
++            payload = cast(SpendLogsPayload, conform_spend_log_columns(raw_payload))
++
+             # One deepcopy shared by all 6 daily spend helpers (was 5, fixes agent bug)
+             payload_copy = copy.deepcopy(payload)
+ 
+@@ -641,7 +646,7 @@
+         prisma_client: Optional[PrismaClient],
+     ):
+         try:
+-            if agent_id is None or prisma_client is None:
++            if not isinstance(agent_id, str) or prisma_client is None:
+                 return
+ 
+             await self.spend_update_queue.add_update(
+--- a/litellm/proxy/guardrails/guardrail_hooks/custom_code/custom_code_guardrail.py
++++ b/litellm/proxy/guardrails/guardrail_hooks/custom_code/custom_code_guardrail.py
+@@ -35,8 +35,24 @@
+ """
+ 
+ import asyncio
++import datetime
++import enum
++import functools
++import operator
+ import threading
+-from typing import TYPE_CHECKING, Any, Dict, Literal, Optional, Type, cast
++from typing import (
++    TYPE_CHECKING,
++    Any,
++    Callable,
++    Dict,
++    List,
++    Literal,
++    Mapping,
++    Optional,
++    Tuple,
++    Type,
++    cast,
++)
+ 
+ from fastapi import HTTPException
+ 
+@@ -55,6 +71,133 @@
+     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+ 
+ 
++_PLAIN_SCALARS = (str, int, float, bool, type(None))
++_NON_PLAIN: Any = object()
++# Unbound dict.items reads built-in dict storage without invoking subclass hooks
++_RAW_DICT_ITEMS: Callable[[Dict[Any, Any]], Any] = dict.items
++
++
++def _plain_datetime(value: datetime.datetime) -> Any:
++    tz = value.tzinfo
++    if tz is None or type(tz) is datetime.timezone:
++        return value
++    try:
++        offset = value.utcoffset()
++    except Exception:
++        return _NON_PLAIN
++    if type(offset) is not datetime.timedelta:
++        return _NON_PLAIN
++    try:
++        plain_tz = datetime.timezone(offset)
++    except ValueError:
++        return _NON_PLAIN
++    return datetime.datetime(
++        value.year,
++        value.month,
++        value.day,
++        value.hour,
++        value.minute,
++        value.second,
++        value.microsecond,
++        tzinfo=plain_tz,
++        fold=value.fold,
++    )
++
++
++def _plain_scalar(value: Any) -> Any:
++    if type(value) in _PLAIN_SCALARS:
++        return value
++    if type(value) is datetime.datetime:
++        return _plain_datetime(value)
++    if isinstance(value, enum.Enum):
++        enum_value = value.value
++        if type(enum_value) in _PLAIN_SCALARS:
++            return enum_value
++        if type(enum_value) is datetime.datetime:
++            return _plain_datetime(enum_value)
++    return _NON_PLAIN
++
++
++def _copy_plain_value(root: Any) -> Any:
++    """
++    Copy ``root`` into builtin containers holding only plain scalars.
++
++    Returns ``_NON_PLAIN`` if the value (or anything nested in it) is not plain
++    data, e.g. a pydantic model or other object that carries behaviour/secrets.
++    Traversal is iterative so deeply nested input cannot exhaust the stack.
++    """
++    memo: Dict[int, Any] = {}
++    root_box: List[Any] = []
++    stack: List[Tuple[Any, ...]] = [("copy", root, root_box.append)]
++
++    while stack:
++        frame = stack.pop()
++        if frame[0] == "tuple":
++            _, identity, items_buf, store = frame
++            copied_tuple = tuple(items_buf)
++            memo[identity] = copied_tuple
++            store(copied_tuple)
++            continue
++
++        _, item, store = frame
++        plain_scalar = _plain_scalar(item)
++        if plain_scalar is not _NON_PLAIN:
++            store(plain_scalar)
++            continue
++        identity = id(item)
++        if identity in memo:
++            store(memo[identity])
++            continue
++        if isinstance(item, dict):
++            copied_dict: Dict[Any, Any] = {}
++            memo[identity] = copied_dict
++            store(copied_dict)
++            raw_items = tuple(_RAW_DICT_ITEMS(item))
++            validated_pairs = tuple((_plain_scalar(key), value) for key, value in raw_items)
++            if any(key is _NON_PLAIN for key, _ in validated_pairs):
++                return _NON_PLAIN
++            for plain_key, member_value in reversed(validated_pairs):
++                stack.append(
++                    (
++                        "copy",
++                        member_value,
++                        functools.partial(operator.setitem, copied_dict, plain_key),
++                    )
++                )
++            continue
++        if type(item) is list:
++            copied_list: List[Any] = []
++            memo[identity] = copied_list
++            store(copied_list)
++            for child in reversed(item):
++                stack.append(("copy", child, copied_list.append))
++            continue
++        if type(item) is tuple:
++            copied_items: List[Any] = []
++            stack.append(("tuple", identity, copied_items, store))
++            for element in reversed(item):
++                stack.append(("copy", element, copied_items.append))
++            continue
++        return _NON_PLAIN
++
++    return root_box[0] if root_box else _NON_PLAIN
++
++
++def _filter_plain_metadata(metadata: Mapping[Any, Any]) -> Dict[str, Any]:
++    """
++    Return a plain-data copy of ``metadata`` for the user-supplied code.
++
++    Drops the ``user_api_key_auth`` key record and any entry whose value is not
++    plain data, so sandboxed code never receives live proxy objects.
++    """
++    copied_entries = (
++        (key, _copy_plain_value(value))
++        for key, value in metadata.items()
++        if type(key) is str and key != "user_api_key_auth"
++    )
++    return {key: value for key, value in copied_entries if value is not _NON_PLAIN}
++
++
+ class CustomCodeGuardrailError(Exception):
+     """Raised when custom code guardrail execution fails."""
+ 
+@@ -278,12 +421,20 @@
+         Returns:
+             Safe subset of request data
+         """
++        raw_metadata = request_data.get("metadata")
++        plain_metadata = (
++            _filter_plain_metadata(raw_metadata) if isinstance(raw_metadata, Mapping) else {}
++        )
++        plain_model = _plain_scalar(request_data.get("model"))
++        user_id = _plain_scalar(request_data.get("user_api_key_user_id"))
++        team_id = _plain_scalar(request_data.get("user_api_key_team_id"))
++        end_user_id = _plain_scalar(request_data.get("user_api_key_end_user_id"))
+         return {
+-            "model": request_data.get("model"),
+-            "user_id": request_data.get("user_api_key_user_id"),
+-            "team_id": request_data.get("user_api_key_team_id"),
+-            "end_user_id": request_data.get("user_api_key_end_user_id"),
+-            "metadata": request_data.get("metadata", {}),
++            "model": None if plain_model is _NON_PLAIN else plain_model,
++            "user_id": None if user_id is _NON_PLAIN else user_id,
++            "team_id": None if team_id is _NON_PLAIN else team_id,
++            "end_user_id": None if end_user_id is _NON_PLAIN else end_user_id,
++            "metadata": plain_metadata,
+         }
+ 
+     def _process_result(
+--- a/litellm/proxy/management_endpoints/customer_endpoints.py
++++ b/litellm/proxy/management_endpoints/customer_endpoints.py
+@@ -18,6 +18,7 @@
+ 
+ import litellm
+ from litellm.litellm_core_utils.duration_parser import duration_in_seconds
++from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+ from litellm._logging import verbose_proxy_logger
+ from litellm.proxy._types import *
+ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+@@ -336,10 +337,17 @@
+         ## CREATE BUDGET ## if set
+         _new_budget = new_budget_request(data)
+         if _new_budget is not None:
++            budget_fields = _new_budget.model_dump(exclude_unset=True)
++            model_max_budget = budget_fields.get("model_max_budget")
+             try:
+                 budget_record = await prisma_client.db.litellm_budgettable.create(
+                     data={
+-                        **_new_budget.model_dump(exclude_unset=True),
++                        **budget_fields,
++                        **(
++                            {"model_max_budget": safe_dumps(model_max_budget)}
++                            if model_max_budget is not None
++                            else {}
++                        ),
+                         "created_by": user_api_key_dict.user_id or litellm_proxy_admin_name,  # type: ignore
+                         "updated_by": user_api_key_dict.user_id
+                         or litellm_proxy_admin_name,
+--- a/litellm/proxy/management_endpoints/internal_user_endpoints.py
++++ b/litellm/proxy/management_endpoints/internal_user_endpoints.py
+@@ -24,6 +24,7 @@
+ import litellm
+ from litellm._logging import verbose_proxy_logger
+ from litellm._uuid import uuid
++from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+ from litellm.proxy._types import *
+ from litellm.proxy.auth.auth_checks import get_team_object, get_user_object
+ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+@@ -1492,6 +1493,82 @@
+         raise HTTPException(status_code=500, detail={"error": str(e)})
+ 
+ 
++_BULK_ALL_USERS_SCALAR_COLUMNS = frozenset(
++    {
++        "user_alias",
++        "team_id",
++        "user_role",
++        "max_budget",
++        "spend",
++        "max_parallel_requests",
++        "tpm_limit",
++        "rpm_limit",
++        "budget_duration",
++        "budget_reset_at",
++    }
++)
++_BULK_ALL_USERS_STRING_ARRAY_COLUMNS = frozenset(
++    {"models", "allowed_cache_controls", "policies"}
++)
++_BULK_ALL_USERS_JSON_COLUMNS = frozenset({"model_max_budget", "metadata"})
++_BULK_ALL_USERS_ALLOWED_COLUMNS = (
++    _BULK_ALL_USERS_SCALAR_COLUMNS
++    | _BULK_ALL_USERS_STRING_ARRAY_COLUMNS
++    | _BULK_ALL_USERS_JSON_COLUMNS
++)
++
++
++def _is_string_list(value: object) -> bool:
++    return isinstance(value, list) and all(isinstance(item, str) for item in value)
++
++
++def _prepare_bulk_all_users_update_data(non_default_values: dict) -> dict:
++    """
++    Validate and serialize the `user_updates` payload of an all_users bulk update.
++
++    Only known user-table columns are allowed, and Json columns are written as
++    JSON text so their keys are never interpreted by the database client.
++    """
++    unsupported_fields = sorted(
++        field
++        for field in non_default_values
++        if field not in _BULK_ALL_USERS_ALLOWED_COLUMNS
++    )
++    if unsupported_fields:
++        raise HTTPException(
++            status_code=400,
++            detail={
++                "error": (
++                    f"Fields {', '.join(unsupported_fields)} are not supported with all_users=True. "
++                    "Use per-user updates via the 'users' list instead."
++                )
++            },
++        )
++
++    invalid_string_array_fields = sorted(
++        field
++        for field in _BULK_ALL_USERS_STRING_ARRAY_COLUMNS
++        if field in non_default_values
++        and not _is_string_list(non_default_values[field])
++    )
++    if invalid_string_array_fields:
++        raise HTTPException(
++            status_code=400,
++            detail={
++                "error": f"Field '{invalid_string_array_fields[0]}' must be a list of strings."
++            },
++        )
++
++    return {
++        field: (
++            safe_dumps(value)
++            if field in _BULK_ALL_USERS_JSON_COLUMNS and value is not None
++            else value
++        )
++        for field, value in non_default_values.items()
++    }
++
++
+ @router.post(
+     "/user/bulk_update",
+     tags=["Internal User management"],
+@@ -1626,6 +1703,7 @@
+         # Remove user identification fields since we're updating by user_id
+         non_default_values.pop("user_id", None)
+         non_default_values.pop("user_email", None)
++        bulk_update_data = _prepare_bulk_all_users_update_data(non_default_values)
+ 
+         successful_updates = 0
+         failed_updates = 0
+@@ -1634,7 +1712,7 @@
+         try:
+             # Perform bulk database update
+             await prisma_client.db.litellm_usertable.update_many(
+-                where={}, data=non_default_values  # Update all users
++                where={}, data=bulk_update_data  # Update all users
+             )
+ 
+             # Create individual success results
+--- a/litellm/proxy/management_endpoints/organization_endpoints.py
++++ b/litellm/proxy/management_endpoints/organization_endpoints.py
+@@ -18,6 +18,7 @@
+ 
+ from litellm._logging import verbose_proxy_logger
+ from litellm._uuid import uuid
++from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+ from litellm.proxy._types import *
+ from litellm.proxy.auth.auth_checks import can_user_call_model, get_user_object
+ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+@@ -433,9 +434,14 @@
+         return None
+ 
+     if data.object_permission is not None:
++        permission_fields = data.object_permission.model_dump(exclude_none=True)
++        if data.object_permission.mcp_tool_permissions is not None:
++            permission_fields["mcp_tool_permissions"] = safe_dumps(
++                data.object_permission.mcp_tool_permissions
++            )
+         created_object_permission = (
+             await prisma_client.db.litellm_objectpermissiontable.create(
+-                data=data.object_permission.model_dump(exclude_none=True),
++                data=permission_fields,
+             )
+         )
+         del data.object_permission
+--- a/litellm/proxy/management_helpers/utils.py
++++ b/litellm/proxy/management_helpers/utils.py
+@@ -30,7 +30,7 @@
+     VirtualKeyEvent,
+ )
+ from litellm.proxy.common_utils.http_parsing_utils import _read_request_body
+-from litellm.proxy.utils import PrismaClient
++from litellm.proxy.utils import PrismaClient, jsonify_object
+ 
+ 
+ def get_new_internal_user_defaults(
+@@ -200,7 +200,9 @@
+             cloned_data["budget_duration"]
+         )
+ 
+-    new_budget = await prisma_client.db.litellm_budgettable.create(data=cloned_data)
++    new_budget = await prisma_client.db.litellm_budgettable.create(
++        data=jsonify_object(cloned_data)
++    )
+     return new_budget.budget_id
+ 
+ 
+--- a/litellm/proxy/spend_tracking/spend_tracking_utils.py
++++ b/litellm/proxy/spend_tracking/spend_tracking_utils.py
+@@ -26,6 +26,7 @@
+ )
+ from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+ from litellm.proxy._types import SpendLogsMetadata, SpendLogsPayload
++from litellm.proxy.db.column_types import conform_spend_log_columns
+ from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
+ from litellm.proxy.utils import PrismaClient, hash_token
+ from litellm.types.utils import (
+@@ -479,7 +480,7 @@
+         # Explicitly clear large intermediate objects to reduce memory pressure
+         del response_obj_dict, usage, clean_metadata, additional_usage_values
+ 
+-        return payload
++        return cast(SpendLogsPayload, conform_spend_log_columns(payload))
+     except Exception as e:
+         spend_log_error("Error creating spendlogs object - %s", str(e), exc=e)
+         raise e
+--- /dev/null
++++ b/tests/test_litellm/proxy/db/test_column_types.py
+@@ -0,0 +1,58 @@
++from datetime import datetime, timezone
++
++from litellm.proxy.db.column_types import (
++    FALLBACK_SPEND_LOG_COLUMNS,
++    conform_spend_log_columns,
++    load_spend_log_scalar_columns,
++)
++
++
++def test_container_in_optional_string_column_becomes_none():
++    row = {"request_id": "r1", "team_id": {"$ne": "x"}, "organization_id": ["a"]}
++    conformed = conform_spend_log_columns(row)
++    assert conformed["team_id"] is None
++    assert conformed["organization_id"] is None
++    assert conformed["request_id"] == "r1"
++    # original row is not mutated
++    assert row["team_id"] == {"$ne": "x"}
++
++
++def test_container_in_required_columns_gets_type_default():
++    conformed = conform_spend_log_columns(
++        {"request_id": {"a": 1}, "spend": [1], "total_tokens": {"a": 1}, "startTime": {}}
++    )
++    assert conformed["request_id"] == ""
++    assert conformed["spend"] == 0
++    assert conformed["total_tokens"] == 0
++    assert conformed["startTime"] == datetime(1970, 1, 1, tzinfo=timezone.utc)
++
++
++def test_plain_values_and_json_columns_are_untouched():
++    row = {
++        "request_id": "r1",
++        "team_id": "t1",
++        "spend": 1.5,
++        "metadata": {"k": "v"},
++        "request_tags": ["a"],
++        "messages": [{"role": "user"}],
++    }
++    assert conform_spend_log_columns(row) is row
++
++
++def test_strings_and_bytes_are_not_treated_as_containers():
++    row = {"team_id": "abc", "user": b"abc"}
++    assert conform_spend_log_columns(row) is row
++
++
++def test_schema_columns_loaded_from_prisma_schema():
++    columns = load_spend_log_scalar_columns()
++    assert columns["team_id"] == ("String", True)
++    assert columns["request_id"] == ("String", False)
++    assert "metadata" not in columns
++
++
++def test_unreadable_schema_falls_back(tmp_path):
++    assert (
++        load_spend_log_scalar_columns([tmp_path / "missing.prisma"])
++        is FALLBACK_SPEND_LOG_COLUMNS
++    )
+--- /dev/null
++++ b/tests/test_litellm/proxy/guardrails/test_custom_code_plain_metadata.py
+@@ -0,0 +1,74 @@
++import datetime
++
++from litellm.proxy.guardrails.guardrail_hooks.custom_code.custom_code_guardrail import (
++    CustomCodeGuardrail,
++)
++from litellm.proxy._types import UserAPIKeyAuth
++
++_CODE = (
++    "def apply_guardrail(inputs, request_data, input_type):\n"
++    "    return allow()\n"
++)
++
++
++class _Live:
++    secret = "do-not-leak"
++
++
++class _StrSubclass(str):
++    pass
++
++
++def _guardrail() -> CustomCodeGuardrail:
++    return CustomCodeGuardrail(custom_code=_CODE, guardrail_name="t")
++
++
++def test_user_api_key_auth_is_not_exposed():
++    safe = _guardrail()._prepare_safe_request_data(
++        {
++            "model": "gpt-4",
++            "metadata": {
++                "user_api_key_auth": UserAPIKeyAuth(api_key="sk-1", token="hashed"),
++                "tag": "ok",
++            },
++        }
++    )
++    assert "user_api_key_auth" not in safe["metadata"]
++    assert safe["metadata"] == {"tag": "ok"}
++    assert safe["model"] == "gpt-4"
++
++
++def test_non_plain_values_are_dropped_plain_values_are_copied():
++    nested = {"a": [1, 2, {"b": (3, None)}], "when": datetime.datetime(2020, 1, 1)}
++    original = {
++        "nested": nested,
++        "obj": _Live(),
++        "bad_list": [1, _Live()],
++        "str_subclass": _StrSubclass("x"),
++        "flag": True,
++    }
++    safe = _guardrail()._prepare_safe_request_data({"metadata": original})
++    metadata = safe["metadata"]
++    assert set(metadata) == {"nested", "flag"}
++    assert metadata["nested"] == nested
++    # a copy, not the live object
++    assert metadata["nested"] is not nested
++    assert metadata["nested"]["a"] is not nested["a"]
++
++
++def test_non_mapping_metadata_and_non_plain_scalars():
++    safe = _guardrail()._prepare_safe_request_data(
++        {"model": _Live(), "metadata": "not-a-mapping", "user_api_key_user_id": _Live()}
++    )
++    assert safe["model"] is None
++    assert safe["user_id"] is None
++    assert safe["metadata"] == {}
++
++
++def test_self_referencing_metadata_does_not_recurse_forever():
++    loop: dict = {"k": "v"}
++    loop["self"] = loop
++    safe = _guardrail()._prepare_safe_request_data({"metadata": {"loop": loop}})
++    copied = safe["metadata"]["loop"]
++    assert copied["k"] == "v"
++    assert copied["self"] is copied
+--- /dev/null
++++ b/tests/test_litellm/proxy/management_endpoints/test_json_column_dumping.py
+@@ -0,0 +1,69 @@
++import json
++from unittest.mock import AsyncMock, MagicMock
++
++import pytest
++from fastapi import HTTPException
++
++from litellm.proxy.management_endpoints.internal_user_endpoints import (
++    _prepare_bulk_all_users_update_data,
++)
++from litellm.proxy.management_helpers.utils import (
++    _clone_team_default_budget_for_member,
++)
++
++
++def test_bulk_all_users_json_columns_are_dumped_to_text():
++    data = _prepare_bulk_all_users_update_data(
++        {
++            "model_max_budget": {'gpt"4': {"budget_limit": 1}},
++            "metadata": {"a": {"b": 1}},
++            "max_budget": 5.0,
++            "models": ["gpt-4"],
++        }
++    )
++    assert isinstance(data["model_max_budget"], str)
++    assert json.loads(data["model_max_budget"]) == {'gpt"4': {"budget_limit": 1}}
++    assert json.loads(data["metadata"]) == {"a": {"b": 1}}
++    assert data["max_budget"] == 5.0
++    assert data["models"] == ["gpt-4"]
++
++
++def test_bulk_all_users_rejects_unknown_columns():
++    with pytest.raises(HTTPException) as exc:
++        _prepare_bulk_all_users_update_data({"user_id_fake": "x", "spend": 1})
++    assert exc.value.status_code == 400
++    assert "user_id_fake" in exc.value.detail["error"]
++
++
++def test_bulk_all_users_rejects_non_string_lists():
++    with pytest.raises(HTTPException) as exc:
++        _prepare_bulk_all_users_update_data({"models": [{"$ne": 1}]})
++    assert exc.value.status_code == 400
++
++
++@pytest.mark.asyncio
++async def test_clone_default_budget_writes_json_columns_as_text():
++    prisma_client = MagicMock()
++    prisma_client.db.litellm_budgettable.find_unique = AsyncMock(
++        return_value=MagicMock(
++            model_dump=lambda: {
++                "budget_id": "default",
++                "max_budget": 1.0,
++                "model_max_budget": {"gpt-4": {"budget_limit": 1}},
++            }
++        )
++    )
++    created = MagicMock(budget_id="new")
++    prisma_client.db.litellm_budgettable.create = AsyncMock(return_value=created)
++    user = MagicMock(user_id="u1")
++
++    budget_id = await _clone_team_default_budget_for_member(
++        prisma_client=prisma_client,
++        default_team_budget_id="default",
++        user_api_key_dict=user,
++        litellm_proxy_admin_name="admin",
++    )
++
++    assert budget_id == "new"
++    data = prisma_client.db.litellm_budgettable.create.call_args.kwargs["data"]
++    assert isinstance(data.get("model_max_budget"), str)
