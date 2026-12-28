@@ -5,6 +5,8 @@ unknown
 
 ## Affected CVEs:
 - GHSA-67qx-9g9r-35qr
+- GHSA-fxr6-p9fv-8hh3
+- GHSA-7qxh-jj2g-65rc
 
 ## How to Apply:
 1. Clone or download the source code for domutils
