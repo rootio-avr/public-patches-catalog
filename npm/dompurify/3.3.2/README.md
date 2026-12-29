@@ -6,6 +6,7 @@ unknown
 ## Affected CVEs:
 - CVE-2026-49978
 - CVE-2026-49458
+- CVE-2026-144292
 
 ## How to Apply:
 1. Clone or download the source code for dompurify
