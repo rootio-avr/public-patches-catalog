@@ -1,6 +1,6 @@
-# curl : 7.88.1-10+deb12u15.aikido.20
+# curl : 7.88.1-10+deb12u15.aikido.23
 
-This patch is based on curl version 7.88.1-10+deb12u15.aikido.20, which is available at:
+This patch is based on curl version 7.88.1-10+deb12u15.aikido.23, which is available at:
 https://sources.debian.org/src/curl/7.88.1-10+deb12u15/
 
 ## Affected CVEs:
@@ -40,6 +40,12 @@ https://sources.debian.org/src/curl/7.88.1-10+deb12u15/
 - CVE-2026-94266
 - CVE-2026-87864
 - CVE-2026-86414
+- CVE-2026-87863
+- CVE-2026-87862
+- CVE-2026-8926
+- CVE-2026-124334
+- CVE-2026-111951
+- FIPS-VARIANT
 
 ## How to Apply:
 1. Obtain the source package: `apt source curl`
