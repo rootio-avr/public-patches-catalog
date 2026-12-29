@@ -11,6 +11,7 @@ unknown
 - AIKIDO-2026-143672
 - AIKIDO-2026-552818
 - AIKIDO-2026-118889
+- CVE-2026-118028
 
 ## How to Apply:
 1. Clone or download the source code for org.apache.tomcat:tomcat
