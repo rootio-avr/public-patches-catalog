@@ -11,14 +11,14 @@
 -			return breakoutError(fmt.Errorf("invalid hardlink %q -> %q", targetPath, hdr.Linkname))
 +		// A hardlink target must resolve to a location within the extraction
 +		// directory. Reject non-local targets outright (defence in depth), then
-+		// resolve the target through fsRootPath so any symlink components are
++		// resolve the target through fsEntryPath so any symlinked parents are
 +		// bounded within extractDir and cannot be followed out of it.
 +		linkname := filepath.Clean(hdr.Linkname)
 +		if linkname == "." || !filepath.IsLocal(linkname) {
 +			return breakoutError(fmt.Errorf("invalid hardlink %q -> %q", path, hdr.Linkname))
 +		}
-+		// #nosec G305 -- The target path is confined to extractDir by fsRootPath.
-+		targetPath, err := fsRootPath(extractDir, linkname)
++		// #nosec G305 -- The target path is confined to extractDir by fsEntryPath.
++		targetPath, err := fsEntryPath(extractDir, linkname)
 +		if err != nil {
 +			return breakoutError(fmt.Errorf("invalid hardlink %q -> %q: %w", path, hdr.Linkname, err))
  		}
@@ -29,7 +29,7 @@
  		// 	path 				-> hdr.Linkname = targetPath
  		// e.g. /extractDir/path/to/symlink 	-> ../2/file	= /extractDir/path/2/file
 +		//
-+		// path has already been resolved within extractDir via fsRootPath by
++		// path has already been resolved within extractDir via fsEntryPath by
 +		// the caller, so filepath.Dir(path) is the symlink's real (symlink-
 +		// bounded) parent directory. Rejecting targets that resolve outside
 +		// extractDir therefore also defeats multi-hop symlink chains, where an
@@ -72,10 +72,10 @@
 +		// Resolve the entry within dest, bounding any symlink components that
 +		// earlier entries may have created so they cannot redirect this write
 +		// outside the extraction directory (link following / path traversal).
-+		// fsRootPath walks each path component and re-anchors any symlink it
++		// fsEntryPath walks each parent component and re-anchors any symlink it
 +		// follows back under dest, so the returned path is always contained.
-+		// #nosec G305 -- The path is confined to dest by fsRootPath.
-+		path, err := fsRootPath(dest, hdr.Name)
++		// #nosec G305 -- The path is confined to dest by fsEntryPath.
++		path, err := fsEntryPath(dest, hdr.Name)
  		if err != nil {
 -			return err
 -		}
@@ -113,7 +113,7 @@
  			// unneeded function calls in the uncommon case to encapsulate logic -- implied directories are a niche
 --- /dev/null
 +++ b/cve_2026_17106_test.go
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,157 @@
 +package archive
 +
 +import (
@@ -204,6 +204,73 @@
 +		t.Fatal("archive breakout: escape.txt was written outside the extraction root")
 +	}
 +}
++
++// TestExtractReplacesSymlink verifies that an entry (or hardlink target) that
++// names an existing symlink acts on the symlink itself, not on what it points to.
++// Following it turned "shared" into a symlink to itself ("too many links").
++func TestExtractReplacesSymlink(t *testing.T) {
++	extractors := map[string]func(*bytes.Buffer, string) error{
++		"Unpack": func(buf *bytes.Buffer, dest string) error {
++			return Unpack(buf, dest, &TarOptions{NoLchown: true})
++		},
++		"UnpackLayer": func(buf *bytes.Buffer, dest string) error {
++			_, err := UnpackLayer(dest, buf, &TarOptions{NoLchown: true})
++			return err
++		},
++	}
++	for name, extract := range extractors {
++		t.Run(name, func(t *testing.T) {
++			dest := t.TempDir()
++			for _, dir := range []string{"base", "a", "b", "c"} {
++				if err := os.Mkdir(filepath.Join(dest, dir), 0o755); err != nil {
++					t.Fatal(err)
++				}
++			}
++			shared := filepath.Join(dest, "base", "shared")
++			if err := os.WriteFile(shared, []byte("license"), 0o644); err != nil {
++				t.Fatal(err)
++			}
++			for _, dir := range []string{"a", "b", "c"} {
++				if err := os.Symlink("../base/shared", filepath.Join(dest, dir, "link")); err != nil {
++					t.Fatal(err)
++				}
++			}
++
++			buf := &bytes.Buffer{}
++			tw := tar.NewWriter(buf)
++			for _, hdr := range []*tar.Header{
++				{Name: "a/link", Typeflag: tar.TypeSymlink, Linkname: "../base/shared"},
++				{Name: "b/link", Typeflag: tar.TypeSymlink, Linkname: "../base/shared"},
++				{Name: "c/link", Typeflag: tar.TypeReg, Mode: 0o644},
++				{Name: "a/hard", Typeflag: tar.TypeLink, Linkname: "a/link"},
++			} {
++				if err := tw.WriteHeader(hdr); err != nil {
++					t.Fatal(err)
++				}
++			}
++			_ = tw.Close()
++
++			if err := extract(buf, dest); err != nil {
++				t.Fatal(err)
++			}
++
++			if fi, err := os.Lstat(shared); err != nil || !fi.Mode().IsRegular() {
++				t.Fatalf("shared file was replaced: %v, %v", fi, err)
++			}
++			if got, err := os.ReadFile(shared); err != nil || string(got) != "license" {
++				t.Fatalf("shared file was modified: %q, %v", got, err)
++			}
++			for _, link := range []string{"a/link", "b/link", "a/hard"} {
++				if got, err := os.Readlink(filepath.Join(dest, link)); err != nil || got != "../base/shared" {
++					t.Errorf("%s: got link target %q, %v", link, got, err)
++				}
++			}
++			if fi, err := os.Lstat(filepath.Join(dest, "c/link")); err != nil || !fi.Mode().IsRegular() {
++				t.Errorf("c/link was not replaced by a regular file: %v, %v", fi, err)
++			}
++		})
++	}
++}
 --- a/diff.go
 +++ b/diff.go
 @@ -48,8 +48,14 @@ func UnpackLayer(dest string, layer io.Reader, options *TarOptions) (size int64,
@@ -233,9 +300,9 @@
 +		// Resolve the entry within dest, bounding any symlink components that
 +		// earlier entries may have created so they cannot redirect this
 +		// operation outside the extraction directory (link following / path
-+		// traversal). fsRootPath re-anchors any followed symlink back under dest.
-+		// #nosec G305 -- The path is confined to dest by fsRootPath.
-+		path, err := fsRootPath(dest, hdr.Name)
++		// traversal). fsEntryPath re-anchors any followed symlink back under dest.
++		// #nosec G305 -- The path is confined to dest by fsEntryPath.
++		path, err := fsEntryPath(dest, hdr.Name)
  		if err != nil {
 -			return 0, err
 -		}
@@ -261,7 +328,7 @@
  		}
 --- /dev/null
 +++ b/rootpath.go
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,132 @@
 +/*
 +   Copyright The containerd Authors.
 +
@@ -317,6 +384,19 @@
 +			path = newpath
 +		}
 +	}
++}
++
++// fsEntryPath resolves the parent of name within root, but never follows name's
++// last component: extraction creates or replaces that entry, so an existing
++// symlink there must be replaced, not written through. Upstream's
++// resolveArchivePath (v0.3.3) does the same. name must be clean and local.
++func fsEntryPath(root, name string) (string, error) {
++	parent, base := filepath.Split(name)
++	dir, err := fsRootPath(root, parent)
++	if err != nil {
++		return "", err
++	}
++	return filepath.Join(dir, base), nil
 +}
 +
 +func walkLink(root, path string, linksWalked *int) (newpath string, islink bool, err error) {
