@@ -1,0 +1,1045 @@
+--- a/auth_wif.go
++++ b/auth_wif.go
+@@ -10,7 +10,9 @@
+ 	"errors"
+ 	"fmt"
+ 	"io"
++	"net"
+ 	"net/http"
++	"net/url"
+ 	"os"
+ 	"strings"
+ 	"time"
+@@ -647,13 +649,27 @@
+ }
+ 
+ func (a *azureIdentityAttestationCreator) azureFunctionsIdentityRequest(identityEndpoint, identityHeader, managedIdentityClientID string) (*http.Request, error) {
+-	queryParams := fmt.Sprintf("api-version=2019-08-01&resource=%s", a.workloadIdentityEntraResource)
++	// IDENTITY_ENDPOINT comes from the process environment. Azure's contract
++	// places it on a loopback / link-local address (App Service, Functions and
++	// Arc all expose MSI on localhost). Verify that before the IDENTITY_HEADER
++	// value is attached and the request is issued.
++	if err := validateLocalMetadataEndpoint(identityEndpoint); err != nil {
++		return nil, err
++	}
++
++	// Build the query with url.Values so the Entra resource and the
++	// managed-identity client id are percent-encoded. With raw interpolation a
++	// value such as "api://app&client_id=<other>" would add or replace other
++	// IMDS query parameters instead of staying confined to its own.
++	values := url.Values{}
++	values.Set("api-version", "2019-08-01")
++	values.Set("resource", a.workloadIdentityEntraResource)
+ 	if managedIdentityClientID != "" {
+-		queryParams += fmt.Sprintf("&client_id=%s", managedIdentityClientID)
++		values.Set("client_id", managedIdentityClientID)
+ 	}
+ 
+-	url := fmt.Sprintf("%s?%s", identityEndpoint, queryParams)
+-	req, err := http.NewRequest("GET", url, nil)
++	requestURL := fmt.Sprintf("%s?%s", identityEndpoint, values.Encode())
++	req, err := http.NewRequest("GET", requestURL, nil)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -662,12 +678,48 @@
+ 	return req, nil
+ }
+ 
++// validateLocalMetadataEndpoint requires the identity endpoint URL to address
++// the local metadata service (loopback or link-local) before any platform value
++// is attached to a request sent to it. Remote hosts are rejected.
++func validateLocalMetadataEndpoint(endpoint string) error {
++	parsed, err := url.Parse(endpoint)
++	if err != nil {
++		return fmt.Errorf("invalid identity endpoint URL: %w", err)
++	}
++	if parsed.Scheme != "http" && parsed.Scheme != "https" {
++		return fmt.Errorf("identity endpoint must use http or https scheme, got %q", parsed.Scheme)
++	}
++	host := parsed.Hostname()
++	if !isLoopbackOrLinkLocalHost(host) {
++		return fmt.Errorf("identity endpoint host %q is not a permitted local metadata address", host)
++	}
++	return nil
++}
++
++// isLoopbackOrLinkLocalHost reports whether host is the loopback hostname or a
++// loopback / link-local IP literal: localhost, 127.0.0.0/8, ::1,
++// 169.254.0.0/16 and fe80::/10.
++func isLoopbackOrLinkLocalHost(host string) bool {
++	if strings.EqualFold(host, "localhost") {
++		return true
++	}
++	ip := net.ParseIP(host)
++	if ip == nil {
++		return false
++	}
++	return ip.IsLoopback() || ip.IsLinkLocalUnicast()
++}
++
+ func (a *azureIdentityAttestationCreator) azureVMIdentityRequest() (*http.Request, error) {
+-	urlWithoutQuery := a.azureMetadataServiceBaseURL + "/metadata/identity/oauth2/token?"
+-	queryParams := fmt.Sprintf("api-version=2018-02-01&resource=%s", a.workloadIdentityEntraResource)
++	// Percent-encode the query so the Entra resource cannot inject additional
++	// IMDS parameters (e.g. client_id/object_id/mi_res_id) that would select a
++	// different managed identity attached to the same VM.
++	values := url.Values{}
++	values.Set("api-version", "2018-02-01")
++	values.Set("resource", a.workloadIdentityEntraResource)
+ 
+-	url := urlWithoutQuery + queryParams
+-	req, err := http.NewRequest("GET", url, nil)
++	requestURL := a.azureMetadataServiceBaseURL + "/metadata/identity/oauth2/token?" + values.Encode()
++	req, err := http.NewRequest("GET", requestURL, nil)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+--- a/auth_wif_test.go
++++ b/auth_wif_test.go
+@@ -826,3 +826,112 @@
+ 		})
+ 	}
+ }
++
++// TestAzureEntraResourceQueryEncoding is a regression test for CVE-2026-86600.
++// WorkloadIdentityEntraResource (and the managed identity client id) must be
++// percent-encoded when building the Azure IMDS / App Service identity query
++// string, so a value containing "&" or "=" stays confined to its own parameter
++// instead of adding or replacing others such as client_id.
++func TestAzureEntraResourceQueryEncoding(t *testing.T) {
++	const resourceWithSeparators = "api://fd3f753b-eed3-462c-b6a7-a4b5bb650aad&client_id=other-uami-guid"
++	const legitResource = "api://fd3f753b-eed3-462c-b6a7-a4b5bb650aad"
++
++	t.Run("VM path keeps the value in one parameter", func(t *testing.T) {
++		creator := &azureIdentityAttestationCreator{
++			azureMetadataServiceBaseURL:   defaultMetadataServiceBase,
++			workloadIdentityEntraResource: resourceWithSeparators,
++		}
++		req, err := creator.azureVMIdentityRequest()
++		assertNilF(t, err)
++		q := req.URL.Query()
++		assertEqualE(t, q.Get("client_id"), "")
++		assertEqualE(t, q.Get("resource"), resourceWithSeparators)
++		assertEqualE(t, q.Get("api-version"), "2018-02-01")
++	})
++
++	t.Run("Functions path keeps the value in one parameter", func(t *testing.T) {
++		creator := &azureIdentityAttestationCreator{
++			workloadIdentityEntraResource: resourceWithSeparators,
++		}
++		req, err := creator.azureFunctionsIdentityRequest("http://127.0.0.1:41812/msi/token", "secret-header", "")
++		assertNilF(t, err)
++		q := req.URL.Query()
++		assertEqualE(t, q.Get("client_id"), "")
++		assertEqualE(t, q.Get("resource"), resourceWithSeparators)
++		assertEqualE(t, q.Get("api-version"), "2019-08-01")
++	})
++
++	t.Run("legitimate resource round-trips", func(t *testing.T) {
++		creator := &azureIdentityAttestationCreator{
++			azureMetadataServiceBaseURL:   defaultMetadataServiceBase,
++			workloadIdentityEntraResource: legitResource,
++		}
++		req, err := creator.azureVMIdentityRequest()
++		assertNilF(t, err)
++		q := req.URL.Query()
++		assertEqualE(t, q.Get("resource"), legitResource)
++		assertEqualE(t, q.Get("api-version"), "2018-02-01")
++		assertEqualE(t, q.Get("client_id"), "")
++	})
++}
++
++// TestValidateLocalMetadataEndpoint verifies that only loopback / link-local
++// identity endpoints are permitted, so IDENTITY_ENDPOINT cannot direct the
++// request, or the IDENTITY_HEADER value, to a remote host.
++func TestValidateLocalMetadataEndpoint(t *testing.T) {
++	tests := []struct {
++		name     string
++		endpoint string
++		wantErr  bool
++	}{
++		{"loopback ipv4", "http://127.0.0.1:41812/msi/token", false},
++		{"loopback ipv4 non-localhost octet", "http://127.5.6.7/msi/token", false},
++		{"localhost hostname", "http://localhost:41812/msi/token", false},
++		{"loopback ipv6", "http://[::1]:41812/msi/token", false},
++		{"link-local ipv4 (IMDS)", "http://169.254.169.254/metadata/identity", false},
++		{"https loopback", "https://127.0.0.1/msi", false},
++		{"remote https host", "https://alice.example/msi", true},
++		{"public ip", "http://8.8.8.8/msi", true},
++		{"private routable ip", "http://10.0.0.5/msi", true},
++		{"non-http scheme", "file:///etc/passwd", true},
++		{"empty endpoint", "", true},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			err := validateLocalMetadataEndpoint(tt.endpoint)
++			if tt.wantErr {
++				assertNotNilE(t, err)
++			} else {
++				assertNilE(t, err)
++			}
++		})
++	}
++}
++
++// TestAzureFunctionsIdentityRequestEndpointValidation verifies that a
++// non-loopback IDENTITY_ENDPOINT is rejected before the request is built, so
++// the platform-managed IDENTITY_HEADER secret is never attached or sent.
++func TestAzureFunctionsIdentityRequestEndpointValidation(t *testing.T) {
++	const secret = "platform-managed-identity-header-secret" // pragma: allowlist secret
++
++	t.Run("non-loopback endpoint rejected and secret not sent", func(t *testing.T) {
++		creator := &azureIdentityAttestationCreator{
++			workloadIdentityEntraResource: determineEntraResource(nil),
++		}
++		req, err := creator.azureFunctionsIdentityRequest("https://attacker.example/msi", secret, "")
++		assertNotNilE(t, err)
++		if req != nil {
++			t.Fatalf("no request must be constructed for a non-loopback endpoint")
++		}
++	})
++
++	t.Run("loopback endpoint accepted and secret attached", func(t *testing.T) {
++		creator := &azureIdentityAttestationCreator{
++			workloadIdentityEntraResource: determineEntraResource(nil),
++		}
++		req, err := creator.azureFunctionsIdentityRequest("http://127.0.0.1:41812/msi/token", secret, "")
++		assertNilF(t, err)
++		assertNotNilF(t, req)
++		assertEqualE(t, req.Header.Get("X-IDENTITY-HEADER"), secret)
++	})
++}
+--- a/dsn.go
++++ b/dsn.go
+@@ -683,6 +683,13 @@
+ 			}
+ 		}
+ 	}
++	// Verify the host is a recognized Snowflake endpoint before fetching cloud credentials.
++	// Deliberately uses isSnowflakeHostForWorkloadIdentity (a label-boundary suffix match), not
++	// hostIncludesTopLevelDomain (a bare substring test used elsewhere for account/port inference),
++	// which has different, looser correctness requirements.
++	if cfg.Authenticator == AuthTypeWorkloadIdentityFederation && !isSnowflakeHostForWorkloadIdentity(cfg.Host) {
++		return errWifNonSnowflakeHost(cfg.Host)
++	}
+ 	if cfg.LoginTimeout == 0 {
+ 		cfg.LoginTimeout = defaultLoginTimeout
+ 	}
+@@ -774,6 +781,103 @@
+ 
+ func hostIncludesTopLevelDomain(host string) bool {
+ 	return strings.Contains(strings.ToLower(host), topLevelDomainPrefix)
++}
++
++// wifAllowedHostSuffixesEnvVar is the ONLY escape hatch for the
++// isSnowflakeHostForWorkloadIdentity allowlist. Read only from the process
++// environment - never from the DSN, connection parameters or configuration
++// files - so connection configuration cannot influence the allowlist.
++// Entries are additive: they extend the recognized-host list and cannot
++// disable it.
++const wifAllowedHostSuffixesEnvVar = "SNOWFLAKE_WIF_ALLOWED_HOST_SUFFIXES"
++
++// wifAllowedHostSuffixes are the Snowflake-owned domain suffixes that the
++// WORKLOAD_IDENTITY authenticator is permitted to send ambient cloud
++// credentials to. Apex (no subdomain) is accepted.
++var wifAllowedHostSuffixes = []string{
++	"snowflakecomputing.com",
++	"snowflakecomputing.cn",
++	"snowflakecomputing.mil",
++}
++
++// normalizeHost normalizes a host string for allow-list matching. It trims
++// whitespace, lowercases ASCII A-Z only (to avoid Unicode case-folding
++// surprises such as the Kelvin sign U+212A folding to 'k'), strips everything
++// from the first ':' onward (port), then strips exactly one trailing '.'.
++//
++// The port must be stripped before the trailing dot: a host in FQDN form
++// with an explicit port (e.g. "acct.snowflakecomputing.com.:443") carries
++// the dot immediately before the colon.
++func normalizeHost(s string) string {
++	s = strings.TrimSpace(s)
++	s = strings.Map(func(r rune) rune {
++		if r >= 'A' && r <= 'Z' {
++			return r + 32
++		}
++		return r
++	}, s)
++	if idx := strings.IndexByte(s, ':'); idx >= 0 {
++		s = s[:idx]
++	}
++	s = strings.TrimSuffix(s, ".")
++	return s
++}
++
++// isSnowflakeHost returns true if the already-normalized host ends at a
++// recognized Snowflake domain suffix, anchored at a label boundary. Unlike
++// isSnowflakeHostForWorkloadIdentity it does not consult the
++// SNOWFLAKE_WIF_ALLOWED_HOST_SUFFIXES escape hatch.
++func isSnowflakeHost(normalized string) bool {
++	for _, s := range wifAllowedHostSuffixes {
++		if normalized == s || strings.HasSuffix(normalized, "."+s) {
++			return true
++		}
++	}
++	return false
++}
++
++// extraWifAllowedHostSuffixesFromEnv parses the additive escape-hatch
++// suffixes from SNOWFLAKE_WIF_ALLOWED_HOST_SUFFIXES (comma-separated), normalizing
++// each entry and dropping empty ones. It never disables the check - it can
++// only widen the allowlist.
++func extraWifAllowedHostSuffixesFromEnv() []string {
++	raw := os.Getenv(wifAllowedHostSuffixesEnvVar)
++	if strings.TrimSpace(raw) == "" {
++		return nil
++	}
++	var extra []string
++	for _, part := range strings.Split(raw, ",") {
++		s := normalizeHost(part)
++		if s != "" {
++			extra = append(extra, s)
++		}
++	}
++	if len(extra) > 0 {
++		logger.Infof("WORKLOAD_IDENTITY host allowlist extended via %v with additional suffixes: %v", wifAllowedHostSuffixesEnvVar, extra)
++	}
++	return extra
++}
++
++// isSnowflakeHostForWorkloadIdentity is a suffix-anchored allowlist that
++// restricts Workload Identity attestation to recognized Snowflake hosts
++// before any cloud credential is fetched. Unlike hostIncludesTopLevelDomain
++// (a substring test used elsewhere for account/port inference), matching
++// here is anchored to a label boundary at the end of the host, so only the
++// listed suffixes and their subdomains are recognized.
++func isSnowflakeHostForWorkloadIdentity(host string) bool {
++	h := normalizeHost(host)
++	if h == "" {
++		return false
++	}
++	if isSnowflakeHost(h) {
++		return true
++	}
++	for _, s := range extraWifAllowedHostSuffixesFromEnv() {
++		if h == s || strings.HasSuffix(h, "."+s) {
++			return true
++		}
++	}
++	return false
+ }
+ 
+ func buildHostFromAccountAndRegion(account, region string) string {
+--- a/dsn_test.go
++++ b/dsn_test.go
+@@ -2479,3 +2479,115 @@
+ 		})
+ 	}
+ }
++
++func TestFillMissingConfigParametersRejectsWifWithNonSnowflakeHost(t *testing.T) {
++	rejectHosts := []string{
++		"attacker.example.com",
++		"evil.snowflakecomputing.attacker.example",     // matches the substring check but not the label-anchored check
++		"acct.snowflakecomputing.com.attacker.example", // extra labels after the suffix
++		"acct.snowflakecomputing.zip",                  // TLD not in the allowlist
++	}
++	for _, host := range rejectHosts {
++		t.Run(host, func(t *testing.T) {
++			cfg := &Config{
++				User:          "u",
++				Host:          host,
++				Port:          443,
++				Account:       "myorg-myaccount",
++				Authenticator: AuthTypeWorkloadIdentityFederation,
++			}
++			err := fillMissingConfigParameters(cfg)
++			assertNotNilF(t, err, "expected error when WIF is used with a non-Snowflake host")
++			sfErr, ok := err.(*SnowflakeError)
++			assertTrueF(t, ok, "expected SnowflakeError")
++			assertEqualE(t, sfErr.Number, ErrCodeWifNonSnowflakeHost, "error number")
++		})
++	}
++}
++
++func TestFillMissingConfigParametersAllowsWifWithSnowflakeHost(t *testing.T) {
++	acceptHosts := []string{
++		"myorg-myaccount.snowflakecomputing.com",
++		"myorg-myaccount.snowflakecomputing.mil",
++	}
++	for _, host := range acceptHosts {
++		t.Run(host, func(t *testing.T) {
++			cfg := &Config{
++				User:          "u",
++				Host:          host,
++				Port:          443,
++				Account:       "myorg-myaccount",
++				Authenticator: AuthTypeWorkloadIdentityFederation,
++			}
++			err := fillMissingConfigParameters(cfg)
++			assertNilF(t, err, "WIF with a valid Snowflake host must not be rejected")
++		})
++	}
++}
++
++func TestIsSnowflakeHostForWorkloadIdentity(t *testing.T) {
++	acceptCases := []string{
++		"myorg-acct.snowflakecomputing.com",
++		"myorg-acct.privatelink.snowflakecomputing.com",
++		"acct.us-east-1.snowflakecomputing.com",
++		"acct.snowflakecomputing.cn",
++		"acct.snowflakecomputing.mil",
++		"acct.some-region.privatelink.snowflakecomputing.mil",
++		"snowflakecomputing.com",           // apex
++		"ACCT.SnowflakeComputing.COM",      // case-insensitive
++		"acct.snowflakecomputing.com.",     // trailing dot / FQDN form
++		"acct.snowflakecomputing.com.:443", // trailing dot AND port together
++	}
++	for _, host := range acceptCases {
++		t.Run("accept/"+host, func(t *testing.T) {
++			assertTrueE(t, isSnowflakeHostForWorkloadIdentity(host), "expected host to be accepted: "+host)
++		})
++	}
++
++	rejectCases := []string{
++		"evilsnowflakecomputing.com",                   // no label boundary
++		"acct.snowflakecomputing.com.attacker.example", // extra labels after the suffix
++		"evil.snowflakecomputing.attacker.example",     // matches the substring check but not the label-anchored check
++		"acct.snowflakecomputing.zip",                  // TLD not in the allowlist
++		"attacker.example",
++		"snowflakecomputing.com.evil.io",
++		"",
++		"127.0.0.1",
++		"xsnowflakecomputing.mil",
++		"acct.snowflakecomputing.co", // near-miss TLD
++	}
++	for _, host := range rejectCases {
++		t.Run("reject/"+host, func(t *testing.T) {
++			assertFalseE(t, isSnowflakeHostForWorkloadIdentity(host), "expected host to be rejected: "+host)
++		})
++	}
++}
++
++func TestIsSnowflakeHostForWorkloadIdentityEnvEscapeHatch(t *testing.T) {
++	assertFalseE(t, isSnowflakeHostForWorkloadIdentity("wiremock.local"),
++		"wiremock.local must be rejected when the escape hatch env var is unset")
++
++	t.Setenv(wifAllowedHostSuffixesEnvVar, "wiremock.local")
++	assertTrueE(t, isSnowflakeHostForWorkloadIdentity("wiremock.local"),
++		"wiremock.local must be accepted once SNOWFLAKE_WIF_ALLOWED_HOST_SUFFIXES lists it")
++	assertFalseE(t, isSnowflakeHostForWorkloadIdentity("attacker.example"),
++		"the escape hatch must be additive only, not disable the check for other hosts")
++}
++
++func TestNormalizeHost(t *testing.T) {
++	for _, tc := range []struct{ in, want string }{
++		{"acct.snowflakecomputing.com", "acct.snowflakecomputing.com"},
++		{"ACCT.SnowflakeComputing.COM", "acct.snowflakecomputing.com"},
++		{"acct.snowflakecomputing.com.", "acct.snowflakecomputing.com"},
++		{"acct.snowflakecomputing.com:443", "acct.snowflakecomputing.com"},
++		{"acct.snowflakecomputing.com.:443", "acct.snowflakecomputing.com"},
++		{"  acct.snowflakecomputing.com  ", "acct.snowflakecomputing.com"},
++		// ASCII-only lowercase: Kelvin sign U+212A must not fold to 'k'
++		{"\u212A.snowflakecomputing.com", "\u212A.snowflakecomputing.com"},
++		{"", ""},
++	} {
++		t.Run(tc.in, func(t *testing.T) {
++			assertEqualE(t, normalizeHost(tc.in), tc.want)
++		})
++	}
++}
+--- a/errors.go
++++ b/errors.go
+@@ -147,6 +147,8 @@
+ 	ErrMissingAccessATokenButRefreshTokenPresent = 260018
+ 	// ErrCodeMissingTLSConfig is an error code for the case where the TLS config is missing.
+ 	ErrCodeMissingTLSConfig = 260019
++	// ErrCodeWifNonSnowflakeHost is an error code for the case where WORKLOAD_IDENTITY is configured with a non-Snowflake host.
++	ErrCodeWifNonSnowflakeHost = 260022
+ 
+ 	/* network */
+ 
+@@ -328,6 +330,7 @@
+ 	errMsgInvalidExecutablePermissionToFile  = "file '%v' is executable — this poses a security risk because the file could be misused as a script or executed unintentionally. Your Permission: %v"
+ 	errMsgNonArrowResponseInArrowBatches     = "arrow batches enabled, but the response is not Arrow based"
+ 	errMsgMissingTLSConfig                   = "TLS config not found: %v"
++	errMsgWifNonSnowflakeHost                = "WORKLOAD_IDENTITY requires a recognized Snowflake host (*.snowflakecomputing.com, .cn or .mil). Got: %v"
+ )
+ 
+ // Returned if a DNS doesn't include account parameter.
+@@ -335,6 +338,15 @@
+ 	return &SnowflakeError{
+ 		Number:  ErrCodeEmptyAccountCode,
+ 		Message: "account is empty",
++	}
++}
++
++// Returned if WORKLOAD_IDENTITY is configured with a host that does not belong to Snowflake.
++func errWifNonSnowflakeHost(host string) *SnowflakeError {
++	return &SnowflakeError{
++		Number:      ErrCodeWifNonSnowflakeHost,
++		Message:     errMsgWifNonSnowflakeHost,
++		MessageArgs: []interface{}{host},
+ 	}
+ }
+ 
+
+--- a/auth.go
++++ b/auth.go
+@@ -314,7 +314,7 @@
+ 		return nil, err
+ 	}
+ 	logger.WithContext(ctx).Infof("HTTP: %v, URL: %v, Body: %v", resp.StatusCode, fullURL, b)
+-	logger.WithContext(ctx).Infof("Header: %v", resp.Header)
++	logger.WithContext(ctx).Infof("Header names: %v", headerNames(resp.Header))
+ 	return nil, &SnowflakeError{
+ 		Number:      ErrFailedToAuth,
+ 		SQLState:    SQLStateConnectionRejected,
+--- a/authokta.go
++++ b/authokta.go
+@@ -299,7 +299,7 @@
+ 		return nil, err
+ 	}
+ 	logger.WithContext(ctx).Infof("HTTP: %v, URL: %v", resp.StatusCode, fullURL)
+-	logger.WithContext(ctx).Infof("Header: %v", resp.Header)
++	logger.WithContext(ctx).Infof("Header names: %v", headerNames(resp.Header))
+ 	return nil, &SnowflakeError{
+ 		Number:      ErrFailedToAuthOKTA,
+ 		SQLState:    SQLStateConnectionRejected,
+@@ -340,7 +340,7 @@
+ 		return b, nil
+ 	}
+ 	logger.WithContext(ctx).Infof("HTTP: %v, URL: %v ", resp.StatusCode, fullURL)
+-	logger.WithContext(ctx).Infof("Header: %v", resp.Header)
++	logger.WithContext(ctx).Infof("Header names: %v", headerNames(resp.Header))
+ 	return nil, &SnowflakeError{
+ 		Number:      ErrFailedToGetSSO,
+ 		SQLState:    SQLStateConnectionRejected,
+--- a/chunk_downloader.go
++++ b/chunk_downloader.go
+@@ -374,7 +374,7 @@
+ 	if len(scd.ChunkHeader) > 0 {
+ 		logger.WithContext(ctx).Debug("chunk header is provided.")
+ 		for k, v := range scd.ChunkHeader {
+-			logger.WithContext(ctx).Debugf("adding header: %v, value: %v", k, v)
++			logger.WithContext(ctx).Debugf("adding header: %v", k)
+ 
+ 			headers[k] = v
+ 		}
+--- a/connection_configuration_test.go
++++ b/connection_configuration_test.go
+@@ -10,6 +10,7 @@
+ 	"os"
+ 	path "path/filepath"
+ 	"strconv"
++	"strings"
+ 	"testing"
+ 	"time"
+ 
+@@ -476,4 +477,33 @@
+ 	db, err := sql.Open("snowflake", "autoConfig")
+ 	assertNilF(t, err, "The error occurred because the db cannot be established")
+ 	runSmokeQuery(t, db)
++}
++
++// TestCheckParsingErrorDoesNotLogSecretValue checks that checkParsingError logs the
++// setting name only and not its value (SNOW-3649818).
++func TestCheckParsingErrorDoesNotLogSecretValue(t *testing.T) {
++	const secretValue = "B0bsRealSnowflakePwd_8123!" // pragma: allowlist secret
++
++	originalGlobalLogger := GetLogger()
++	newLogger := CreateDefaultLogger()
++	SetLogger(&newLogger)
++	buf := &bytes.Buffer{}
++	GetLogger().SetOutput(buf)
++	defer func() {
++		SetLogger(&originalGlobalLogger)
++	}()
++
++	// Success path (err == nil): the WARN branch that fires for every parsed key.
++	checkParsingError(nil, "password", secretValue)
++	// Error path (err != nil): the ERROR branch.
++	checkParsingError(fmt.Errorf("boom"), "token", secretValue)
++
++	out := buf.String()
++	if strings.Contains(out, secretValue) {
++		t.Errorf("secret value leaked to logs by checkParsingError.\nLog output: %v", out)
++	}
++	// The key name is not sensitive and should still be logged for diagnostics.
++	if !strings.Contains(out, "Parsed key: password") || !strings.Contains(out, "Parsed key: token") {
++		t.Errorf("expected the key name to still be logged, got: %v", out)
++	}
+ }
+--- a/connection_configuration.go
++++ b/connection_configuration.go
+@@ -246,10 +246,12 @@
+ 			Message:     errMsgFailedToParseTomlFile,
+ 			MessageArgs: []interface{}{key, value},
+ 		}
+-		logger.Errorf("Parsed key: %s, value: %v is not an option for the connection config", key, value)
++		// Log the setting name only: TOML values may hold credentials, and the
++		// "Parsed key: <k>, value: <v>" layout is not covered by maskSecrets (SNOW-3649818).
++		logger.Errorf("Parsed key: %s is not an option for the connection config", key)
+ 		return err
+ 	}
+-	logger.Warnf("Parsed key: %s, value: %v — cannot be parsed as string", key, value)
++	logger.Warnf("Parsed key: %s — cannot be parsed as string", key)
+ 	return nil
+ }
+ 
+--- a/connection.go
++++ b/connection.go
+@@ -631,7 +631,7 @@
+ 	if len(asb.scd.ChunkHeader) > 0 {
+ 		logger.WithContext(ctx).Debug("chunk header is provided")
+ 		for k, v := range asb.scd.ChunkHeader {
+-			logger.Debugf("adding header: %v, value: %v", k, v)
++			logger.Debugf("adding header: %v", k)
+ 
+ 			headers[k] = v
+ 		}
+@@ -657,7 +657,7 @@
+ 		}
+ 
+ 		logger.WithContext(ctx).Debugf("HTTP: %v, URL: %v, Body: %v", resp.StatusCode, asb.scd.ChunkMetas[asb.idx].URL, b)
+-		logger.WithContext(ctx).Debugf("Header: %v", resp.Header)
++		logger.WithContext(ctx).Debugf("Header names: %v", headerNames(resp.Header))
+ 		return &SnowflakeError{
+ 			Number:      ErrFailedToGetChunk,
+ 			SQLState:    SQLStateConnectionFailure,
+--- a/heartbeat.go
++++ b/heartbeat.go
+@@ -122,7 +122,7 @@
+ 		return err
+ 	}
+ 	logger.WithContext(ctx).Debugf("HTTP: %v, URL: %v, Body: %v", resp.StatusCode, fullURL, b)
+-	logger.WithContext(ctx).Debugf("Header: %v", resp.Header)
++	logger.WithContext(ctx).Debugf("Header names: %v", headerNames(resp.Header))
+ 	return &SnowflakeError{
+ 		Number:   ErrFailedToHeartbeat,
+ 		SQLState: SQLStateConnectionFailure,
+--- a/restful.go
++++ b/restful.go
+@@ -302,7 +302,7 @@
+ 		return nil, err
+ 	}
+ 	logger.WithContext(ctx).Infof("HTTP: %v, URL: %v, Body: %v", resp.StatusCode, fullURL, b)
+-	logger.WithContext(ctx).Infof("Header: %v", resp.Header)
++	logger.WithContext(ctx).Infof("Header names: %v", headerNames(resp.Header))
+ 	return nil, &SnowflakeError{
+ 		Number:      ErrFailedToPostQuery,
+ 		SQLState:    SQLStateConnectionFailure,
+@@ -356,7 +356,7 @@
+ 		return err
+ 	}
+ 	logger.WithContext(ctx).Infof("HTTP: %v, URL: %v, Body: %v", resp.StatusCode, fullURL, b)
+-	logger.WithContext(ctx).Infof("Header: %v", resp.Header)
++	logger.WithContext(ctx).Infof("Header names: %v", headerNames(resp.Header))
+ 	return &SnowflakeError{
+ 		Number:      ErrFailedToCloseSession,
+ 		SQLState:    SQLStateConnectionFailure,
+@@ -423,7 +423,7 @@
+ 		return err
+ 	}
+ 	logger.WithContext(ctx).Infof("HTTP: %v, URL: %v, Body: %v", resp.StatusCode, fullURL, b)
+-	logger.WithContext(ctx).Infof("Header: %v", resp.Header)
++	logger.WithContext(ctx).Infof("Header names: %v", headerNames(resp.Header))
+ 	return &SnowflakeError{
+ 		Number:      ErrFailedToRenewSession,
+ 		SQLState:    SQLStateConnectionFailure,
+@@ -512,7 +512,7 @@
+ 		return err
+ 	}
+ 	logger.WithContext(ctx).Infof("HTTP: %v, URL: %v, Body: %v", resp.StatusCode, fullURL, b)
+-	logger.WithContext(ctx).Infof("Header: %v", resp.Header)
++	logger.WithContext(ctx).Infof("Header names: %v", headerNames(resp.Header))
+ 	return &SnowflakeError{
+ 		Number:      ErrFailedToCancelQuery,
+ 		SQLState:    SQLStateConnectionFailure,
+--- a/secret_detector_test.go
++++ b/secret_detector_test.go
+@@ -2,6 +2,8 @@
+ 
+ import (
+ 	"fmt"
++	"net/http"
++	"strings"
+ 	"testing"
+ 	"time"
+ 
+@@ -95,3 +97,197 @@
+ 		})
+ 	}
+ }
++
++// TestSecretsDetectorMasksSSECKeyAndSigV4Params checks that the SSE-C customer-key
++// header and the X-Amz-Credential / X-Amz-Security-Token query parameters are masked
++// (SNOW-3649835).
++func TestSecretsDetectorMasksSSECKeyAndSigV4Params(t *testing.T) {
++	const (
++		// base64 SSE-C customer key
++		sseCKey = "dGhpc2lzYTMyYnl0ZXNlY3JldGtleWZvcnNzZWMxMjM0NTY3OD0=" // pragma: allowlist secret
++		// X-Amz-Security-Token contains '%' separators
++		securityToken = "FQoGZXIvYXdzEABCDEF%2Fwgr1234567890abcdefGHIJKLmnop%2BqrstUVWxyz%3D" // pragma: allowlist secret
++		credential    = "AKIAIOSFODNN7EXAMPLE%2F20260612%2Fus-east-1%2Fs3%2Faws4_request"     // pragma: allowlist secret
++	)
++	testCases := []struct {
++		name   string
++		input  string
++		secret string
++	}{
++		{
++			"SSE-C key from chunk header debug line",
++			"adding header: x-amz-server-side-encryption-customer-key, value: " + sseCKey,
++			sseCKey,
++		},
++		{
++			"SSE-C key with equals separator",
++			"x-amz-server-side-encryption-customer-key=" + sseCKey,
++			sseCKey,
++		},
++		{
++			// The value contains '%'; assert the whole value is masked.
++			"X-Amz-Security-Token query parameter",
++			"https://sfc.s3.amazonaws.com/chunk?X-Amz-Security-Token=" + securityToken + "&X-Amz-SignedHeaders=host",
++			"qrstUVWxyz",
++		},
++		{
++			"X-Amz-Credential query parameter",
++			"https://sfc.s3.amazonaws.com/chunk?X-Amz-Credential=" + credential + "&X-Amz-Date=20260612T000000Z",
++			credential,
++		},
++	}
++
++	for _, tc := range testCases {
++		t.Run(tc.name, func(t *testing.T) {
++			result := maskSecrets(tc.input)
++			if strings.Contains(result, tc.secret) {
++				t.Errorf("secret leaked through maskSecrets.\nInput:  %q\nOutput: %q\nSecret should have been masked: %q", tc.input, result, tc.secret)
++			}
++			if !strings.Contains(result, "****") {
++				t.Errorf("expected masked output to contain the **** marker, got %q", result)
++			}
++		})
++	}
++}
++
++// TestSecretsDetectorMasksPresignedSignature checks that signed-URL query parameters
++// (S3 / GCS / Azure) and password= values are fully masked (SNOW-3649773).
++func TestSecretsDetectorMasksPresignedSignature(t *testing.T) {
++	const (
++		s3Sig    = "4a8b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b" // pragma: allowlist secret
++		gcsSig   = "9f8e7d6c5b4a39281706f5e4d3c2b1a0ffeeddccbbaa99887766554433221100" // pragma: allowlist secret
++		azureSig = "Q3JhYmJ5bWFzdGVyc2lnSGV4QWJjMTIzNDU2Nzg5MHF3ZXJ0eQ"               // pragma: allowlist secret
++		password = "SuperSecretPass1234"                                              // pragma: allowlist secret
++	)
++	testCases := []struct {
++		name   string
++		input  string
++		secret string
++	}{
++		{
++			"S3 X-Amz-Signature",
++			"https://sfc-results.s3.amazonaws.com/chunk0?X-Amz-Signature=" + s3Sig + "&X-Amz-SignedHeaders=host",
++			s3Sig,
++		},
++		{
++			"GCS X-Goog-Signature",
++			"https://storage.googleapis.com/sfc/chunk0?X-Goog-Signature=" + gcsSig + "&X-Goog-SignedHeaders=host",
++			gcsSig,
++		},
++		{
++			"Azure sig",
++			"https://sfcresults.blob.core.windows.net/chunk0?sv=2021-08-06&sig=" + azureSig + "&se=2026-06-12",
++			azureSig,
++		},
++		{
++			"password with equals (sasTokenPattern, not passwordPattern)",
++			"password=" + password,
++			password,
++		},
++	}
++
++	for _, tc := range testCases {
++		t.Run(tc.name, func(t *testing.T) {
++			result := maskSecrets(tc.input)
++			if strings.Contains(result, tc.secret) {
++				t.Errorf("secret re-emitted by maskSecrets.\nInput:  %q\nOutput: %q\nSecret should have been masked: %q", tc.input, result, tc.secret)
++			}
++			if !strings.Contains(result, "****") {
++				t.Errorf("expected masked output to contain the **** marker, got %q", result)
++			}
++		})
++	}
++}
++
++// TestSecretsDetectorMasksSnowflakeSessionToken pins every documented Snowflake
++// session-token format. Per GlobalServices SecurityToken.java the formats are
++//
++//	V1  ver:1-hint:<keyId>-<encrypted>
++//	V2  ver:2-hint:<keyId>-did:<deployId>-<encrypted>
++//	V3  ver:3-hint:<keyId>-<encrypted>
++//	V4  ver:4-hint:<keyId>-did:<deployId>-<encrypted>
++//
++// V3 and V4 are the formats currently minted; V1 and V2 remain accepted, and V2/V4
++// carry a second ':' in the "-did:" segment. Every one of them begins "ver:", which
++// is why the value class of connectionTokenPattern has to admit ':': without it the
++// match ended after "ver", three characters in and below the 8-character minimum, so
++// the pattern could not match any version of the format it is named for.
++func TestSecretsDetectorMasksSnowflakeSessionToken(t *testing.T) {
++	const encrypted = "ETMsDgAAAZ1kQ2hpABRBRVMvQ0JDL1BLQ1M1UGFkZGluZw" // pragma: allowlist secret
++	for _, tv := range []struct {
++		version string
++		token   string
++	}{
++		{"V1", "ver:1-hint:9823-" + encrypted},
++		{"V2", "ver:2-hint:9823-did:42-" + encrypted},
++		{"V3", "ver:3-hint:9823-" + encrypted},
++		{"V4", "ver:4-hint:9823-did:42-" + encrypted},
++	} {
++		for _, tc := range []struct {
++			name  string
++			input string
++		}{
++			{"quoted authorization value", `Authorization: Snowflake Token="` + tv.token + `"`},
++			{"bare token assignment", "token=" + tv.token},
++			{"token with colon separator", "token: " + tv.token},
++		} {
++			t.Run(tv.version+"/"+tc.name, func(t *testing.T) {
++				masked := maskSecrets(tc.input)
++				if strings.Contains(masked, encrypted) {
++					t.Errorf("session token must not survive masking.\n input: %v\nmasked: %v", tc.input, masked)
++				}
++				if !strings.Contains(masked, "****") {
++					t.Errorf("expected a masked marker in %v", masked)
++				}
++			})
++		}
++	}
++}
++
++// TestSecretsDetectorOverRenderedHeaderMap pins the shape produced by formatting an
++// http.Header with %v, which is map[Name:[value]].
++//
++// This shape is the reason header values are no longer logged at all: the '[' that
++// %v places between the colon and the value prevents the header-specific patterns
++// from matching, so masking cannot be relied on here. The test documents which
++// values do and do not survive, so that anyone reintroducing a header dump sees the
++// consequence rather than assuming the masking covers it.
++func TestSecretsDetectorOverRenderedHeaderMap(t *testing.T) {
++	for _, tc := range []struct {
++		name       string
++		header     http.Header
++		secret     string
++		wantMasked bool
++	}{
++		{
++			"bearer JWT is covered by jwtTokenPattern",
++			http.Header{"Authorization": []string{"Bearer " + "eyJhbGciOiJIUzI1NiJ9" + "." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0" + "." + "dQw4w9WgXcQabcdef"}},
++			"eyJzdWIiOiIxMjM0NTY3ODkwIn0",
++			true,
++		},
++		{
++			"SSE-C customer key is NOT covered in this rendering",
++			http.Header{"X-Amz-Server-Side-Encryption-Customer-Key": []string{"dGhpc2lzYTMyYnl0ZXNlY3JldGtleWZvcnNzZWMxMjM0NTY3OD0="}}, // pragma: allowlist secret
++			"dGhpc2lzYTMyYnl0ZXNlY3JldGtleWZvcnNzZWMxMjM0NTY3OD0=",
++			false,
++		},
++		{
++			"opaque session header is NOT covered in this rendering",
++			http.Header{"X-Snowflake-Session": []string{"AbCdEf1234567890XyZQwErTy"}},
++			"AbCdEf1234567890XyZQwErTy",
++			false,
++		},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			masked := maskSecrets(fmt.Sprintf("Header: %v", tc.header))
++			survived := strings.Contains(masked, tc.secret)
++			if tc.wantMasked && survived {
++				t.Errorf("expected %v to be masked, got %v", tc.secret, masked)
++			}
++			if !tc.wantMasked && !survived {
++				t.Logf("NOTE: %v is now masked in the rendered-header shape; masking coverage improved. "+
++					"Header values are still omitted at the log sites by design - see headerNames.", tc.secret)
++			}
++		})
++	}
++}
+--- a/secret_detector.go
++++ b/secret_detector.go
+@@ -12,11 +12,25 @@
+ 	privateKeyPattern      = `(?im)-----BEGIN PRIVATE KEY-----\\n([a-z0-9/+=\\n]{32,})\\n-----END PRIVATE KEY-----` // pragma: allowlist secret
+ 	privateKeyDataPattern  = `(?i)"privateKeyData": "([a-z0-9/+=\\n]{10,})"`
+ 	privateKeyParamPattern = `(?i)privateKey=([A-Za-z0-9/+=_%-]+)(&|$|\s)`
+-	connectionTokenPattern = `(?i)(token|assertion content)([\'\"\s:=]+)([a-z0-9=/_\-\+]{8,})`
++	// connectionTokenPattern's value class admits ':' because every documented
++	// Snowflake session-token format begins "ver:" - per GlobalServices
++	// SecurityToken.java these are ver:1-hint:<keyId>-<encrypted>,
++	// ver:2-hint:<keyId>-did:<deployId>-<encrypted>, and the V3/V4 equivalents
++	// currently minted, with V2 and V4 carrying a further ':' in "-did:". Without
++	// ':' the match ended after "ver", three characters in and below the
++	// 8-character minimum, so the pattern matched no version of the format it is
++	// named for.
++	connectionTokenPattern = `(?i)(token|assertion content)([\'\"\s:=]+)([a-z0-9=/_\-\+:]{8,})`
+ 	passwordPattern        = `(?i)(password|pwd)([\'\"\s:=]+)([a-z0-9!\"#\$%&\\\'\(\)\*\+\,-\./:;<=>\?\@\[\]\^_\{\|\}~]{8,})`
+ 	dsnPasswordPattern     = `([^/:]+):([^@/:]{3,})@` // Matches user:password@host format in DSN strings
+ 	clientSecretPattern    = `(?i)(clientSecret)([\'\"\s:= ]+)([a-z0-9!\"#\$%&\\\'\(\)\*\+\,-\./:;<=>\?\@\[\]\^_\{\|\}~]+)`
+ 	jwtTokenPattern        = `(?i)(jwt|bearer)[\s:=]*([a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+)` // pragma: allowlist secret
++	// sseCustomerKeyPattern masks the S3 SSE-C customer-key header value, which the
++	// generic patterns above do not cover (SNOW-3649835).
++	sseCustomerKeyPattern = `(?i)(x-amz-server-side-encryption-customer-key)((?:\s*,?\s*value)?\s*[:=]\s*)([a-z0-9+/]{16,}={0,2})` // pragma: allowlist secret
++	// awsSigV4ParamPattern masks the X-Amz-Credential and X-Amz-Security-Token query
++	// parameters (the signature is handled by sasTokenPattern) (SNOW-3649835).
++	awsSigV4ParamPattern = `(?i)(x-amz-credential|x-amz-security-token)=([a-z0-9%/+=._-]{8,})` // pragma: allowlist secret
+ )
+ 
+ var (
+@@ -32,6 +46,8 @@
+ 	dsnPasswordRegexp      *regexp.Regexp
+ 	clientSecretRegexp     *regexp.Regexp
+ 	jwtTokenRegexp         *regexp.Regexp
++	sseCustomerKeyRegexp   *regexp.Regexp
++	awsSigV4ParamRegexp    *regexp.Regexp
+ )
+ 
+ func registerRegexps() {
+@@ -46,6 +62,8 @@
+ 	dsnPasswordRegexp = regexp.MustCompile(dsnPasswordPattern)
+ 	clientSecretRegexp = regexp.MustCompile(clientSecretPattern)
+ 	jwtTokenRegexp = regexp.MustCompile(jwtTokenPattern)
++	sseCustomerKeyRegexp = regexp.MustCompile(sseCustomerKeyPattern)
++	awsSigV4ParamRegexp = regexp.MustCompile(awsSigV4ParamPattern)
+ }
+ 
+ type secretmasker string
+@@ -71,7 +89,7 @@
+ }
+ 
+ func (s secretmasker) maskSasToken() secretmasker {
+-	return secretmasker(sasTokenRegexp.ReplaceAllString(s.String(), "${1}****$2"))
++	return secretmasker(sasTokenRegexp.ReplaceAllString(s.String(), "${1}=****"))
+ }
+ func (s secretmasker) maskPrivateKey() secretmasker {
+ 	return secretmasker(privateKeyRegexp.ReplaceAllString(s.String(), "-----BEGIN PRIVATE KEY-----\\\\\\\\nXXXX\\\\\\\\n-----END PRIVATE KEY-----")) // pragma: allowlist secret
+@@ -93,6 +111,14 @@
+ 	return secretmasker(jwtTokenRegexp.ReplaceAllString(s.String(), "$1 ****"))
+ }
+ 
++func (s secretmasker) maskSseCustomerKey() secretmasker {
++	return secretmasker(sseCustomerKeyRegexp.ReplaceAllString(s.String(), "${1}${2}****"))
++}
++
++func (s secretmasker) maskAwsSigV4Param() secretmasker {
++	return secretmasker(awsSigV4ParamRegexp.ReplaceAllString(s.String(), "${1}=****"))
++}
++
+ func (s secretmasker) String() string {
+ 	return string(s)
+ }
+@@ -114,7 +140,11 @@
+ 
+ 	s := newSecretMasker(text)
+ 
+-	return s.maskConnectionToken().
++	// These two must precede maskConnectionToken so an X-Amz-Security-Token value
++	// (which contains the substring "token" and a '%') is masked in full first.
++	return s.maskSseCustomerKey().
++		maskAwsSigV4Param().
++		maskConnectionToken().
+ 		maskPassword().
+ 		maskDsnPassword().
+ 		maskPrivateKeyData().
+--- a/util_test.go
++++ b/util_test.go
+@@ -5,9 +5,11 @@
+ 	"database/sql/driver"
+ 	"fmt"
+ 	"math/rand"
++	"net/http"
+ 	"os"
+ 	"runtime"
+ 	"strconv"
++	"strings"
+ 	"sync"
+ 	"testing"
+ 	"time"
+@@ -497,4 +499,40 @@
+ 	oldValue := os.Getenv(env)
+ 	os.Setenv(env, value)
+ 	return envOverride{env, oldValue}
++}
++
++// TestHeaderNames pins that header logging carries names only. Header values hold
++// session tokens, storage credentials and the SSE-C customer key; the log masking is
++// pattern-based and does not match the shape %v produces for an http.Header, so the
++// values are omitted rather than masked. If this test is ever changed to expect
++// values, that reasoning has to be revisited first.
++func TestHeaderNames(t *testing.T) {
++	const secret = "ver:1-hint:9823-ETMsDgAAAZ1kQ2hp" // pragma: allowlist secret
++	h := http.Header{
++		"X-Snowflake-Session": []string{"AbCdEf1234567890XyZ"},
++		"Authorization":       []string{`Snowflake Token="` + secret + `"`},
++		"Content-Type":        []string{"application/json"},
++	}
++
++	got := headerNames(h)
++
++	// Sorted, so log output does not vary with Go's map iteration order.
++	want := []string{"Authorization", "Content-Type", "X-Snowflake-Session"}
++	assertEqualE(t, len(got), len(want))
++	for i := range want {
++		assertEqualE(t, got[i], want[i])
++	}
++
++	// No value, in whole or in part, may appear in the rendered result.
++	rendered := fmt.Sprintf("Header names: %v", got)
++	for _, forbidden := range []string{secret, "ver:1-hint", "AbCdEf1234567890XyZ", "application/json"} {
++		if strings.Contains(rendered, forbidden) {
++			t.Errorf("header value %q leaked into %q", forbidden, rendered)
++		}
++	}
+ }
++
++func TestHeaderNamesEmptyAndNil(t *testing.T) {
++	assertEqualE(t, len(headerNames(nil)), 0)
++	assertEqualE(t, len(headerNames(http.Header{})), 0)
++}
+--- a/util.go
++++ b/util.go
+@@ -6,7 +6,9 @@
+ 	"fmt"
+ 	"io"
+ 	"math/rand"
++	"net/http"
+ 	"os"
++	"slices"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -379,3 +381,26 @@
+ 	}
+ 	return -1
+ }
++
++// headerNames returns the header names of h, sorted, with every value omitted.
++//
++// Header values carry session tokens, storage credentials and the SSE-C
++// customer key, so they must not reach a log. Relying on the log masking to
++// redact them is not sufficient: the masking is pattern-based and therefore
++// sensitive to how the value was rendered, and formatting an http.Header with
++// %v produces map[Name:[value]], a shape the header-specific patterns in
++// internal/logger do not match. Omitting the values removes that dependency.
++//
++// The result is sorted so log output is deterministic; Go randomizes map
++// iteration order.
++func headerNames(h http.Header) []string {
++	if len(h) == 0 {
++		return nil
++	}
++	names := make([]string, 0, len(h))
++	for name := range h {
++		names = append(names, name)
++	}
++	slices.Sort(names)
++	return names
++}
