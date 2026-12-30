@@ -5,6 +5,7 @@ unknown
 
 ## Affected CVEs:
 - CVE-2025-27820
+- CVE-2026-71290
 
 ## How to Apply:
 1. Clone or download the source code for org.apache.httpcomponents.client5:httpclient5
