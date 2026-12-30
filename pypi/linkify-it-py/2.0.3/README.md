@@ -7,6 +7,7 @@ unknown
 - GHSA-8m2q-wq3r-6hq8
 - GHSA-5p95-xj9j-q66f
 - GHSA-fj9h-gqwv-q7cp
+- GHSA-whwg-fj98-2r65
 
 ## How to Apply:
 1. Clone or download the source code for linkify-it-py
