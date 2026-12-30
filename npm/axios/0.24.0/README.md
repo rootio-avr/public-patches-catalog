@@ -7,6 +7,7 @@ unknown
 - CVE-2026-25639
 - AIKIDO-2026-291630
 - CVE-2026-155327
+- CVE-2026-144328
 
 ## How to Apply:
 1. Clone or download the source code for axios
