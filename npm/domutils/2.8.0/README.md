@@ -5,6 +5,10 @@ unknown
 
 ## Affected CVEs:
 - GHSA-67qx-9g9r-35qr
+- CVE-2026-145164
+- CVE-2026-145165
+- GHSA-7qxh-jj2g-65rc
+- GHSA-fxr6-p9fv-8hh3
 
 ## How to Apply:
 1. Clone or download the source code for domutils
