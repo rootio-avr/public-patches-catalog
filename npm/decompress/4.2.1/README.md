@@ -6,6 +6,7 @@ unknown
 ## Affected CVEs:
 - CVE-2026-53486
 - CVE-2026-101894
+- CVE-2026-39246
 
 ## How to Apply:
 1. Clone or download the source code for decompress
