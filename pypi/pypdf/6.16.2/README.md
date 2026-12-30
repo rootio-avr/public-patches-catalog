@@ -23,6 +23,7 @@ unknown
 - CVE-2026-119208
 - CVE-2026-119209
 - CVE-2026-150312
+- GHSA-3mrm-rpjc-6xv3
 
 ## How to Apply:
 1. Clone or download the source code for pypdf
