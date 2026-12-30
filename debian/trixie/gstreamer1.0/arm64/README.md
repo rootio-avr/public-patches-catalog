@@ -1,10 +1,11 @@
-# gstreamer1.0 : 1.26.2-2.aikido.1
+# gstreamer1.0 : 1.26.2-2.aikido.2
 
-This patch is based on gstreamer1.0 version 1.26.2-2.aikido.1, which is available at:
+This patch is based on gstreamer1.0 version 1.26.2-2.aikido.2, which is available at:
 https://sources.debian.org/src/gstreamer1.0/1.26.2-2/
 
 ## Affected CVEs:
 - CVE-2026-125704
+- CVE-2026-145199
 
 ## How to Apply:
 1. Obtain the source package: `apt source gstreamer1.0`
