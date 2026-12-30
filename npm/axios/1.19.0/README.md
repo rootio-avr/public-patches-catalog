@@ -19,6 +19,7 @@ unknown
 - GHSA-r7r7-378m-mqq3
 - GHSA-wwgw-vggh-5g74
 - CVE-2026-144328
+- CVE-2026-139876
 
 ## How to Apply:
 1. Clone or download the source code for axios
