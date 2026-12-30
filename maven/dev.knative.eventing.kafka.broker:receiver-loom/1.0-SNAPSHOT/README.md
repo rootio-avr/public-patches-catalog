@@ -6,6 +6,8 @@ unknown
 ## Affected CVEs:
 - CVE-2026-118487
 - CVE-2026-110879
+- CVE-2026-118489
+- CVE-2026-118488
 
 ## How to Apply:
 1. Clone or download the source code for dev.knative.eventing.kafka.broker:receiver-loom
