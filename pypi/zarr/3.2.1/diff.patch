@@ -1,0 +1,928 @@
+--- a/src/zarr/storage/_obstore.py
++++ b/src/zarr/storage/_obstore.py
+@@ -2,7 +2,6 @@
+ 
+ import asyncio
+ import contextlib
+-import pickle
+ from collections import defaultdict
+ from itertools import chain
+ from operator import itemgetter
+@@ -37,6 +36,14 @@
+ )
+ 
+ 
++def _check_obstore_instance(store: object) -> None:
++    """Raise a `TypeError` if `store` is not an obstore store instance."""
++    from obstore.store import ObjectStore as _UpstreamObjectStore
++
++    if not isinstance(store, _UpstreamObjectStore):
++        raise TypeError(f"expected an obstore store instance, got {store!r}")
++
++
+ class ObjectStore[T_Store: "_UpstreamObjectStore"](Store):
+     """
+     Store that uses obstore for fast read/write from AWS, GCP, Azure.
+@@ -67,8 +74,7 @@
+         return self.store == value.store  # type: ignore[no-any-return]
+ 
+     def __init__(self, store: T_Store, *, read_only: bool = False) -> None:
+-        if not store.__class__.__module__.startswith("obstore"):
+-            raise TypeError(f"expected ObjectStore class, got {store!r}")
++        _check_obstore_instance(store)
+         super().__init__(read_only=read_only)
+         self.store = store
+ 
+@@ -85,13 +91,28 @@
+     def __repr__(self) -> str:
+         return f"{type(self).__name__}({self})"
+ 
+-    def __getstate__(self) -> dict[Any, Any]:
+-        state = self.__dict__.copy()
+-        state["store"] = pickle.dumps(self.store)
+-        return state
+-
+-    def __setstate__(self, state: dict[Any, Any]) -> None:
+-        state["store"] = pickle.loads(state["store"])
++    def __setstate__(self, state: object) -> None:
++        # The state of a subclass with non-empty __slots__ is a tuple (__dict__, slots).
++        slots: object = {}
++        if isinstance(state, tuple) and len(state) == 2:
++            state, slots = state
++        if not isinstance(state, dict) or not isinstance(slots, dict) or "store" not in state:
++            raise TypeError(
++                "The pickled state of an ObjectStore must be a dict with a 'store' key."
++            )
++        # Earlier versions of Zarr-Python pickled the obstore instance to bytes first. Never unpickle
++        # those bytes here: that would bypass the restrictions of the unpickler that is loading this
++        # object.
++        if isinstance(state["store"], bytes):
++            raise TypeError(
++                "This ObjectStore was pickled by an earlier version of Zarr-Python that stored the "
++                "obstore instance as nested pickle bytes, which is not supported. Use the same "
++                "version of Zarr-Python to pickle and to unpickle it."
++            )
++        _check_obstore_instance(state["store"])
++        # Update __dict__ last, so that the slots can't replace the store that was checked.
++        for name, value in slots.items():
++            setattr(self, name, value)
+         self.__dict__.update(state)
+ 
+     async def get(
+--- a/tests/test_store/test_object.py
++++ b/tests/test_store/test_object.py
+@@ -1,6 +1,9 @@
+ # ruff: noqa: E402
++import io
++import pickle
++from collections.abc import Callable
+ from pathlib import Path
+-from typing import TypedDict
++from typing import Any, ClassVar, TypedDict
+ 
+ import pytest
+ 
+@@ -17,6 +20,25 @@
+ from zarr.testing.store import StoreTests
+ 
+ 
++class _CallOnLoad:
++    """Runs `callback` when it is unpickled."""
++
++    callback: ClassVar[Callable[[], None]]
++
++    def __reduce__(self) -> tuple[Callable[[], None], tuple[()]]:
++        return _run_callback, ()
++
++
++def _run_callback() -> None:
++    _CallOnLoad.callback()
++
++
++class _SlottedObjectStore(ObjectStore[LocalStore]):
++    __slots__ = ("extra",)
++
++    extra: int
++
++
+ class StoreKwargs(TypedDict):
+     store: LocalStore
+     read_only: bool
+@@ -75,6 +97,63 @@
+         # Test two memory stores cannot be equal
+         second_memory_store = ObjectStore(MemoryStore())
+         assert new_memory_store != second_memory_store
++
++    def test_pickle_uses_outer_unpickler(self, store: ObjectStore[LocalStore]) -> None:
++        """Test that a restricted unpickler sees every class that is loaded, see GHSA-2q52."""
++        seen = []
++
++        class Unpickler(pickle.Unpickler):
++            def find_class(self, module: str, name: str) -> Any:
++                seen.append(f"{module}.{name}")
++                return super().find_class(module, name)
++
++        assert Unpickler(io.BytesIO(pickle.dumps(store))).load() == store
++        assert "obstore.store.LocalStore" in seen
++
++    def test_unpickle_nested_pickle_raises(self, store: ObjectStore[LocalStore]) -> None:
++        """Test that the nested pickle of earlier versions is refused and not loaded."""
++        loaded = []
++        nested = pickle.dumps(_CallOnLoad())
++        _CallOnLoad.callback = lambda: loaded.append(True)
++        new = object.__new__(ObjectStore)
++        with pytest.raises(TypeError, match="pickled by an earlier version of Zarr-Python"):
++            new.__setstate__({**store.__dict__, "store": nested})
++        assert loaded == []
++
++    def test_pickle_subclass_with_slots(self, tmp_path: Path) -> None:
++        """Test that a subclass with __slots__, whose state is a tuple, can be pickled."""
++        store = _SlottedObjectStore(LocalStore(prefix=tmp_path), read_only=True)
++        store.extra = 1
++        assert isinstance(store.__getstate__(), tuple)
++        new = pickle.loads(pickle.dumps(store))
++        assert new == store
++        assert new.extra == 1
++
++    def test_unpickle_slots_cannot_replace_store(self, store: ObjectStore[LocalStore]) -> None:
++        """Test that the slots of a tuple state can't replace the obstore instance that was checked."""
++        new = object.__new__(ObjectStore)
++        new.__setstate__((store.__dict__, {"store": b"nested"}))
++        assert new == store
++
++    @pytest.mark.parametrize("value", [True, None, "path/to/store", {}])
++    def test_unpickle_wrong_store_type_raises(
++        self, store: ObjectStore[LocalStore], value: object
++    ) -> None:
++        """Test that unpickling applies the same check to the obstore instance as __init__."""
++        new = object.__new__(ObjectStore)
++        with pytest.raises(TypeError, match="expected an obstore store instance"):
++            new.__setstate__({**store.__dict__, "store": value})
++        assert new.__dict__ == {}
++
++    @pytest.mark.parametrize(
++        "state", [{}, {"_read_only": False}, None, True, ({}, {}), ({"store": None}, None)]
++    )
++    def test_unpickle_invalid_state_raises(self, state: Any) -> None:
++        """Test that a state that is not a dict, or that has no store, is refused."""
++        new = object.__new__(ObjectStore)
++        with pytest.raises(TypeError, match="must be a dict with a 'store' key"):
++            new.__setstate__(state)
++        assert new.__dict__ == {}
+ 
+     def test_store_init_raises(self) -> None:
+         """Test __init__ raises appropriate error for improper store type"""
+
+--- a/src/zarr/codecs/numcodecs/_codecs.py
++++ b/src/zarr/codecs/numcodecs/_codecs.py
+@@ -128,6 +128,57 @@
+         return f"{self.__class__.__name__}(codec_name={self.codec_name!r}, codec_config={codec_config!r})"
+ 
+ 
++def _dtype_mismatch(out: np.ndarray[Any, Any], dtype: np.dtype[Any], codec_name: str) -> ValueError:
++    return ValueError(
++        f"The {codec_name!r} codec decoded a chunk to data type {out.dtype}, which does not "
++        f"match the expected data type {dtype}."
++    )
++
++
++# Never leave a difference in data type to NumPy to convert when the chunk is copied: that can
++# change the values, and NumPy < 2.4.5 writes past the end of the output when it converts
++# timedelta64 to a short string. Data types that differ only in byte order are accepted.
++
++
++def _filter_output_as_chunk(
++    out: np.ndarray[Any, Any], chunk_spec: ArraySpec, codec_name: str
++) -> np.ndarray[Any, Any]:
++    """
++    Return the output of a filter as a chunk.
++
++    The configuration of a filter names a data type of its own, and the encoder views the chunk as
++    that data type. If the items have the same size, view the output as the data type of the chunk
++    to undo it.
++    """
++    dtype = chunk_spec.dtype.to_native_dtype()
++    if not np.can_cast(out.dtype, dtype, casting="equiv"):
++        # the bytes of an array of objects or variable-length strings are references to memory
++        is_reference = any(d.hasobject or d.kind == "T" for d in (out.dtype, dtype))
++        if is_reference or out.dtype.itemsize != dtype.itemsize:
++            raise _dtype_mismatch(out, dtype, codec_name)
++        out = out.view(dtype)
++    return out.reshape(chunk_spec.shape)
++
++
++def _serializer_output_as_chunk(
++    out: np.ndarray[Any, Any], chunk_spec: ArraySpec, codec_name: str
++) -> np.ndarray[Any, Any]:
++    """
++    Return the output of a serializer (PCodec, ZFPY) as a chunk.
++
++    A signed integer of the same size stands in for datetime64 and timedelta64 (which numcodecs
++    passes to the serializer as int64) and for floats (the bitround filter returns integers).
++    Any other data type means that the chunk was not encoded for this array.
++    """
++    dtype = chunk_spec.dtype.to_native_dtype()
++    if not np.can_cast(out.dtype, dtype, casting="equiv"):
++        stored_as_int = dtype.kind in "mM" or dtype in (np.float16, np.float32, np.float64)
++        if not stored_as_int or out.dtype != np.dtype(f"i{dtype.itemsize}"):
++            raise _dtype_mismatch(out, dtype, codec_name)
++        out = out.view(dtype)
++    return out.reshape(chunk_spec.shape)
++
++
+ class _NumcodecsBytesBytesCodec(_NumcodecsCodec, BytesBytesCodec):
+     def __init__(self, **codec_config: JSON) -> None:
+         super().__init__(**codec_config)
+@@ -157,7 +208,9 @@
+     async def _decode_single(self, chunk_data: NDBuffer, chunk_spec: ArraySpec) -> NDBuffer:
+         chunk_ndarray = chunk_data.as_ndarray_like()
+         out = await asyncio.to_thread(self._codec.decode, chunk_ndarray)
+-        return chunk_spec.prototype.nd_buffer.from_ndarray_like(out.reshape(chunk_spec.shape))
++        return chunk_spec.prototype.nd_buffer.from_ndarray_like(
++            _filter_output_as_chunk(out, chunk_spec, self.codec_name)
++        )
+ 
+     async def _encode_single(self, chunk_data: NDBuffer, chunk_spec: ArraySpec) -> NDBuffer:
+         chunk_ndarray = chunk_data.as_ndarray_like()
+@@ -172,7 +225,9 @@
+     async def _decode_single(self, chunk_data: Buffer, chunk_spec: ArraySpec) -> NDBuffer:
+         chunk_bytes = chunk_data.to_bytes()
+         out = await asyncio.to_thread(self._codec.decode, chunk_bytes)
+-        return chunk_spec.prototype.nd_buffer.from_ndarray_like(out.reshape(chunk_spec.shape))
++        return chunk_spec.prototype.nd_buffer.from_ndarray_like(
++            _serializer_output_as_chunk(out, chunk_spec, self.codec_name)
++        )
+ 
+     async def _encode_single(self, chunk_data: NDBuffer, chunk_spec: ArraySpec) -> Buffer:
+         chunk_ndarray = chunk_data.as_ndarray_like()
+--- a/tests/test_codecs/test_numcodecs.py
++++ b/tests/test_codecs/test_numcodecs.py
+@@ -354,3 +354,40 @@
+     p = pickle.dumps(codec)
+     actual = pickle.loads(p)
+     assert actual == expected
++
++
++def _chunk_spec(dtype: str, shape: tuple[int, ...]) -> Any:
++    from zarr.core.array_spec import ArrayConfig, ArraySpec
++    from zarr.core.buffer import default_buffer_prototype
++    from zarr.dtype import parse_dtype
++
++    zdtype = parse_dtype(dtype, zarr_format=3)
++    return ArraySpec(
++        shape=shape,
++        dtype=zdtype,
++        fill_value=zdtype.default_scalar(),
++        config=ArrayConfig.from_dict({}),
++        prototype=default_buffer_prototype(),
++    )
++
++
++def test_filter_output_dtype_mismatch() -> None:
++    """A filter that decodes to a data type of another item size is refused (GHSA-4mr2-qjmr-phgp)."""
++    from zarr.codecs.numcodecs._codecs import _filter_output_as_chunk
++
++    spec = _chunk_spec("U1", (4,))
++    out = np.zeros(4, dtype="m8[s]")
++    with pytest.raises(ValueError, match="does not match the expected data type"):
++        _filter_output_as_chunk(out, spec, "astype")
++    # same item size is viewed as the data type of the array
++    spec = _chunk_spec("int64", (4,))
++    res = _filter_output_as_chunk(np.arange(4, dtype="m8[s]"), spec, "astype")
++    assert res.dtype == np.dtype("int64")
++
++
++def test_serializer_output_dtype_mismatch() -> None:
++    from zarr.codecs.numcodecs._codecs import _serializer_output_as_chunk
++
++    spec = _chunk_spec("U1", (4,))
++    with pytest.raises(ValueError, match="does not match the expected data type"):
++        _serializer_output_as_chunk(np.zeros(4, dtype="i4"), spec, "pcodec")
+
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -34,7 +34,8 @@
+ dependencies = [
+     'packaging>=22.0',
+     'numpy>=2',
+-    'numcodecs>=0.14',
++    # 0.16.6 and 0.17.1 refuse to unpickle untrusted data (GHSA-jqc8-qjfv-5m6r); 0.17.0 does not.
++    'numcodecs>=0.16.6,!=0.17.0',
+     'google-crc32c>=1.5',
+     'typing_extensions>=4.13',
+     'donfig>=0.8',
+@@ -241,7 +242,7 @@
+ extra-dependencies = [
+     'packaging==22.*',
+     'numpy==2.0.*',
+-    'numcodecs==0.14.*',  # 0.14 needed for zarr3 codecs
++    'numcodecs==0.16.6',  # 0.16.6 is the first release that gates unpickling (GHSA-jqc8-qjfv-5m6r)
+     'fsspec==2023.10.0',
+     's3fs==2023.10.0',
+     'universal_pathlib==0.2.0',
+--- a/src/zarr/codecs/_v2.py
++++ b/src/zarr/codecs/_v2.py
+@@ -8,6 +8,8 @@
+ from numcodecs.compat import ensure_bytes, ensure_ndarray_like
+ 
+ from zarr.abc.codec import ArrayBytesCodec
++from zarr.core.config import config
++from zarr.errors import PickleCodecDisabledError
+ from zarr.registry import get_ndbuffer_class
+ 
+ if TYPE_CHECKING:
+@@ -16,6 +18,29 @@
+     from zarr.core.buffer import Buffer, NDBuffer
+ 
+ 
++def _check_pickle_allowed(codecs: tuple[Numcodec | None, ...]) -> None:
++    """
++    Raise if any of ``codecs`` is the pickle codec and reading pickled data has not been enabled.
++
++    Unpickling can run arbitrary code, so data from an untrusted store must not be decoded
++    with the pickle codec unless the user has explicitly opted in.
++    """
++    if not any(getattr(codec, "codec_id", None) == "pickle" for codec in codecs):
++        return
++    # Compare with ``True`` rather than testing truthiness: donfig keeps an environment
++    # variable it cannot parse as a Python literal (e.g. ``false``) as a non-empty string.
++    if config.get("array.allow_unsafe_pickle_decode") is not True:
++        raise PickleCodecDisabledError(
++            "Refusing to decode data with the 'pickle' codec, because unpickling data "
++            "from an untrusted source can execute arbitrary code. If you trust this data, "
++            "enable the pickle codec with zarr.config.set({'array.allow_unsafe_pickle_decode': True}) "
++            "or set the environment variable ZARR_ARRAY__ALLOW_UNSAFE_PICKLE_DECODE=True. numcodecs has "
++            "its own opt-in, which must be enabled as well: set "
++            "numcodecs.pickles.ALLOW_UNSAFE_PICKLE_DECODE = True, or set the environment "
++            "variable NUMCODECS_ALLOW_UNSAFE_PICKLE_DECODE=1 before importing numcodecs."
++        )
++
++
+ @dataclass(frozen=True)
+ class V2Codec(ArrayBytesCodec):
+     filters: tuple[Numcodec, ...] | None
+@@ -28,6 +53,7 @@
+         chunk_bytes: Buffer,
+         chunk_spec: ArraySpec,
+     ) -> NDBuffer:
++        _check_pickle_allowed((self.compressor, *(self.filters or ())))
+         cdata = chunk_bytes.as_array_like()
+         # decompress
+         if self.compressor:
+--- a/src/zarr/core/config.py
++++ b/src/zarr/core/config.py
+@@ -99,6 +99,9 @@
+                 "read_missing_chunks": True,
+                 "target_shard_size_bytes": None,
+                 "rectilinear_chunks": False,
++                # Decoding data with the pickle codec can execute arbitrary code,
++                # so it must be explicitly enabled.
++                "allow_unsafe_pickle_decode": False,
+             },
+             "async": {"concurrency": 10, "timeout": None},
+             "threading": {"max_workers": None},
+--- a/src/zarr/errors.py
++++ b/src/zarr/errors.py
+@@ -11,6 +11,7 @@
+     "MetadataValidationError",
+     "NegativeStepError",
+     "NodeTypeValidationError",
++    "PickleCodecDisabledError",
+     "UnstableSpecificationWarning",
+     "VindexInvalidSelectionError",
+     "ZarrDeprecationWarning",
+@@ -93,6 +94,15 @@
+ class UnknownCodecError(BaseZarrError):
+     """
+     Raised when an unknown codec was used.
++    """
++
++
++class PickleCodecDisabledError(BaseZarrError):
++    """
++    Raised when reading data encoded with the pickle codec without opting in.
++
++    Unpickling can execute arbitrary code, so decoding with the pickle codec is
++    disabled unless the ``array.allow_unsafe_pickle_decode`` configuration option is set to ``True``.
+     """
+ 
+ 
+--- a/tests/test_config.py
++++ b/tests/test_config.py
+@@ -56,6 +56,7 @@
+                     "read_missing_chunks": True,
+                     "target_shard_size_bytes": None,
+                     "rectilinear_chunks": False,
++                    "allow_unsafe_pickle_decode": False,
+                 },
+                 "async": {"concurrency": 10, "timeout": None},
+                 "threading": {"max_workers": None},
+--- a/tests/test_v2.py
++++ b/tests/test_v2.py
+@@ -1,10 +1,13 @@
+ import json
++import pickle
+ from pathlib import Path
+ from typing import Any, Literal
+ 
++import numcodecs.errors
++import numcodecs.pickles
+ import numpy as np
+ import pytest
+-from numcodecs import Delta, Zlib
++from numcodecs import Delta, Pickle, VLenUTF8, Zlib
+ from numcodecs.blosc import Blosc
+ from numcodecs.zstd import Zstd
+ 
+@@ -20,7 +23,7 @@
+ from zarr.core.dtype.wrapper import ZDType
+ from zarr.core.group import Group
+ from zarr.core.sync import sync
+-from zarr.errors import ZarrDeprecationWarning
++from zarr.errors import PickleCodecDisabledError, ZarrDeprecationWarning
+ from zarr.storage import MemoryStore, StorePath
+ 
+ 
+@@ -310,3 +313,116 @@
+     za[...] = a
+     za = zarr.open_array(store=array_path)
+     assert (a == za[:]).all()
++
++
++def _pickle_compressed_array() -> zarr.Array[Any]:
++    # Writing with the pickle codec is allowed without opting in, only decoding is gated.
++    arr = zarr.create_array(
++        store={},
++        shape=(3,),
++        dtype=VariableLengthUTF8(),  # type: ignore[arg-type]
++        zarr_format=2,
++        filters=[VLenUTF8()],
++        compressors=Pickle(),
++        fill_value="",
++    )
++    arr[:] = np.array(["a", "bb", "ccc"])
++    return arr
++
++
++@pytest.fixture
++def allow_numcodecs_unpickle(monkeypatch: pytest.MonkeyPatch) -> None:
++    """
++    Opt in to numcodecs' own gate on ``Pickle.decode``.
++
++    numcodecs refuses to unpickle unless the process opts in (GHSA-jqc8-qjfv-5m6r). zarr's
++    opt-in is separate, so tests that read pickled data after opting in to zarr also need this.
++    """
++    monkeypatch.setattr(numcodecs.pickles, "ALLOW_UNSAFE_PICKLE_DECODE", True)
++
++
++def test_pickle_codec_read_disabled_by_default() -> None:
++    """Reading data encoded with the pickle codec fails unless the user opts in."""
++    arr = _pickle_compressed_array()
++    with pytest.raises(
++        PickleCodecDisabledError, match=r"array\.allow_unsafe_pickle_decode"
++    ) as excinfo:
++        arr[:]
++    # numcodecs has its own opt-in; the message must name it so users are not left guessing
++    assert "ALLOW_UNSAFE_PICKLE_DECODE" in str(excinfo.value)
++
++
++def test_pickle_codec_read_does_not_unpickle() -> None:
++    """A malicious chunk is not unpickled when the pickle codec is disabled."""
++
++    class Payload:
++        def __reduce__(self) -> tuple[Any, ...]:
++            return (exec, ("raise AssertionError('payload was unpickled')",))
++
++    meta = {
++        "zarr_format": 2,
++        "shape": [1],
++        "chunks": [1],
++        "dtype": "|O",
++        "compressor": {"id": "pickle"},
++        "fill_value": None,
++        "filters": [{"id": "vlen-utf8"}],
++        "order": "C",
++    }
++    buffer_cls = default_buffer_prototype().buffer
++    store = {
++        ".zarray": buffer_cls.from_bytes(json.dumps(meta).encode()),
++        "0": buffer_cls.from_bytes(pickle.dumps(Payload())),
++    }
++    arr = zarr.open_array(store=MemoryStore(store), mode="r", zarr_format=2)
++    with pytest.raises(PickleCodecDisabledError):
++        arr[:]
++
++
++def test_pickle_codec_zarr_opt_in_does_not_bypass_numcodecs(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    """Opting in to zarr does not disable numcodecs' own gate on ``Pickle.decode``."""
++    monkeypatch.setattr(numcodecs.pickles, "ALLOW_UNSAFE_PICKLE_DECODE", False)
++    arr = _pickle_compressed_array()
++    with (
++        config.set({"array.allow_unsafe_pickle_decode": True}),
++        pytest.raises(numcodecs.errors.UnsafeDecodeError),
++    ):
++        arr[:]
++
++
++@pytest.mark.usefixtures("allow_numcodecs_unpickle")
++def test_pickle_codec_read_enabled_via_config() -> None:
++    arr = _pickle_compressed_array()
++    with config.set({"array.allow_unsafe_pickle_decode": True}):
++        np.testing.assert_array_equal(arr[:], np.array(["a", "bb", "ccc"]))
++
++
++@pytest.mark.usefixtures("allow_numcodecs_unpickle")
++@pytest.mark.parametrize(("env_value", "allowed"), [("True", True), ("false", False)])
++def test_pickle_codec_read_enabled_via_env_var(
++    monkeypatch: pytest.MonkeyPatch, env_value: str, allowed: bool
++) -> None:
++    """
++    The opt-in can be set with an environment variable. Only a value that parses to ``True``
++    enables it: donfig keeps ``false`` as a (truthy) string, which must not enable it.
++    """
++    arr = _pickle_compressed_array()
++    monkeypatch.setenv("ZARR_ARRAY__ALLOW_UNSAFE_PICKLE_DECODE", env_value)
++    config.refresh()
++    if allowed:
++        np.testing.assert_array_equal(arr[:], np.array(["a", "bb", "ccc"]))
++    else:
++        with pytest.raises(PickleCodecDisabledError):
++            arr[:]
++
++
++def test_pickle_opt_in_does_not_affect_other_codecs() -> None:
++    """Arrays that do not use the pickle codec are read without opting in."""
++    assert config.get("array.allow_unsafe_pickle_decode") is False
++    arr = zarr.create_array(
++        store={}, shape=(3,), dtype="<i4", zarr_format=2, filters=[Delta(dtype="<i4")]
++    )
++    arr[:] = [1, 2, 3]
++    np.testing.assert_array_equal(arr[:], [1, 2, 3])
+
+diff --git a/src/zarr/codecs/_v2.py b/src/zarr/codecs/_v2.py
+index 549776e..57c80b2 100644
+--- a/src/zarr/codecs/_v2.py
++++ b/src/zarr/codecs/_v2.py
+@@ -1,14 +1,21 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import json
+ from dataclasses import dataclass
+-from typing import TYPE_CHECKING
++from typing import TYPE_CHECKING, Any
+ 
+ import numpy as np
+-from numcodecs.compat import ensure_bytes, ensure_ndarray_like
++from numcodecs.compat import (
++    ensure_bytes,
++    ensure_contiguous_ndarray,
++    ensure_ndarray_like,
++    ensure_text,
++)
+ 
+ from zarr.abc.codec import ArrayBytesCodec
+ from zarr.core.config import config
++from zarr.core.dtype.npy.structured import check_native_dtype_layout
+ from zarr.errors import PickleCodecDisabledError
+ from zarr.registry import get_ndbuffer_class
+ 
+@@ -41,6 +48,30 @@ def _check_pickle_allowed(codecs: tuple[Numcodec | None, ...]) -> None:
+         )
+ 
+ 
++def _decode_numcodec(codec: Numcodec, data: Any) -> Any:
++    """
++    Decode ``data`` with ``codec``, after a check of the data type that ``data`` names.
++
++    The ``json2`` and ``msgpack2`` codecs store a list that ends with a data type and a shape, and
++    create an array from those without a check. Parse ``data`` the way the codec does, and raise a
++    ``ValueError`` if the data type is too large. ``data`` that cannot be parsed raises the error
++    of the parser or of NumPy, as it does in the codec.
++    """
++    codec_id = getattr(codec, "codec_id", None)
++    if codec_id == "json2":
++        codec_config = codec.get_config()
++        text = ensure_text(data, codec_config["encoding"])
++        items = json.JSONDecoder(strict=codec_config["strict"]).decode(text)
++        check_native_dtype_layout(np.dtype(items[-2]))
++    elif codec_id == "msgpack2":
++        # An optional dependency of numcodecs, which is installed if this codec exists.
++        import msgpack
++
++        items = msgpack.unpackb(ensure_contiguous_ndarray(data), raw=codec.get_config()["raw"])
++        check_native_dtype_layout(np.dtype(items[-2]))
++    return codec.decode(data)
++
++
+ @dataclass(frozen=True)
+ class V2Codec(ArrayBytesCodec):
+     filters: tuple[Numcodec, ...] | None
+@@ -57,14 +88,14 @@ class V2Codec(ArrayBytesCodec):
+         cdata = chunk_bytes.as_array_like()
+         # decompress
+         if self.compressor:
+-            chunk = await asyncio.to_thread(self.compressor.decode, cdata)
++            chunk = await asyncio.to_thread(_decode_numcodec, self.compressor, cdata)
+         else:
+             chunk = cdata
+ 
+         # apply filters
+         if self.filters:
+             for f in reversed(self.filters):
+-                chunk = await asyncio.to_thread(f.decode, chunk)
++                chunk = await asyncio.to_thread(_decode_numcodec, f, chunk)
+ 
+         # view as numpy array with correct dtype
+         chunk = ensure_ndarray_like(chunk)
+diff --git a/src/zarr/core/dtype/npy/structured.py b/src/zarr/core/dtype/npy/structured.py
+index d111924..a8b9798 100644
+--- a/src/zarr/core/dtype/npy/structured.py
++++ b/src/zarr/core/dtype/npy/structured.py
+@@ -2,7 +2,7 @@ from __future__ import annotations
+ 
+ from collections.abc import Sequence
+ from dataclasses import dataclass
+-from typing import TYPE_CHECKING, ClassVar, Literal, Self, TypeGuard, cast, overload
++from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self, TypeGuard, cast, overload
+ 
+ import numpy as np
+ 
+@@ -30,6 +30,38 @@ if TYPE_CHECKING:
+ StructuredScalarLike = list[object] | tuple[object, ...] | bytes | int
+ 
+ 
++# NumPy < 2.6 stores the item size and the field offsets of a structured data type as 32-bit
++# integers, and lets them wrap. It refuses larger sizes for every other data type.
++_MAX_ITEM_SIZE: Final = 2**31 - 1
++
++
++def check_native_dtype_layout(dtype: np.dtype[Any]) -> None:
++    """
++    Check that the item size and the field offsets of a NumPy data type did not wrap.
++
++    Use this for a NumPy data type that was created from untrusted input without a `ZDType`, such
++    as one named in the configuration of a codec. Padding and overlapping fields are allowed.
++
++    Raises
++    ------
++    ValueError
++        If the data type, or a data type nested in it, takes more than `_MAX_ITEM_SIZE` bytes, or
++        has a field that is not inside the item.
++    """
++    if dtype.subdtype is not None:
++        check_native_dtype_layout(dtype.subdtype[0])
++    is_valid = 0 <= dtype.itemsize <= _MAX_ITEM_SIZE
++    for field_dtype, offset, *_ in (dtype.fields or {}).values():
++        check_native_dtype_layout(field_dtype)
++        # A wrapped offset is negative, and a wrapped item size is less than the end of a field.
++        is_valid = is_valid and 0 <= offset <= dtype.itemsize - field_dtype.itemsize
++    if not is_valid:
++        raise ValueError(
++            f"A data type must take at most {_MAX_ITEM_SIZE} bytes in total, and its fields must "
++            f"be inside the item. Got {dtype!r}."
++        )
++
++
+ class StructuredJSON_V2(DTypeConfig_V2[StructuredName_V2, None]):
+     """
+     A wrapper around the JSON representation of the ``Structured`` data type in Zarr V2.
+@@ -123,7 +155,8 @@ class Structured(ZDType[np.dtypes.VoidDType[int], np.void], HasItemSize):
+     Attributes
+     ----------
+     fields : Sequence[tuple[str, ZDType]]
+-        The fields of the structured dtype.
++        The fields of the structured dtype. Together they can take at most 2147483647 bytes.
++        Creating a data type with larger fields raises a ``ValueError``.
+ 
+     References
+     ----------
+@@ -138,6 +171,15 @@ class Structured(ZDType[np.dtypes.VoidDType[int], np.void], HasItemSize):
+         if len(self.fields) < 1:
+             raise ValueError(f"must have at least one field. Got {self.fields!r}")
+ 
++        # Add up the sizes here, because the item size of the NumPy data type can have wrapped.
++        # A nested structured data type made this check when it was created.
++        item_size = sum(field.to_native_dtype().itemsize for _, field in self.fields)
++        if item_size > _MAX_ITEM_SIZE:
++            raise ValueError(
++                f"The fields of a structured data type must take at most {_MAX_ITEM_SIZE} bytes "
++                f"in total. Got {item_size} bytes."
++            )
++
+     @classmethod
+     def _check_native_dtype(cls, dtype: TBaseDType) -> TypeGuard[np.dtypes.VoidDType[int]]:
+         """
+@@ -532,7 +574,8 @@ class Struct(Structured):
+     Attributes
+     ----------
+     fields : Sequence[tuple[str, ZDType]]
+-        The fields of the structured dtype.
++        The fields of the structured dtype. Together they can take at most 2147483647 bytes.
++        Creating a data type with larger fields raises a ``ValueError``.
+ 
+     References
+     ----------
+diff --git a/src/zarr/registry.py b/src/zarr/registry.py
+index 48f60fa..7bc5fe8 100644
+--- a/src/zarr/registry.py
++++ b/src/zarr/registry.py
+@@ -5,8 +5,11 @@ from collections import defaultdict
+ from importlib.metadata import entry_points as get_entry_points
+ from typing import TYPE_CHECKING, Any
+ 
++import numpy as np
++
+ from zarr.core.config import BadConfigError, config
+ from zarr.core.dtype import data_type_registry
++from zarr.core.dtype.npy.structured import check_native_dtype_layout
+ from zarr.errors import ZarrUserWarning
+ 
+ if TYPE_CHECKING:
+@@ -321,6 +324,12 @@ def get_numcodec(data: CodecJSON_V2[str]) -> Numcodec:
+     -------
+     codec : Numcodec
+ 
++    Raises
++    ------
++    ValueError
++        If ``data`` names a NumPy data type that is too large. NumPy < 2.6 lets the item size and
++        the field offsets of such a data type wrap, which leads to memory access out of bounds.
++
+     Examples
+     --------
+     ```python
+@@ -333,4 +342,9 @@ def get_numcodec(data: CodecJSON_V2[str]) -> Numcodec:
+ 
+     from numcodecs.registry import get_codec
+ 
+-    return get_codec(data)  # type: ignore[no-any-return]
++    codec: Numcodec = get_codec(data)
++    # numcodecs does not check the data types in the configuration.
++    for value in getattr(codec, "__dict__", {}).values():
++        if isinstance(value, np.dtype):
++            check_native_dtype_layout(value)
++    return codec
+diff --git a/tests/test_dtype/test_npy/test_structured.py b/tests/test_dtype/test_npy/test_structured.py
+index 554c3b4..323e61b 100644
+--- a/tests/test_dtype/test_npy/test_structured.py
++++ b/tests/test_dtype/test_npy/test_structured.py
+@@ -1,20 +1,29 @@
+ from __future__ import annotations
+ 
+-from typing import Any
++import re
++from typing import TYPE_CHECKING, Any
+ 
+ import numpy as np
+ import pytest
+ 
++import zarr
+ from tests.test_dtype.test_wrapper import BaseTestZDType
++from zarr.core.buffer import default_buffer_prototype
+ from zarr.core.dtype import (
+     Float16,
+     Float64,
+     Int32,
+     Int64,
++    NullTerminatedBytes,
+     Struct,
+     Structured,
+     UInt8,
++    get_data_type_from_json,
+ )
++from zarr.core.dtype.npy.structured import check_native_dtype_layout
++
++if TYPE_CHECKING:
++    from zarr.core.common import ZarrFormat
+ 
+ 
+ class TestStruct(BaseTestZDType):
+@@ -260,3 +269,125 @@ def test_struct_from_native_dtype() -> None:
+     struct = Struct.from_native_dtype(dtype)
+     assert struct.fields[0][0] == "field1"
+     assert struct.fields[1][0] == "field2"
++
++
++_MAX = 2**31 - 1
++
++
++@pytest.mark.parametrize(
++    "sizes", [(_MAX, _MAX, 10), (_MAX, 1), (2**30, 2**30)], ids=["wraps", "over", "wraps-negative"]
++)
++@pytest.mark.parametrize("nested", [False, True])
++@pytest.mark.parametrize("name", ["v2", "struct", "structured"])
++def test_struct_too_large(sizes: tuple[int, ...], nested: bool, name: str) -> None:
++    """
++    Test that a structured data type is refused if the sizes of its fields add up to more than
++    NumPy can represent. NumPy < 2.6 lets the item size and the field offsets wrap, which leads to
++    memory access out of bounds.
++    """
++    data: Any
++    if name == "v2":
++        data = [[f"f{i}", f"|S{size}"] for i, size in enumerate(sizes)]
++        if nested:
++            data = [["outer", data]]
++        data = {"name": data, "object_codec_id": None}
++    else:
++
++        def to_json(fields: list[tuple[str, Any]]) -> dict[str, Any]:
++            if name == "struct":
++                items: list[Any] = [{"name": k, "data_type": v} for k, v in fields]
++            else:
++                items = [[k, v] for k, v in fields]
++            return {"name": name, "configuration": {"fields": items}}
++
++        data = to_json(
++            [
++                (f"f{i}", {"name": "null_terminated_bytes", "configuration": {"length_bytes": n}})
++                for i, n in enumerate(sizes)
++            ]
++        )
++        if nested:
++            data = to_json([("outer", data)])
++    msg = f"at most {_MAX} bytes in total. Got {sum(sizes)} bytes"
++    with pytest.raises(ValueError, match=re.escape(msg)):
++        get_data_type_from_json(data, zarr_format=2 if name == "v2" else 3)
++
++
++def test_struct_nested_total_too_large() -> None:
++    """Test that the size of a nested structured data type counts towards the total."""
++    inner = Struct(fields=(("a", NullTerminatedBytes(length=2**30)),))
++    with pytest.raises(ValueError, match="at most"):
++        Struct(fields=(("x", inner), ("y", inner)))
++
++
++def test_struct_largest_size() -> None:
++    """Test that a structured data type of exactly the largest size is accepted."""
++    dtype = Struct(
++        fields=(("a", NullTerminatedBytes(length=_MAX - 1)), ("b", UInt8()))
++    ).to_native_dtype()
++    assert dtype.itemsize == _MAX
++    assert dtype.fields is not None
++    assert dtype.fields["b"][1] == _MAX - 1
++
++
++@pytest.mark.filterwarnings("ignore::zarr.errors.UnstableSpecificationWarning")
++@pytest.mark.parametrize("zarr_format", [2, 3])
++def test_open_struct_too_large(zarr_format: ZarrFormat) -> None:
++    """Test that opening an array with a structured data type that is too large raises an error."""
++    store: dict[str, Any] = {}
++    zarr.create_array(
++        store,
++        shape=(1,),
++        dtype=[("f0", "S5"), ("f1", "S6"), ("f2", "S7")],
++        zarr_format=zarr_format,
++    )
++    key = ".zarray" if zarr_format == 2 else "zarr.json"
++    text = store[key].to_bytes().decode()
++    for old, new in ((5, _MAX), (6, _MAX), (7, 10)):
++        for template in ('"|S{}"', '"length_bytes": {}'):
++            text = text.replace(template.format(old), template.format(new))
++    assert text.count(str(_MAX)) == 2
++    store[key] = default_buffer_prototype().buffer.from_bytes(text.encode())
++    with pytest.raises(ValueError, match="at most"):
++        zarr.open_array(store, mode="r")
++
++
++_WRAPPED_DTYPE = np.dtype("S2147483647,S2147483647,S10")
++
++
++@pytest.mark.parametrize(
++    "dtype",
++    [
++        _WRAPPED_DTYPE,
++        np.dtype("S2147483647,S1"),
++        np.dtype([("outer", _WRAPPED_DTYPE), ("b", "i4")]),
++        np.dtype((_WRAPPED_DTYPE, (3,))),
++        np.dtype([("sub", _WRAPPED_DTYPE, (3,))]),
++        np.dtype(
++            {"names": ["a", "b"], "formats": ["S2147483647", "S10"], "offsets": [0, 2147483647]}
++        ),
++    ],
++    ids=["wraps", "wraps-negative", "nested", "subarray", "subarray-field", "explicit-offsets"],
++)
++def test_check_native_dtype_layout_invalid(dtype: np.dtype[Any]) -> None:
++    """Test that a data type with an item size or a field offset that wrapped is refused."""
++    with pytest.raises(ValueError, match=f"at most {_MAX} bytes in total"):
++        check_native_dtype_layout(dtype)
++
++
++@pytest.mark.parametrize(
++    "dtype",
++    [
++        np.dtype("i4"),
++        np.dtype("O"),
++        np.dtype("S0"),
++        np.dtype(f"S{_MAX - 1},S1"),
++        np.dtype([("a", "i4", (2, 3)), ("b", [("c", "f8")])]),
++        np.dtype("i1,i8", align=True),
++        np.dtype({"names": ["a", "b"], "formats": ["i4", "i2"], "offsets": [4, 4], "itemsize": 16}),
++    ],
++    ids=["plain", "object", "empty", "largest", "nested", "padded", "overlapping"],
++)
++def test_check_native_dtype_layout_valid(dtype: np.dtype[Any]) -> None:
++    """Test that every data type whose fields are inside the item is accepted."""
++    check_native_dtype_layout(dtype)
