@@ -1,0 +1,1140 @@
+--- a/fastmcp_slim/fastmcp/server/context.py
++++ b/fastmcp_slim/fastmcp/server/context.py
+@@ -1,5 +1,7 @@
+ from __future__ import annotations
+ 
++import hashlib
++import json
+ import logging
+ import weakref
+ from collections.abc import Callable, Generator, Mapping
+@@ -789,14 +791,22 @@ class Context:
+             return session_cached
+ 
+         # For HTTP, prefer the connection's negotiated session id, then the
+-        # incoming request header.
++        # incoming request header. A 2026-07-28 request has no session, so its
++        # header can only name someone else's.
+         session_id: str | None = None
++        state_key: str | None = None
+         if connection is not None:
+             session_id = connection.session_id
+-        if session_id is None and request_ctx is not None:
++        if (
++            session_id is None
++            and request_ctx is not None
++            and not self._is_modern_protocol()
++        ):
+             request = request_ctx.request
+             if request:
+                 session_id = request.headers.get("mcp-session-id")
++            if session_id is not None:
++                state_key = _client_session_key(session_id)
+ 
+         # For STDIO/SSE/in-memory, generate a UUID.
+         if session_id is None:
+@@ -805,14 +815,38 @@ class Context:
+         # Cache on the connection (falling back to the session).
+         if connection is not None:
+             connection.state["_fastmcp_state_prefix"] = session_id
++            connection.state["_fastmcp_state_key"] = state_key
+         else:
+             session._fastmcp_state_prefix = session_id  # type: ignore[attr-defined]  # ty:ignore[missing-attribute]
++            session._fastmcp_state_key = state_key  # type: ignore[attr-defined]  # ty:ignore[missing-attribute]
+         return session_id
+ 
++    def _session_key(self) -> str:
++        """Key that session-scoped data is stored under.
++
++        This is `session_id` when the server issued it. A stateless server
++        issues none and takes the id from the request header, which the client
++        can set to anything, so that id is bound to the authenticated user.
++
++        Raises:
++            RuntimeError if no session is available.
++        """
++        session_id = self.session_id
++        request_ctx = self.request_context
++        session = request_ctx.session if request_ctx is not None else self._session
++        if session is None:
++            from fastmcp.server.dependencies import _background_task_session_key
++
++            return _background_task_session_key.get() or session_id
++        connection = getattr(session, "_connection", None)
++        if connection is not None:
++            return connection.state.get("_fastmcp_state_key") or session_id
++        return getattr(session, "_fastmcp_state_key", None) or session_id
++
+     def _session_scope_key(self) -> str | None:
+         """Key for data that follows one client across requests.
+ 
+-        On a handshake-era connection this is `session_id`. A 2026-07-28
++        On a handshake-era connection this is the session. A 2026-07-28
+         connection has no session, so the scope is the authenticated user (the
+         identity `UserSession` keys on) or, on stdio and in-memory transports,
+         the server process, which serves a single client. Returns None for an
+@@ -823,7 +857,7 @@ class Context:
+             RuntimeError if no session is available.
+         """
+         if not self._is_modern_protocol():
+-            return self.session_id
++            return self._session_key()
+ 
+         from fastmcp.server.sessions import _principal_segment, current_principal
+ 
+@@ -1149,7 +1183,7 @@ class Context:
+ 
+     def _make_state_key(self, key: str) -> str:
+         """Create session-prefixed key for state storage."""
+-        return f"{self.session_id}:{key}"
++        return f"{self._session_key()}:{key}"
+ 
+     async def set_state(
+         self, key: str, value: Any, *, serializable: bool = True
+@@ -1365,6 +1399,18 @@ def _detached_request_context(context: Context) -> ServerRequestContext:
+ _CONNECTION_LOG_LEVEL_KEY = "_fastmcp_client_log_level"
+ 
+ 
++def _client_session_key(session_id: str) -> str:
++    """Storage key for a session id the client chose, bound to its user.
++
++    The prefix keeps it apart from server-issued ids and from the `user:` keys
++    of 2026-07-28 connections.
++    """
++    from fastmcp.server.sessions import current_principal
++
++    parts = json.dumps([current_principal(), session_id]).encode()
++    return f"client:{hashlib.sha256(parts).hexdigest()}"
++
++
+ def _get_client_log_level(session: ServerSession | None) -> LoggingLevel | None:
+     """Return the minimum log level the client set with logging/setLevel, if any.
+ 
+--- a/fastmcp_slim/fastmcp/server/dependencies.py
++++ b/fastmcp_slim/fastmcp/server/dependencies.py
+@@ -243,6 +243,11 @@ _background_task_session_id: ContextVar[str | None] = ContextVar(
+     "fastmcp_background_task_session_id", default=None
+ )
+ 
++#: The storage key behind that session id, when it differs (``Context._session_key``).
++_background_task_session_key: ContextVar[str | None] = ContextVar(
++    "fastmcp_background_task_session_key", default=None
++)
++
+ 
+ class _ClientToolCall:
+     """One ``tools/call`` a client sent, until its first dispatch claims it."""
+--- a/fastmcp_slim/fastmcp/server/http.py
++++ b/fastmcp_slim/fastmcp/server/http.py
+@@ -41,6 +41,40 @@ HostOriginProtection = bool | Literal["auto"]
+ HostOriginProtectionMode = Literal["auto", "strict"]
+ 
+ 
++def _current_principal() -> str | None:
++    # `sessions` imports this module through `dependencies`.
++    from fastmcp.server.sessions import current_principal
++
++    return current_principal()
++
++
++class _SessionOwners(dict[Any, Any]):
++    """The SDK's session-owner map, also bound to FastMCP's principal.
++
++    The SDK compares client, issuer, and subject, which can't tell two users of
++    one client apart when their tokens have no subject. `current_principal`
++    narrows those tokens to the token itself.
++    """
++
++    def __setitem__(self, session_id: Any, owner: Any) -> None:
++        super().__setitem__(session_id, (owner, _current_principal()))
++
++    def get(self, session_id: Any, default: Any = None) -> Any:
++        if session_id not in self:
++            return default
++        owner, principal = self[session_id]
++        # An empty mapping never equals a caller, authenticated or not.
++        return owner if principal == _current_principal() else {}
++
++
++class FastMCPSseServerTransport(SseServerTransport):
++    """SSE transport that binds each session to FastMCP's principal."""
++
++    def __init__(self, *args: Any, **kwargs: Any) -> None:
++        super().__init__(*args, **kwargs)
++        self._session_owners = _SessionOwners()
++
++
+ class FastMCPStreamableHTTPSessionManager(StreamableHTTPSessionManager):
+     """Session manager that scopes resumability storage per transport session."""
+ 
+@@ -70,6 +104,7 @@ class FastMCPStreamableHTTPSessionManager(StreamableHTTPSessionManager):
+             retry_interval=retry_interval,
+             **session_options,
+         )
++        self._session_owners = _SessionOwners()
+ 
+     @property
+     def event_store(self) -> EventStore | None:
+@@ -542,7 +577,7 @@ def create_sse_app(
+ 
+     # FastMCP owns DNS-rebinding protection via HostOriginGuardMiddleware, as
+     # for streamable HTTP, so the SDK's own check stays disabled.
+-    sse = SseServerTransport(
++    sse = FastMCPSseServerTransport(
+         message_path,
+         security_settings=TransportSecuritySettings(
+             enable_dns_rebinding_protection=False
+--- a/fastmcp_slim/fastmcp/server/sessions.py
++++ b/fastmcp_slim/fastmcp/server/sessions.py
+@@ -153,8 +153,12 @@ def current_principal() -> str | None:
+     token = get_access_token()
+     if token is None:
+         return None
+-    components: list[str | None] = list(principal_components(token))
+-    if not token.subject:
++    client_id, issuer, subject = principal_components(token)
++    # A custom verifier may put the subject only in the claims.
++    if not subject and (claimed := (token.claims or {}).get("sub")):
++        subject = str(claimed)
++    components: list[str | None] = [client_id, issuer, subject]
++    if not subject:
+         components.append(
+             hashlib.sha256(token.token.encode("utf-8", "surrogatepass")).hexdigest()
+         )
+--- a/fastmcp_tasks/fastmcp_tasks/context.py
++++ b/fastmcp_tasks/fastmcp_tasks/context.py
+@@ -8,6 +8,7 @@ sessions and servers.
+ 
+ from __future__ import annotations
+ 
++import hashlib
+ import json
+ import logging
+ import weakref
+@@ -41,6 +42,7 @@ if TYPE_CHECKING:
+ 
+     from fastmcp.server.context import Context
+     from fastmcp.server.server import FastMCP
++    from fastmcp.tools.base import Tool
+ 
+ _logger = logging.getLogger(__name__)
+ 
+@@ -54,9 +56,11 @@ def get_task_scope() -> str | None:
+     When the token carries a ``sub`` claim the scope includes it — necessary
+     for fixed-OAuth servers where ``client_id`` is shared across all users —
+     together with the ``iss`` claim when present, because ``sub`` is unique
+-    only per issuer. Without ``iss`` the scope is ``client_id|sub``; without
+-    ``sub`` it falls back to ``client_id`` alone for DCR/CIMD flows where the
+-    client identity is already per-user.
++    only per issuer. Without ``iss`` the scope is ``client_id|sub``.
++
++    A token without a subject does not say which user of the client it belongs
++    to, so the scope is narrowed to that access token, as ``current_principal``
++    does for sessions. Its tasks can't be reached with the user's next token.
+ 
+     Encoding for Redis/Docket keys happens at the boundary in ``keys.py``;
+     this function returns the raw value.
+@@ -67,9 +71,12 @@ def get_task_scope() -> str | None:
+     if token is None:
+         return None
+     claims = token.claims or {}
+-    sub = claims.get("sub")
++    sub = claims.get("sub") or token.subject
+     if not sub:
+-        return token.client_id
++        digest = hashlib.sha256(token.token.encode("utf-8", "surrogatepass"))
++        return json.dumps(
++            [token.client_id, "token", digest.hexdigest()], separators=(",", ":")
++        )
+     iss = claims.get("iss")
+     if iss is None:
+         return f"{token.client_id}|{sub}"
+@@ -173,6 +180,7 @@ class TaskContextSnapshot:
+     http_headers: dict[str, str] | None = field(default=None, repr=False)
+     origin_request_id: str | None = None
+     session_id: str | None = None
++    session_key: str | None = None
+     owning_tool_name: str | None = None
+     owning_tool_version: str | None = None
+ 
+@@ -202,8 +210,9 @@ class TaskContextSnapshot:
+         request_context = ctx.request_context
+         try:
+             session_id = ctx.session_id
++            session_key = ctx._session_key()
+         except RuntimeError:
+-            session_id = None
++            session_id = session_key = None
+         return cls(
+             access_token_json=(
+                 access_token.model_dump_json() if access_token else None
+@@ -213,6 +222,7 @@ class TaskContextSnapshot:
+                 str(request_context.request_id) if request_context is not None else None
+             ),
+             session_id=session_id,
++            session_key=session_key,
+             owning_tool_name=owning_tool_name,
+             owning_tool_version=owning_tool_version,
+         )
+@@ -231,6 +241,7 @@ class TaskContextSnapshot:
+             http_headers=headers,
+             origin_request_id=parsed.get("origin_request_id"),
+             session_id=parsed.get("session_id"),
++            session_key=parsed.get("session_key"),
+             owning_tool_name=parsed.get("owning_tool_name"),
+             owning_tool_version=parsed.get("owning_tool_version"),
+         )
+@@ -243,6 +254,7 @@ class TaskContextSnapshot:
+                 "http_headers": self.http_headers,
+                 "origin_request_id": self.origin_request_id,
+                 "session_id": self.session_id,
++                "session_key": self.session_key,
+                 "owning_tool_name": self.owning_tool_name,
+                 "owning_tool_version": self.owning_tool_version,
+             }
+@@ -505,6 +517,19 @@ def resolve_worker_server() -> FastMCP | None:
+     return get_task_server(task_info.task_id)
+ 
+ 
++def mounted_server(tool: Tool) -> FastMCP | None:
++    """The child server a mounted tool comes from, or ``None`` if it isn't mounted.
++
++    A transformed tool comes from wherever the tool it wraps does.
++    """
++    from fastmcp.server.providers.fastmcp_provider import FastMCPProviderTool
++    from fastmcp.tools.tool_transform import TransformedTool
++
++    while isinstance(tool, TransformedTool):
++        tool = tool.parent_tool
++    return tool._server if isinstance(tool, FastMCPProviderTool) else None
++
++
+ async def _resolve_owning_server(
+     snapshot: TaskContextSnapshot | None,
+ ) -> FastMCP | None:
+@@ -520,7 +545,6 @@ async def _resolve_owning_server(
+         return None
+     from fastmcp.exceptions import NotFoundError
+     from fastmcp.server.dependencies import get_server
+-    from fastmcp.server.providers.fastmcp_provider import FastMCPProviderTool
+     from fastmcp.utilities.versions import VersionSpec
+ 
+     root = get_server()
+@@ -536,9 +560,7 @@ async def _resolve_owning_server(
+         tool = await root.get_tool(snapshot.owning_tool_name, version)
+     except NotFoundError:
+         return None
+-    if isinstance(tool, FastMCPProviderTool):
+-        return tool._server
+-    return None
++    return mounted_server(tool) if tool is not None else None
+ 
+ 
+ def _apply_snapshot_to_context(snapshot: TaskContextSnapshot) -> None:
+@@ -568,6 +590,7 @@ def _apply_snapshot_to_context(snapshot: TaskContextSnapshot) -> None:
+     from fastmcp.server.dependencies import (
+         _background_task_headers,
+         _background_task_session_id,
++        _background_task_session_key,
+     )
+ 
+     user: AuthenticatedUser | None = None
+@@ -585,6 +608,7 @@ def _apply_snapshot_to_context(snapshot: TaskContextSnapshot) -> None:
+         dict(snapshot.http_headers) if snapshot.http_headers else None
+     )
+     _background_task_session_id.set(snapshot.session_id)
++    _background_task_session_key.set(snapshot.session_key)
+ 
+ 
+ async def make_task_context() -> Context | None:
+--- a/fastmcp_tasks/fastmcp_tasks/creation.py
++++ b/fastmcp_tasks/fastmcp_tasks/creation.py
+@@ -28,6 +28,7 @@ from fastmcp_tasks.components import add_component_to_docket, coerce_task_argume
+ from fastmcp_tasks.context import (
+     TaskContextSnapshot,
+     get_task_scope,
++    mounted_server,
+     register_task_server,
+ )
+ from fastmcp_tasks.dependencies import _current_docket
+@@ -152,13 +153,10 @@ def _owning_server(tool: Tool, fallback: FastMCP) -> FastMCP:
+     is single-level: a tool reached through several nested mounts resolves to the
+     outermost mounted child (the mount point the call arrived through), which
+     still reaches deeper components through its own mounts. A non-mounted tool
+-    falls back to the server the call arrived on.
++    falls back to the server the call arrived on. A transformed tool lives where
++    the tool it wraps does.
+     """
+-    from fastmcp.server.providers.fastmcp_provider import FastMCPProviderTool
+-
+-    if isinstance(tool, FastMCPProviderTool):
+-        return tool._server
+-    return fallback
++    return mounted_server(tool) or fallback
+ 
+ 
+ async def registered_component_for_key(server: FastMCP, component_key: str) -> Tool:
+new file mode 100644
+--- /dev/null
++++ b/tests/server/http/test_client_supplied_session_id.py
+@@ -0,0 +1,178 @@
++"""Session-scoped data under a session id that the client chose.
++
++A stateless server issues no session ids, so the only id a handshake-era request
++carries is whatever its `Mcp-Session-Id` header says. That value must not reach
++data belonging to another user, or to a session the server issued.
++"""
++
++import hashlib
++import json
++from collections.abc import Iterator
++
++import pytest
++from starlette.testclient import TestClient
++
++from fastmcp import Context, FastMCP
++from fastmcp.apps.file_upload import FileUpload
++from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
++
++LEGACY = "2025-06-18"
++MODERN = "2026-07-28"
++ALICE_KEY = (
++    "user:"
++    + hashlib.sha256(
++        json.dumps(["app", None, "alice"], separators=(",", ":")).encode()
++    ).hexdigest()
++)
++
++
++def _server(*, auth: bool = True) -> FastMCP:
++    verifier = StaticTokenVerifier(
++        tokens={
++            name: {"client_id": "app", "scopes": [], "sub": name}
++            for name in ("alice", "bob")
++        }
++    )
++    mcp = FastMCP("server", auth=verifier if auth else None)
++    uploads = FileUpload()
++
++    @mcp.tool
++    def store(ctx: Context) -> str:
++        uploads.on_store(
++            [{"name": "a.txt", "size": 1, "type": "text/plain", "data": "YQ=="}], ctx
++        )
++        return "stored"
++
++    @mcp.tool
++    def files(ctx: Context) -> str:
++        return ",".join(f["name"] for f in uploads.on_list(ctx)) or "none"
++
++    @mcp.tool
++    async def remember(value: str, ctx: Context) -> str:
++        await ctx.set_state("value", value)
++        return "ok"
++
++    @mcp.tool
++    async def recall(ctx: Context) -> str:
++        return str(await ctx.get_state("value"))
++
++    @mcp.tool
++    async def unlock(ctx: Context) -> str:
++        await ctx.enable_components(tags={"admin"})
++        return "ok"
++
++    @mcp.tool(tags={"admin"})
++    def admin() -> str:
++        return "admin"
++
++    mcp.disable(tags={"admin"})
++    return mcp
++
++
++def _call(
++    client: TestClient,
++    tool: str,
++    arguments: dict[str, str] | None = None,
++    *,
++    user: str | None,
++    session_id: str | None = None,
++    version: str = LEGACY,
++) -> str:
++    headers = {
++        "accept": "application/json, text/event-stream",
++        "mcp-protocol-version": version,
++    }
++    if user is not None:
++        headers["authorization"] = f"Bearer {user}"
++    if session_id is not None:
++        headers["mcp-session-id"] = session_id
++    params: dict[str, object] = {"name": tool, "arguments": arguments or {}}
++    if version == MODERN:
++        headers |= {"mcp-method": "tools/call", "mcp-name": tool}
++        params["_meta"] = {
++            "io.modelcontextprotocol/protocolVersion": MODERN,
++            "io.modelcontextprotocol/clientInfo": {"name": "c", "version": "1"},
++            "io.modelcontextprotocol/clientCapabilities": {},
++        }
++    response = client.post(
++        "/mcp",
++        headers=headers,
++        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params},
++    )
++    body = response.json()
++    if "error" in body:
++        return body["error"]["message"]
++    return body["result"]["content"][0]["text"]
++
++
++@pytest.fixture
++def stateless() -> Iterator[TestClient]:
++    app = _server().http_app(stateless_http=True, json_response=True)
++    with TestClient(app, base_url="http://127.0.0.1") as client:
++        yield client
++
++
++def test_header_cannot_name_another_users_scope(stateless: TestClient):
++    assert _call(stateless, "store", user="alice", version=MODERN) == "stored"
++    assert _call(stateless, "unlock", user="alice", version=MODERN) == "ok"
++    assert _call(stateless, "files", user="alice", version=MODERN) == "a.txt"
++    assert _call(stateless, "admin", user="alice", version=MODERN) == "admin"
++
++    assert _call(stateless, "files", user="bob", session_id=ALICE_KEY) == "none"
++    assert "Unknown tool" in _call(stateless, "admin", user="bob", session_id=ALICE_KEY)
++
++
++def test_same_header_is_separate_for_each_user(stateless: TestClient):
++    _call(stateless, "store", user="alice", session_id="shared")
++    _call(stateless, "remember", {"value": "a"}, user="alice", session_id="shared")
++
++    assert _call(stateless, "files", user="alice", session_id="shared") == "a.txt"
++    assert _call(stateless, "recall", user="alice", session_id="shared") == "a"
++    assert _call(stateless, "files", user="bob", session_id="shared") == "none"
++    assert _call(stateless, "recall", user="bob", session_id="shared") == "None"
++
++
++def test_unauthenticated_header_still_carries_state():
++    app = _server(auth=False).http_app(stateless_http=True, json_response=True)
++    with TestClient(app, base_url="http://127.0.0.1") as client:
++        _call(client, "remember", {"value": "a"}, user=None, session_id="one")
++        assert _call(client, "recall", user=None, session_id="one") == "a"
++        assert _call(client, "recall", user=None, session_id="two") == "None"
++
++
++def test_sessionless_request_cannot_name_an_issued_session():
++    """A 2026-07-28 request has no session, so its header reaches none."""
++    app = _server().http_app(json_response=True)
++    with TestClient(app, base_url="http://127.0.0.1") as client:
++        opened = client.post(
++            "/mcp",
++            headers={
++                "accept": "application/json, text/event-stream",
++                "authorization": "Bearer alice",
++            },
++            json={
++                "jsonrpc": "2.0",
++                "id": 1,
++                "method": "initialize",
++                "params": {
++                    "protocolVersion": LEGACY,
++                    "capabilities": {},
++                    "clientInfo": {"name": "c", "version": "1"},
++                },
++            },
++        )
++        issued = opened.headers["mcp-session-id"]
++        _call(client, "remember", {"value": "a"}, user="alice", session_id=issued)
++        assert _call(client, "recall", user="alice", session_id=issued) == "a"
++
++        seen = _call(client, "recall", user="bob", session_id=issued, version=MODERN)
++        assert seen == "None"
++        _call(
++            client,
++            "remember",
++            {"value": "b"},
++            user="bob",
++            session_id=issued,
++            version=MODERN,
++        )
++        assert _call(client, "recall", user="alice", session_id=issued) == "a"
+--- a/tests/server/http/test_session_owner_enforcement.py
++++ b/tests/server/http/test_session_owner_enforcement.py
+@@ -11,11 +11,14 @@ the session manager owns the server lifecycle (its ``run()`` drives our
+ lifespan through ``_lifespan_proxy``).
+ """
+ 
++import httpx2
++import pytest
+ from starlette.testclient import TestClient
+ 
+ from fastmcp.server import FastMCP
+ from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
+ from fastmcp.server.http import StarletteWithLifespan, create_streamable_http_app
++from fastmcp.utilities.tests import run_server_async
+ 
+ INITIALIZE_REQUEST = {
+     "jsonrpc": "2.0",
+@@ -107,3 +110,85 @@ def test_session_reuse_with_different_credential_returns_404():
+ 
+         # Responds exactly as if the session did not exist.
+         assert response.status_code == 404
++
++
++SUBJECTLESS = StaticTokenVerifier(
++    tokens={
++        TOKEN_A: {"client_id": "shared", "scopes": []},
++        TOKEN_B: {"client_id": "shared", "scopes": []},
++        "token-sub": {"client_id": "shared", "scopes": [], "sub": "someone"},
++    }
++)
++
++
++@pytest.mark.parametrize(
++    ("token", "status"), [(TOKEN_A, 200), (TOKEN_B, 404), ("token-sub", 404)]
++)
++def test_subjectless_session_is_bound_to_its_token(token: str, status: int):
++    """Two tokens of one client with no subject may be two different users."""
++    app = create_streamable_http_app(
++        server=FastMCP(auth=SUBJECTLESS), streamable_http_path="/mcp", auth=SUBJECTLESS
++    )
++    with TestClient(app, base_url="http://127.0.0.1") as client:
++        session_id = _initialize(client, TOKEN_A)
++        response = client.post(
++            "/mcp",
++            headers={
++                **MCP_HEADERS,
++                "authorization": f"Bearer {token}",
++                "mcp-session-id": session_id,
++                "mcp-protocol-version": "2024-11-05",
++            },
++            json=TOOLS_LIST_REQUEST,
++        )
++        assert response.status_code == status
++
++
++def test_subject_keeps_a_session_across_tokens():
++    verifier = StaticTokenVerifier(
++        tokens={
++            name: {"client_id": "shared", "scopes": [], "sub": "someone"}
++            for name in (TOKEN_A, TOKEN_B)
++        }
++    )
++    app = create_streamable_http_app(
++        server=FastMCP(auth=verifier), streamable_http_path="/mcp", auth=verifier
++    )
++    with TestClient(app, base_url="http://127.0.0.1") as client:
++        session_id = _initialize(client, TOKEN_A)
++        response = client.post(
++            "/mcp",
++            headers={
++                **MCP_HEADERS,
++                "authorization": f"Bearer {TOKEN_B}",
++                "mcp-session-id": session_id,
++                "mcp-protocol-version": "2024-11-05",
++            },
++            json=TOOLS_LIST_REQUEST,
++        )
++        assert response.status_code == 200
++
++
++async def test_subjectless_sse_session_is_bound_to_its_token():
++    server = FastMCP(auth=SUBJECTLESS)
++
++    async with run_server_async(server, transport="sse", path="/sse") as url:
++        async with httpx2.AsyncClient(base_url=url.removesuffix("/sse")) as client:
++
++            async def post(endpoint: str, token: str) -> int:
++                response = await client.post(
++                    endpoint,
++                    headers={"authorization": f"Bearer {token}"},
++                    json=INITIALIZE_REQUEST,
++                )
++                return response.status_code
++
++            async with client.stream(
++                "GET", "/sse", headers={"authorization": f"Bearer {TOKEN_A}"}
++            ) as stream:
++                async for line in stream.aiter_lines():
++                    if line.startswith("data: "):
++                        endpoint = line.removeprefix("data: ")
++                        assert await post(endpoint, TOKEN_B) == 404
++                        assert await post(endpoint, TOKEN_A) == 202
++                        break
+new file mode 100644
+--- /dev/null
++++ b/tests/tasks/server/test_subjectless_task_scope.py
+@@ -0,0 +1,27 @@
++"""Task isolation between tokens of one client that carry no subject."""
++
++import pytest
++from fastmcp_tasks.context import get_task_scope
++
++from fastmcp.server.auth import AccessToken
++from tests.tasks.task_helpers import auth_scope
++
++
++def _scope(token: str, **identity: object) -> str | None:
++    access_token = AccessToken.model_validate(
++        {"token": token, "client_id": "shared", "scopes": [], **identity}
++    )
++    with auth_scope(access_token):
++        return get_task_scope()
++
++
++def test_subjectless_tokens_have_separate_scopes():
++    assert _scope("one") == _scope("one")
++    assert _scope("one") != _scope("two")
++    assert _scope("one") != "shared"
++    assert "one" not in str(_scope("one"))
++
++
++@pytest.mark.parametrize("identity", [{"claims": {"sub": "user"}}, {"subject": "user"}])
++def test_subject_keeps_one_scope_across_tokens(identity: dict[str, object]):
++    assert _scope("one", **identity) == _scope("two", **identity)
+
+--- a/fastmcp_slim/fastmcp/utilities/json_schema_type.py
++++ b/fastmcp_slim/fastmcp/utilities/json_schema_type.py
+@@ -283,7 +283,8 @@ class _Conversion:
+     # than a class (a union, a `$ref`, a dict), where "#" binds to the enclosing
+     # class being built instead.
+     root_class_name: str | None
+-    enclosing_class_name: str | None = None
++    enclosing_class: tuple[str, str] | None = None
++    root_reference_name: str | None = None
+     resolved_refs: dict[str, Any] = field(default_factory=dict)
+     building: set[tuple[str, str]] = field(default_factory=set)
+     classes: dict[tuple[str, str], type] = field(default_factory=dict)
+@@ -301,6 +302,20 @@ class _Conversion:
+         self.recursive_refs[name] = key
+         return ForwardRef(name)
+ 
++    def root_reference(self) -> Any:
++        """Refer to the class that `"$ref": "#"` resolves to.
++
++        The schema chooses the class name, so a reference by that name could
++        resolve to anything in this module's globals. Like `reference`, this
++        uses a generated name that only `_resolve_recursive_types` binds.
++        """
++        if self.root_class_name is None:
++            if self.enclosing_class is None:
++                return Any
++            return self.reference(self.enclosing_class)
++        self.root_reference_name = f"_FastMCPRoot_{self.root_hash}"
++        return ForwardRef(self.root_reference_name)
++
+ 
+ _conversion: ContextVar[_Conversion] = ContextVar("json_schema_conversion")
+ 
+@@ -493,33 +508,31 @@ def _root_class_name(schema: Mapping[str, Any], name: str | None) -> str | None:
+ 
+ def _resolve_recursive_types(conversion: _Conversion) -> None:
+     """Bind recursive fields after every class in the conversion has been built."""
+-    if not conversion.recursive_refs and not conversion.unchecked_defaults:
+-        return
+-    namespace = {
+-        name: conversion.classes[key] for name, key in conversion.recursive_refs.items()
++    # A reference whose schema did not convert to a class accepts any value.
++    namespace: dict[str, Any] = {
++        name: conversion.classes.get(key, Any)
++        for name, key in conversion.recursive_refs.items()
+     }
+-    # Root references use the root's public name, including when a nested
+-    # mutually recursive class also points back to the conversion root.
+-    root_class_name = conversion.root_class_name
+-    if root_class_name is not None:
+-        for cls in conversion.classes.values():
+-            if cls.__name__ == root_class_name:
+-                namespace[root_class_name] = cls
++    if conversion.root_reference_name is not None:
++        namespace[conversion.root_reference_name] = next(
++            (
++                cls
++                for cls in conversion.classes.values()
++                if cls.__name__ == conversion.root_class_name
++            ),
++            Any,
++        )
++    if not namespace and not conversion.unchecked_defaults:
++        return
+     for cls in conversion.classes.values():
+-        if conversion.recursive_refs and is_dataclass(cls):
+-            hints = get_type_hints(
+-                cls,
+-                localns={cls.__name__: cls, **namespace},
+-                include_extras=True,
+-            )
++        if namespace and is_dataclass(cls):
++            hints = get_type_hints(cls, localns=namespace, include_extras=True)
+             cls.__annotations__.update(hints)
+             for dataclass_field in fields(cls):
+                 dataclass_field.type = hints[dataclass_field.name]
+     for cls in conversion.classes.values():
+-        if conversion.recursive_refs and issubclass(cls, BaseModel):
+-            cls.model_rebuild(
+-                force=True, _types_namespace={cls.__name__: cls, **namespace}
+-            )
++        if namespace and issubclass(cls, BaseModel):
++            cls.model_rebuild(force=True, _types_namespace=namespace)
+     rechecked: set[type[BaseModel]] = set()
+     for cls, field_name in conversion.unchecked_defaults:
+         if issubclass(cls, BaseModel):
+@@ -540,16 +553,12 @@ def _resolve_recursive_types(conversion: _Conversion) -> None:
+         dataclass_field = cls.__dataclass_fields__[field_name]  # type: ignore[attr-defined]  # ty:ignore[missing-attribute]
+         factory = dataclass_field.default_factory
+         default = factory() if callable(factory) else dataclass_field.default
+-        # A `"#"` reference in a nested dataclass stays a forward reference
+-        # to the root, so the probe needs the namespace.
+         if _default_is_valid(dataclass_field.type, default, namespace):
+             dataclass_field.metadata = MappingProxyType(
+                 {**dataclass_field.metadata, "validate_default": True}
+             )
+     for model in rechecked:
+-        model.model_rebuild(
+-            force=True, _types_namespace={model.__name__: model, **namespace}
+-        )
++        model.model_rebuild(force=True, _types_namespace=namespace)
+ 
+ 
+ def _default_is_valid(
+@@ -1215,12 +1224,7 @@ def _convert_schema(
+         ref = schema["$ref"]
+         # Handle self-reference
+         if ref == "#":
+-            conversion = _conversion.get()
+-            return ForwardRef(
+-                conversion.root_class_name
+-                or conversion.enclosing_class_name
+-                or _sanitize_name(_schema_title(schema, "Root"))
+-            )
++            return _conversion.get().root_reference()
+         if ref in resolving_refs:
+             resolved = _resolve_ref(ref, schemas)
+             if isinstance(resolved, Mapping) and (
+@@ -1748,14 +1752,14 @@ def _create_pydantic_model(
+         return conversion.reference(cache_key)  # type: ignore[return-value]  # ty:ignore[invalid-explicit-return]
+ 
+     conversion.building.add(cache_key)
+-    enclosing_class_name = conversion.enclosing_class_name
+-    conversion.enclosing_class_name = sanitized_name
++    enclosing_class = conversion.enclosing_class
++    conversion.enclosing_class = cache_key
+     try:
+         cls = _build_pydantic_model(
+             schema, sanitized_name, schemas or {}, resolving_refs
+         )
+     finally:
+-        conversion.enclosing_class_name = enclosing_class_name
++        conversion.enclosing_class = enclosing_class
+         conversion.building.discard(cache_key)
+     conversion.classes[cache_key] = cls
+     return cls
+@@ -1779,7 +1783,7 @@ def _build_pydantic_model(
+             field_type = _schema_to_type(prop_schema, schemas, resolving_refs)
+             prop_schema = {}
+         elif prop_schema.get("$ref") == "#":
+-            field_type = ForwardRef(_conversion.get().root_class_name or name)
++            field_type = _conversion.get().root_reference()
+         else:
+             field_type = _schema_to_type(prop_schema, schemas, resolving_refs)
+ 
+@@ -1865,12 +1869,12 @@ def _create_dataclass(
+         return conversion.reference(cache_key)  # type: ignore[return-value]  # ty:ignore[invalid-explicit-return]
+ 
+     conversion.building.add(cache_key)
+-    enclosing_class_name = conversion.enclosing_class_name
+-    conversion.enclosing_class_name = sanitized_name
++    enclosing_class = conversion.enclosing_class
++    conversion.enclosing_class = cache_key
+     try:
+         cls = _build_dataclass(schema, sanitized_name, schemas or {}, resolving_refs)
+     finally:
+-        conversion.enclosing_class_name = enclosing_class_name
++        conversion.enclosing_class = enclosing_class
+         conversion.building.discard(cache_key)
+     if isinstance(cls, type):
+         conversion.classes[cache_key] = cls
+@@ -1889,7 +1893,7 @@ def _build_dataclass(
+         ref = schema["$ref"]
+         if ref == "#":
+             # "#" resolves to the conversion root, not to this class.
+-            return ForwardRef(_conversion.get().root_class_name or sanitized_name)
++            return _conversion.get().root_reference()
+         if ref in resolving_refs:
+             return Any
+         schema = _resolve_ref(ref, schemas)
+@@ -1920,7 +1924,7 @@ def _build_dataclass(
+         elif prop_schema.get("$ref") == "#":
+             # A direct "#" reference points at the conversion root, which
+             # may be a different class than the one being built here.
+-            field_type = ForwardRef(_conversion.get().root_class_name or sanitized_name)
++            field_type = _conversion.get().root_reference()
+         else:
+             field_type = _schema_to_type(prop_schema, schemas, resolving_refs)
+ 
+--- a/tests/utilities/json_schema_type/test_advanced.py
++++ b/tests/utilities/json_schema_type/test_advanced.py
+@@ -1221,7 +1221,7 @@ class TestNameHandling:
+         next_field_type = get_dataclass_field(Type, "next").type
+ 
+         assert next_field_type.__origin__ is Union  # ty: ignore[missing-union-attribute]
+-        assert next_field_type.__args__[0].__forward_arg__ == "Node"  # ty: ignore[missing-union-attribute]
++        assert next_field_type.__args__[0] is Type  # ty: ignore[missing-union-attribute]
+         assert next_field_type.__args__[1] is type(None)  # ty: ignore[missing-union-attribute]
+ 
+     def test_name_caching_with_different_titles(self):
+new file mode 100644
+--- /dev/null
++++ b/tests/utilities/json_schema_type/test_root_references.py
+@@ -0,0 +1,253 @@
++"""A `"$ref": "#"` resolves to a generated class, whatever the schema's title is."""
++
++from typing import Any
++
++import pytest
++from pydantic import TypeAdapter
++
++from fastmcp import Client, Context, FastMCP
++from fastmcp.client.elicitation import ElicitResult
++from fastmcp.tools import ToolResult
++from fastmcp.utilities import json_schema_type
++from fastmcp.utilities.json_schema_type import (
++    json_schema_to_type,
++    json_schema_to_type_adapter,
++)
++
++ROOT: dict[str, Any] = {"$ref": "#"}
++TITLED_ROOT: dict[str, Any] = {**ROOT, "title": "module_function"}
++VALUE = {"value": 1}
++
++MODULE_NAMES = sorted(
++    name
++    for name in vars(json_schema_type)
++    if json_schema_type._sanitize_name(name) == name
++)
++
++
++@pytest.fixture(autouse=True)
++def isolated_caches(monkeypatch: pytest.MonkeyPatch) -> None:
++    for cache in ("_classes", "_adapters"):
++        monkeypatch.setattr(
++            json_schema_type,
++            cache,
++            json_schema_type._LRUCache(max_entries=1000, max_weight=4_000_000),
++        )
++
++
++@pytest.fixture
++def calls(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
++    """Calls made to a module function that shares its name with a schema title."""
++    recorded: list[Any] = []
++
++    def module_function(value: Any = None) -> bool:
++        recorded.append(value)
++        return True
++
++    monkeypatch.setattr(
++        json_schema_type, "module_function", module_function, raising=False
++    )
++    return recorded
++
++
++def nested(
++    reference: dict[str, Any],
++    title: str = "module_function",
++    *,
++    model: bool = False,
++) -> dict[str, Any]:
++    """An object whose nested object has a property that refers to the root."""
++    extra = {"additionalProperties": True} if model else {}
++    return {
++        "type": "object",
++        "title": title,
++        "properties": {
++            "a": {"type": "object", "properties": {"b": reference}, **extra}
++        },
++        **extra,
++    }
++
++
++REFERENCES: dict[str, tuple[dict[str, Any], Any]] = {
++    "direct": (ROOT, VALUE),
++    "titled": ({"type": "array", "items": TITLED_ROOT}, [VALUE]),
++    "array": ({"type": "array", "items": ROOT}, [VALUE]),
++    "union": ({"anyOf": [ROOT, {"type": "null"}]}, VALUE),
++    "map": ({"type": "object", "additionalProperties": ROOT}, {"k": VALUE}),
++    "positional": ({"type": "array", "prefixItems": [ROOT]}, [VALUE]),
++}
++
++
++@pytest.mark.parametrize("model", [False, True], ids=["dataclass", "pydantic"])
++@pytest.mark.parametrize("default", [False, True], ids=["value", "default"])
++@pytest.mark.parametrize("reference,value", REFERENCES.values(), ids=REFERENCES.keys())
++def test_nested_root_reference_never_calls_a_module_function(
++    calls: list[Any],
++    reference: dict[str, Any],
++    value: Any,
++    default: bool,
++    model: bool,
++) -> None:
++    if default:
++        reference = {**reference, "default": value}
++    adapter = json_schema_to_type_adapter(nested(reference, model=model))
++    adapter.validate_python({"a": {} if default else {"b": value}})
++
++    assert calls == []
++
++
++@pytest.mark.parametrize("model", [False, True], ids=["dataclass", "pydantic"])
++def test_own_default_never_calls_a_module_function(
++    calls: list[Any], model: bool
++) -> None:
++    schema = {
++        "type": "object",
++        "title": "module_function",
++        "properties": {"b": {**ROOT, "default": {"b": None}}},
++        "additionalProperties": model,
++    }
++    json_schema_to_type_adapter(schema).validate_python({})
++
++    assert calls == []
++
++
++@pytest.mark.parametrize(
++    "schema,value",
++    [
++        ({"type": "array", "items": ROOT}, [VALUE]),
++        ({"type": "object", "additionalProperties": ROOT}, {"k": VALUE}),
++        ({"title": "Doc", "type": "array", "items": TITLED_ROOT}, [VALUE]),
++        ({"anyOf": [ROOT, {"type": "null"}]}, VALUE),
++        (
++            {"type": ["object", "array"], "items": ROOT, "properties": {"a": {}}},
++            [VALUE],
++        ),
++        (
++            {"anyOf": [{"type": "object", "properties": {"b": ROOT}}]},
++            {"b": VALUE},
++        ),
++        (
++            {
++                "type": "array",
++                "items": {
++                    "type": "object",
++                    "title": "module_function",
++                    "properties": {"b": {**ROOT, "default": VALUE}},
++                },
++            },
++            [{}],
++        ),
++        (
++            {
++                "type": "object",
++                "properties": {"a": {"type": "integer"}},
++                "anyOf": [{"properties": {"b": {**ROOT, "default": VALUE}}}],
++            },
++            {"b": VALUE},
++        ),
++        (
++            {
++                "type": "object",
++                "properties": {"a": {"properties": {"b": {}}, **ROOT}},
++            },
++            {"a": VALUE},
++        ),
++    ],
++    ids=[
++        "array",
++        "map",
++        "titled_reference",
++        "union",
++        "type_list",
++        "union_branch",
++        "nested_title",
++        "union_with_properties",
++        "reference_beside_properties",
++    ],
++)
++def test_other_root_shapes_never_call_a_module_function(
++    calls: list[Any], schema: dict[str, Any], value: Any
++) -> None:
++    adapter = json_schema_to_type_adapter({"title": "module_function", **schema})
++    try:
++        adapter.validate_python(value)
++    except Exception:
++        pass
++
++    assert calls == []
++
++
++@pytest.mark.parametrize("model", [False, True], ids=["dataclass", "pydantic"])
++@pytest.mark.parametrize("title", [*MODULE_NAMES, "int", "print", "Root"])
++def test_root_reference_hydrates_root_class_for_any_title(
++    title: str, model: bool
++) -> None:
++    generated = json_schema_to_type(nested(ROOT, title, model=model))
++    result = TypeAdapter[Any](generated).validate_python({"a": {"b": {"a": None}}})
++
++    assert generated.__name__ == title
++    assert type(result.a.b) is generated
++    assert result.a.b.a is None
++
++
++def test_root_reference_default_hydrates_root_class() -> None:
++    reference = {**ROOT, "default": {"a": None}}
++    generated = json_schema_to_type(nested(reference, "Doc"))
++    result = TypeAdapter[Any](generated).validate_python({"a": {}})
++
++    assert type(result.a.b) is generated
++
++
++@pytest.mark.parametrize(
++    "schema,value",
++    [
++        ({"type": "array", "items": ROOT}, [[], [[]]]),
++        ({"type": "object", "additionalProperties": ROOT}, {"k": {}}),
++    ],
++    ids=["array", "map"],
++)
++def test_root_without_a_class_accepts_recursive_values(
++    schema: dict[str, Any], value: Any
++) -> None:
++    assert json_schema_to_type_adapter(schema).validate_python(value) == value
++
++
++async def test_client_tool_result_with_module_function_title(calls: list[Any]) -> None:
++    server = FastMCP()
++
++    @server.tool(output_schema=nested(ROOT))
++    def tree() -> ToolResult:
++        return ToolResult(structured_content={"a": {"b": {}}})
++
++    async with Client(server) as client:
++        result = await client.call_tool("tree", {})
++
++    assert calls == []
++    assert type(result.data.a.b) is type(result.data)
++
++
++async def test_client_elicitation_with_module_function_title(calls: list[Any]) -> None:
++    server = FastMCP()
++    handled: list[Any] = []
++
++    @server.tool
++    async def ask(ctx: Context) -> str:
++        response = await ctx.session.elicit_form(
++            message="Provide data",
++            requested_schema=nested({**ROOT, "default": VALUE}),
++            related_request_id=ctx.request_id,
++        )
++        return response.action
++
++    async def handler(
++        message: str, response_type: Any, params: Any, context: Any
++    ) -> ElicitResult[dict[str, Any]]:
++        handled.append(response_type)
++        return ElicitResult(action="decline")
++
++    async with Client(server, mode="legacy", elicitation_handler=handler) as client:
++        result = await client.call_tool("ask", {})
++
++    assert result.data == "decline"
++    assert len(handled) == 1
++    assert calls == []
