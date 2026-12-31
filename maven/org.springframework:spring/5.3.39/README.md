@@ -21,6 +21,7 @@ unknown
 - CVE-2026-47888
 - CVE-2026-47893
 - CVE-2026-59282
+- AIKIDO-2026-889096
 
 ## How to Apply:
 1. Clone or download the source code for org.springframework:spring
