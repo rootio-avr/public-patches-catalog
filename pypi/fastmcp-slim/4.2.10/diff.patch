@@ -1,0 +1,383 @@
+--- a/fastmcp_slim/fastmcp/server/context.py
++++ b/fastmcp_slim/fastmcp/server/context.py
+@@ -1,5 +1,7 @@
+ from __future__ import annotations
+ 
++import hashlib
++import json
+ import logging
+ import weakref
+ from collections.abc import Callable, Generator, Mapping
+@@ -789,14 +791,22 @@ class Context:
+             return session_cached
+ 
+         # For HTTP, prefer the connection's negotiated session id, then the
+-        # incoming request header.
++        # incoming request header. A 2026-07-28 request has no session, so its
++        # header can only name someone else's.
+         session_id: str | None = None
++        state_key: str | None = None
+         if connection is not None:
+             session_id = connection.session_id
+-        if session_id is None and request_ctx is not None:
++        if (
++            session_id is None
++            and request_ctx is not None
++            and not self._is_modern_protocol()
++        ):
+             request = request_ctx.request
+             if request:
+                 session_id = request.headers.get("mcp-session-id")
++            if session_id is not None:
++                state_key = _client_session_key(session_id)
+ 
+         # For STDIO/SSE/in-memory, generate a UUID.
+         if session_id is None:
+@@ -805,14 +815,38 @@ class Context:
+         # Cache on the connection (falling back to the session).
+         if connection is not None:
+             connection.state["_fastmcp_state_prefix"] = session_id
++            connection.state["_fastmcp_state_key"] = state_key
+         else:
+             session._fastmcp_state_prefix = session_id  # type: ignore[attr-defined]  # ty:ignore[missing-attribute]
++            session._fastmcp_state_key = state_key  # type: ignore[attr-defined]  # ty:ignore[missing-attribute]
+         return session_id
+ 
++    def _session_key(self) -> str:
++        """Key that session-scoped data is stored under.
++
++        This is `session_id` when the server issued it. A stateless server
++        issues none and takes the id from the request header, which the client
++        can set to anything, so that id is bound to the authenticated user.
++
++        Raises:
++            RuntimeError if no session is available.
++        """
++        session_id = self.session_id
++        request_ctx = self.request_context
++        session = request_ctx.session if request_ctx is not None else self._session
++        if session is None:
++            from fastmcp.server.dependencies import _background_task_session_key
++
++            return _background_task_session_key.get() or session_id
++        connection = getattr(session, "_connection", None)
++        if connection is not None:
++            return connection.state.get("_fastmcp_state_key") or session_id
++        return getattr(session, "_fastmcp_state_key", None) or session_id
++
+     def _session_scope_key(self) -> str | None:
+         """Key for data that follows one client across requests.
+ 
+-        On a handshake-era connection this is `session_id`. A 2026-07-28
++        On a handshake-era connection this is the session. A 2026-07-28
+         connection has no session, so the scope is the authenticated user (the
+         identity `UserSession` keys on) or, on stdio and in-memory transports,
+         the server process, which serves a single client. Returns None for an
+@@ -823,7 +857,7 @@ class Context:
+             RuntimeError if no session is available.
+         """
+         if not self._is_modern_protocol():
+-            return self.session_id
++            return self._session_key()
+ 
+         from fastmcp.server.sessions import _principal_segment, current_principal
+ 
+@@ -1149,7 +1183,7 @@ class Context:
+ 
+     def _make_state_key(self, key: str) -> str:
+         """Create session-prefixed key for state storage."""
+-        return f"{self.session_id}:{key}"
++        return f"{self._session_key()}:{key}"
+ 
+     async def set_state(
+         self, key: str, value: Any, *, serializable: bool = True
+@@ -1365,6 +1399,18 @@ def _detached_request_context(context: Context) -> ServerRequestContext:
+ _CONNECTION_LOG_LEVEL_KEY = "_fastmcp_client_log_level"
+ 
+ 
++def _client_session_key(session_id: str) -> str:
++    """Storage key for a session id the client chose, bound to its user.
++
++    The prefix keeps it apart from server-issued ids and from the `user:` keys
++    of 2026-07-28 connections.
++    """
++    from fastmcp.server.sessions import current_principal
++
++    parts = json.dumps([current_principal(), session_id]).encode()
++    return f"client:{hashlib.sha256(parts).hexdigest()}"
++
++
+ def _get_client_log_level(session: ServerSession | None) -> LoggingLevel | None:
+     """Return the minimum log level the client set with logging/setLevel, if any.
+ 
+--- a/fastmcp_slim/fastmcp/server/dependencies.py
++++ b/fastmcp_slim/fastmcp/server/dependencies.py
+@@ -243,6 +243,11 @@ _background_task_session_id: ContextVar[str | None] = ContextVar(
+     "fastmcp_background_task_session_id", default=None
+ )
+ 
++#: The storage key behind that session id, when it differs (``Context._session_key``).
++_background_task_session_key: ContextVar[str | None] = ContextVar(
++    "fastmcp_background_task_session_key", default=None
++)
++
+ 
+ class _ClientToolCall:
+     """One ``tools/call`` a client sent, until its first dispatch claims it."""
+--- a/fastmcp_slim/fastmcp/server/http.py
++++ b/fastmcp_slim/fastmcp/server/http.py
+@@ -41,6 +41,40 @@ HostOriginProtection = bool | Literal["auto"]
+ HostOriginProtectionMode = Literal["auto", "strict"]
+ 
+ 
++def _current_principal() -> str | None:
++    # `sessions` imports this module through `dependencies`.
++    from fastmcp.server.sessions import current_principal
++
++    return current_principal()
++
++
++class _SessionOwners(dict[Any, Any]):
++    """The SDK's session-owner map, also bound to FastMCP's principal.
++
++    The SDK compares client, issuer, and subject, which can't tell two users of
++    one client apart when their tokens have no subject. `current_principal`
++    narrows those tokens to the token itself.
++    """
++
++    def __setitem__(self, session_id: Any, owner: Any) -> None:
++        super().__setitem__(session_id, (owner, _current_principal()))
++
++    def get(self, session_id: Any, default: Any = None) -> Any:
++        if session_id not in self:
++            return default
++        owner, principal = self[session_id]
++        # An empty mapping never equals a caller, authenticated or not.
++        return owner if principal == _current_principal() else {}
++
++
++class FastMCPSseServerTransport(SseServerTransport):
++    """SSE transport that binds each session to FastMCP's principal."""
++
++    def __init__(self, *args: Any, **kwargs: Any) -> None:
++        super().__init__(*args, **kwargs)
++        self._session_owners = _SessionOwners()
++
++
+ class FastMCPStreamableHTTPSessionManager(StreamableHTTPSessionManager):
+     """Session manager that scopes resumability storage per transport session."""
+ 
+@@ -70,6 +104,7 @@ class FastMCPStreamableHTTPSessionManager(StreamableHTTPSessionManager):
+             retry_interval=retry_interval,
+             **session_options,
+         )
++        self._session_owners = _SessionOwners()
+ 
+     @property
+     def event_store(self) -> EventStore | None:
+@@ -542,7 +577,7 @@ def create_sse_app(
+ 
+     # FastMCP owns DNS-rebinding protection via HostOriginGuardMiddleware, as
+     # for streamable HTTP, so the SDK's own check stays disabled.
+-    sse = SseServerTransport(
++    sse = FastMCPSseServerTransport(
+         message_path,
+         security_settings=TransportSecuritySettings(
+             enable_dns_rebinding_protection=False
+--- a/fastmcp_slim/fastmcp/server/sessions.py
++++ b/fastmcp_slim/fastmcp/server/sessions.py
+@@ -153,8 +153,12 @@ def current_principal() -> str | None:
+     token = get_access_token()
+     if token is None:
+         return None
+-    components: list[str | None] = list(principal_components(token))
+-    if not token.subject:
++    client_id, issuer, subject = principal_components(token)
++    # A custom verifier may put the subject only in the claims.
++    if not subject and (claimed := (token.claims or {}).get("sub")):
++        subject = str(claimed)
++    components: list[str | None] = [client_id, issuer, subject]
++    if not subject:
+         components.append(
+             hashlib.sha256(token.token.encode("utf-8", "surrogatepass")).hexdigest()
+         )
+
+--- a/fastmcp/utilities/json_schema_type.py
++++ b/fastmcp/utilities/json_schema_type.py
+@@ -283,7 +283,8 @@ class _Conversion:
+     # than a class (a union, a `$ref`, a dict), where "#" binds to the enclosing
+     # class being built instead.
+     root_class_name: str | None
+-    enclosing_class_name: str | None = None
++    enclosing_class: tuple[str, str] | None = None
++    root_reference_name: str | None = None
+     resolved_refs: dict[str, Any] = field(default_factory=dict)
+     building: set[tuple[str, str]] = field(default_factory=set)
+     classes: dict[tuple[str, str], type] = field(default_factory=dict)
+@@ -301,6 +302,20 @@ class _Conversion:
+         self.recursive_refs[name] = key
+         return ForwardRef(name)
+ 
++    def root_reference(self) -> Any:
++        """Refer to the class that `"$ref": "#"` resolves to.
++
++        The schema chooses the class name, so a reference by that name could
++        resolve to anything in this module's globals. Like `reference`, this
++        uses a generated name that only `_resolve_recursive_types` binds.
++        """
++        if self.root_class_name is None:
++            if self.enclosing_class is None:
++                return Any
++            return self.reference(self.enclosing_class)
++        self.root_reference_name = f"_FastMCPRoot_{self.root_hash}"
++        return ForwardRef(self.root_reference_name)
++
+ 
+ _conversion: ContextVar[_Conversion] = ContextVar("json_schema_conversion")
+ 
+@@ -493,33 +508,31 @@ def _root_class_name(schema: Mapping[str, Any], name: str | None) -> str | None:
+ 
+ def _resolve_recursive_types(conversion: _Conversion) -> None:
+     """Bind recursive fields after every class in the conversion has been built."""
+-    if not conversion.recursive_refs and not conversion.unchecked_defaults:
+-        return
+-    namespace = {
+-        name: conversion.classes[key] for name, key in conversion.recursive_refs.items()
++    # A reference whose schema did not convert to a class accepts any value.
++    namespace: dict[str, Any] = {
++        name: conversion.classes.get(key, Any)
++        for name, key in conversion.recursive_refs.items()
+     }
+-    # Root references use the root's public name, including when a nested
+-    # mutually recursive class also points back to the conversion root.
+-    root_class_name = conversion.root_class_name
+-    if root_class_name is not None:
+-        for cls in conversion.classes.values():
+-            if cls.__name__ == root_class_name:
+-                namespace[root_class_name] = cls
++    if conversion.root_reference_name is not None:
++        namespace[conversion.root_reference_name] = next(
++            (
++                cls
++                for cls in conversion.classes.values()
++                if cls.__name__ == conversion.root_class_name
++            ),
++            Any,
++        )
++    if not namespace and not conversion.unchecked_defaults:
++        return
+     for cls in conversion.classes.values():
+-        if conversion.recursive_refs and is_dataclass(cls):
+-            hints = get_type_hints(
+-                cls,
+-                localns={cls.__name__: cls, **namespace},
+-                include_extras=True,
+-            )
++        if namespace and is_dataclass(cls):
++            hints = get_type_hints(cls, localns=namespace, include_extras=True)
+             cls.__annotations__.update(hints)
+             for dataclass_field in fields(cls):
+                 dataclass_field.type = hints[dataclass_field.name]
+     for cls in conversion.classes.values():
+-        if conversion.recursive_refs and issubclass(cls, BaseModel):
+-            cls.model_rebuild(
+-                force=True, _types_namespace={cls.__name__: cls, **namespace}
+-            )
++        if namespace and issubclass(cls, BaseModel):
++            cls.model_rebuild(force=True, _types_namespace=namespace)
+     rechecked: set[type[BaseModel]] = set()
+     for cls, field_name in conversion.unchecked_defaults:
+         if issubclass(cls, BaseModel):
+@@ -540,16 +553,12 @@ def _resolve_recursive_types(conversion: _Conversion) -> None:
+         dataclass_field = cls.__dataclass_fields__[field_name]  # type: ignore[attr-defined]  # ty:ignore[missing-attribute]
+         factory = dataclass_field.default_factory
+         default = factory() if callable(factory) else dataclass_field.default
+-        # A `"#"` reference in a nested dataclass stays a forward reference
+-        # to the root, so the probe needs the namespace.
+         if _default_is_valid(dataclass_field.type, default, namespace):
+             dataclass_field.metadata = MappingProxyType(
+                 {**dataclass_field.metadata, "validate_default": True}
+             )
+     for model in rechecked:
+-        model.model_rebuild(
+-            force=True, _types_namespace={model.__name__: model, **namespace}
+-        )
++        model.model_rebuild(force=True, _types_namespace=namespace)
+ 
+ 
+ def _default_is_valid(
+@@ -1215,12 +1224,7 @@ def _convert_schema(
+         ref = schema["$ref"]
+         # Handle self-reference
+         if ref == "#":
+-            conversion = _conversion.get()
+-            return ForwardRef(
+-                conversion.root_class_name
+-                or conversion.enclosing_class_name
+-                or _sanitize_name(_schema_title(schema, "Root"))
+-            )
++            return _conversion.get().root_reference()
+         if ref in resolving_refs:
+             resolved = _resolve_ref(ref, schemas)
+             if isinstance(resolved, Mapping) and (
+@@ -1748,14 +1752,14 @@ def _create_pydantic_model(
+         return conversion.reference(cache_key)  # type: ignore[return-value]  # ty:ignore[invalid-explicit-return]
+ 
+     conversion.building.add(cache_key)
+-    enclosing_class_name = conversion.enclosing_class_name
+-    conversion.enclosing_class_name = sanitized_name
++    enclosing_class = conversion.enclosing_class
++    conversion.enclosing_class = cache_key
+     try:
+         cls = _build_pydantic_model(
+             schema, sanitized_name, schemas or {}, resolving_refs
+         )
+     finally:
+-        conversion.enclosing_class_name = enclosing_class_name
++        conversion.enclosing_class = enclosing_class
+         conversion.building.discard(cache_key)
+     conversion.classes[cache_key] = cls
+     return cls
+@@ -1779,7 +1783,7 @@ def _build_pydantic_model(
+             field_type = _schema_to_type(prop_schema, schemas, resolving_refs)
+             prop_schema = {}
+         elif prop_schema.get("$ref") == "#":
+-            field_type = ForwardRef(_conversion.get().root_class_name or name)
++            field_type = _conversion.get().root_reference()
+         else:
+             field_type = _schema_to_type(prop_schema, schemas, resolving_refs)
+ 
+@@ -1865,12 +1869,12 @@ def _create_dataclass(
+         return conversion.reference(cache_key)  # type: ignore[return-value]  # ty:ignore[invalid-explicit-return]
+ 
+     conversion.building.add(cache_key)
+-    enclosing_class_name = conversion.enclosing_class_name
+-    conversion.enclosing_class_name = sanitized_name
++    enclosing_class = conversion.enclosing_class
++    conversion.enclosing_class = cache_key
+     try:
+         cls = _build_dataclass(schema, sanitized_name, schemas or {}, resolving_refs)
+     finally:
+-        conversion.enclosing_class_name = enclosing_class_name
++        conversion.enclosing_class = enclosing_class
+         conversion.building.discard(cache_key)
+     if isinstance(cls, type):
+         conversion.classes[cache_key] = cls
+@@ -1889,7 +1893,7 @@ def _build_dataclass(
+         ref = schema["$ref"]
+         if ref == "#":
+             # "#" resolves to the conversion root, not to this class.
+-            return ForwardRef(_conversion.get().root_class_name or sanitized_name)
++            return _conversion.get().root_reference()
+         if ref in resolving_refs:
+             return Any
+         schema = _resolve_ref(ref, schemas)
+@@ -1920,7 +1924,7 @@ def _build_dataclass(
+         elif prop_schema.get("$ref") == "#":
+             # A direct "#" reference points at the conversion root, which
+             # may be a different class than the one being built here.
+-            field_type = ForwardRef(_conversion.get().root_class_name or sanitized_name)
++            field_type = _conversion.get().root_reference()
+         else:
+             field_type = _schema_to_type(prop_schema, schemas, resolving_refs)
+ 
