@@ -617,3 +617,1813 @@ Last-Update: 2026-06-23
 +|               onerror="alert(1)"
 +|               src="1"
 +|             "-->"
+
+--- a/http2/frame.go
++++ b/http2/frame.go
+@@ -1531,7 +1531,8 @@
+ 	mh := &MetaHeadersFrame{
+ 		HeadersFrame: hf,
+ 	}
+-	var remainSize = fr.maxHeaderListSize()
++	var headersRemainSize = fr.maxHeaderListSize()
++	var trailersRemainSize = fr.maxHeaderListSize()
+ 	var sawRegular bool
+ 
+ 	var invalid error // pseudo header field errors
+@@ -1563,14 +1564,29 @@
+ 			return
+ 		}
+ 
+-		size := hf.Size()
+-		if size > remainSize {
++		var remainSize *uint32
++		var size uint32
++		if hf.Name == "trailer" {
++			remainSize = &trailersRemainSize
++			fieldCount := strings.Count(hf.Value, ",") + 1
++			// Rather than actually constructing hpack.HeaderField for each
++			// trailer field and cumulatively adding its Size, just do the math
++			// manually to avoid unnecessary work. This does make it so
++			// whitespaces after comma are counted against the budget, but that
++			// should be innocuous.
++			size = uint32(len(hf.Value)-fieldCount+1) + uint32(fieldCount)*hpack.HeaderField{}.Size()
++		} else {
++			remainSize = &headersRemainSize
++			size = hf.Size()
++		}
++		if size > *remainSize {
+ 			hdec.SetEmitEnabled(false)
+ 			mh.Truncated = true
+-			remainSize = 0
++			headersRemainSize = 0
++			trailersRemainSize = 0
+ 			return
+ 		}
+-		remainSize -= size
++		*remainSize -= size
+ 
+ 		mh.Fields = append(mh.Fields, hf)
+ 	})
+@@ -1586,10 +1602,10 @@
+ 		// skip parsing the fragment and close the connection.
+ 		//
+ 		// "Too much" is either any CONTINUATION frame after we've already
+-		// exceeded the max header list size (in which case remainSize is 0),
+-		// or a frame whose encoded size is more than twice the remaining
+-		// header list bytes we're willing to accept.
+-		if int64(len(frag)) > int64(2*remainSize) {
++		// exceeded the max header list size (if so, both budgets are 0), or a
++		// frame whose encoded size is more than twice the remaining header
++		// list bytes we're willing to accept.
++		if int64(len(frag)) > 2*int64(headersRemainSize+trailersRemainSize) {
+ 			if VerboseLogs {
+ 				log.Printf("http2: header list too large")
+ 			}
+--- a/http2/frame_test.go
++++ b/http2/frame_test.go
+@@ -927,6 +927,15 @@
+ 
+ 	oneKBString := strings.Repeat("a", 1<<10)
+ 
++	// A Trailer declaration of 20 fields: ~250 bytes on the wire, but ~900
++	// bytes by our accounting since we add 32 bytes for each entry in
++	// Request.Trailer.
++	var trailerNames []string
++	for i := 0; i < 20; i++ {
++		trailerNames = append(trailerNames, fmt.Sprintf("x-trailer-%d", i))
++	}
++	trailerDecl := strings.Join(trailerNames, ",")
++
+ 	tests := [...]struct {
+ 		name              string
+ 		w                 func(*Framer)
+@@ -1069,6 +1078,29 @@
+ 			w:             func(f *Framer) { write(f, encodeHeaderRaw(t, "key", "bad_null\x00")) },
+ 			want:          streamError(1, ErrCodeProtocol),
+ 			wantErrReason: `invalid header field value for "key"`,
++		},
++		13: {
++			name: "trailer_declaration_okay",
++			w: func(f *Framer) {
++				write(f, encodeHeaderRaw(t, ":method", "GET", ":path", "/", "trailer", trailerDecl))
++			},
++			maxHeaderListSize: 1024,
++			want: want(FlagHeadersEndHeaders, 193,
++				":method", "GET",
++				":path", "/",
++				"trailer", trailerDecl,
++			),
++		},
++		14: {
++			name: "trailer_declaration_truncated",
++			w: func(f *Framer) {
++				write(f, encodeHeaderRaw(t, ":method", "GET", ":path", "/", "trailer", trailerDecl))
++			},
++			maxHeaderListSize: 512,
++			want: truncated(want(FlagHeadersEndHeaders, 193,
++				":method", "GET",
++				":path", "/",
++			)),
+ 		},
+ 	}
+ 	for i, tt := range tests {
+
+--- a/http2/transport.go
++++ b/http2/transport.go
+@@ -2554,18 +2554,46 @@
+ 		return nil, nil
+ 	}
+ 
++	// Delete various headers that might mess up framing for HTTP/1. This is
++	// not a problem for HTTP/2, but someone might use HTTP/2 transport as a
++	// reverse proxy which forwards the response to an HTTP/1 client. Our
++	// HTTP/1 client transport will properly reject improper headers such as
++	// multiple conflicting Content-Length headers, but other implementations
++	// might not.
++	// TODO: just reject such responses? We deleted them for compatibility
++	// since this was done in a security fix (go.dev/issue/81115). However,
++	// rejecting them seems entirely reasonable and relatively safe.
++
++	// Connection-specific header fields must not appear in an HTTP/2 message,
++	// and any message containing them is malformed. RFC 9113, Section 8.2.2.
++	for _, k := range connHeaders {
++		delete(res.Header, k)
++	}
+ 	res.ContentLength = -1
+-	if clens := res.Header["Content-Length"]; len(clens) == 1 {
+-		if cl, err := strconv.ParseUint(clens[0], 10, 63); err == nil {
+-			res.ContentLength = int64(cl)
++	if clens, ok := res.Header["Content-Length"]; ok {
++		// Repeated Content-Length values may be collapsed into one only if
++		// they are identical per RFC 9110 Section 8.6.
++		// No need to trim whitespace, HTTP/2 header values must not have
++		// extraneous whitespace per RFC 9113 Section 8.2.1.
++		// Non-canonical headers are already rejected by our framer at this
++		// point.
++		conflicting := false
++		for _, clen := range clens[1:] {
++			if clen != clens[0] {
++				conflicting = true
++				break
++			}
++		}
++		cl, err := strconv.ParseUint(clens[0], 10, 63)
++		if conflicting || err != nil {
++			delete(res.Header, "Content-Length")
+ 		} else {
+-			// TODO: care? unlike http/1, it won't mess up our framing, so it's
+-			// more safe smuggling-wise to ignore.
++			res.Header["Content-Length"] = clens[:1]
++			res.ContentLength = int64(cl)
+ 		}
+-	} else if len(clens) > 1 {
+-		// TODO: care? unlike http/1, it won't mess up our framing, so it's
+-		// more safe smuggling-wise to ignore.
+-	} else if f.StreamEnded() && !cs.isHead {
++	}
++
++	if res.ContentLength < 0 && f.StreamEnded() && !cs.isHead {
+ 		res.ContentLength = 0
+ 	}
+ 
+--- a/http2/transport_test.go
++++ b/http2/transport_test.go
+@@ -2091,6 +2091,133 @@
+ 	}
+ }
+ 
++// TestTransportResponseContentLength checks that a Content-Length we cannot
++// validate is dropped from the response rather than passed on to the caller,
++// who may be forwarding it to an HTTP/1 endpoint.
++func TestTransportResponseContentLength(t *testing.T) {
++	tests := []struct {
++		name     string
++		clValues []string
++		wantLen  int // -1 means the header is expected to be dropped.
++	}{
++		{name: "single value", clValues: []string{"3"}, wantLen: 3},
++		{name: "identical duplicate values", clValues: []string{"3", "3", "3"}, wantLen: 3},
++		{name: "different duplicate values", clValues: []string{"3", "1", "3"}, wantLen: -1},
++		{name: "extraneous whitespace", clValues: []string{" 3"}, wantLen: -1},
++		{name: "identical duplicate values with extraneous whitespace", clValues: []string{"3", "3", " 3"}, wantLen: -1},
++		{name: "plus sign", clValues: []string{"+3"}, wantLen: -1},
++		{name: "non-numeric", clValues: []string{"abc"}, wantLen: -1},
++		{name: "empty value", clValues: []string{""}, wantLen: -1},
++		{name: "no header", wantLen: -1},
++	}
++	for _, tt := range tests {
++		tt := tt
++		t.Run(tt.name, func(t *testing.T) {
++			tc := newTestClientConn(t)
++			tc.greet()
++
++			req, _ := http.NewRequest("GET", "https://dummy.tld/", nil)
++			rt := tc.roundTrip(req)
++
++			headers := []string{":status", "200"}
++			for _, val := range tt.clValues {
++				headers = append(headers, "content-length", val)
++			}
++			tc.wantFrameType(FrameHeaders)
++			tc.writeHeaders(HeadersFrameParam{
++				StreamID:      rt.streamID(),
++				EndHeaders:    true,
++				BlockFragment: tc.makeHeaderBlockFragment(headers...),
++			})
++			n := tt.wantLen
++			if n < 1 {
++				n = 1
++			}
++			body := bytes.Repeat([]byte("a"), n)
++			tc.writeData(rt.streamID(), true, body)
++
++			res := rt.response()
++			rt.wantBody(body)
++
++			if res.ContentLength != int64(tt.wantLen) {
++				t.Errorf("got ContentLength = %d, want %d", res.ContentLength, tt.wantLen)
++			}
++			var wantHeader []string
++			if tt.wantLen >= 0 {
++				wantHeader = []string{strconv.FormatInt(int64(tt.wantLen), 10)}
++			}
++			got := res.Header["Content-Length"]
++			if len(got) != len(wantHeader) || (len(got) > 0 && got[0] != wantHeader[0]) {
++				t.Errorf("got Header[%q] = %q, want %q", "Content-Length", got, wantHeader)
++			}
++		})
++	}
++}
++
++// TestTransportResponseConnHeaders checks that connection-related headers,
++// which are not valid in HTTP/2 and which an HTTP/1 endpoint may use for
++// framing, are dropped from the response.
++func TestTransportResponseConnHeaders(t *testing.T) {
++	tests := []struct {
++		name       string
++		fields     []string
++		wantHeader http.Header
++	}{
++		{
++			name:       "unaffected header",
++			fields:     []string{"content-type", "text/plain"},
++			wantHeader: http.Header{"Content-Type": {"text/plain"}},
++		},
++		{
++			name:   "transfer-encoding",
++			fields: []string{"transfer-encoding", "chunked"},
++		},
++		{
++			name:   "transfer-encoding alongside content-length",
++			fields: []string{"content-length", "-1", "transfer-encoding", "chunked"},
++		},
++		{
++			name:   "connection and keep-alive",
++			fields: []string{"connection", "keep-alive", "keep-alive", "timeout=5"},
++		},
++		{
++			name:   "proxy-connection",
++			fields: []string{"proxy-connection", "keep-alive"},
++		},
++		{
++			name:   "upgrade",
++			fields: []string{"upgrade", "websocket"},
++		},
++	}
++	for _, tt := range tests {
++		tt := tt
++		t.Run(tt.name, func(t *testing.T) {
++			tc := newTestClientConn(t)
++			tc.greet()
++
++			req, _ := http.NewRequest("GET", "https://dummy.tld/", nil)
++			rt := tc.roundTrip(req)
++
++			headers := []string{":status", "200"}
++			headers = append(headers, tt.fields...)
++			tc.wantFrameType(FrameHeaders)
++			tc.writeHeaders(HeadersFrameParam{
++				StreamID:      rt.streamID(),
++				EndHeaders:    true,
++				BlockFragment: tc.makeHeaderBlockFragment(headers...),
++			})
++			tc.writeData(rt.streamID(), true, []byte("body"))
++
++			res := rt.response()
++			rt.wantBody([]byte("body"))
++
++			if len(res.Header) != len(tt.wantHeader) || (len(tt.wantHeader) > 0 && !reflect.DeepEqual(res.Header, tt.wantHeader)) {
++				t.Errorf("got Header = %q, want %q", res.Header, tt.wantHeader)
++			}
++		})
++	}
++}
++
+ // golang.org/issue/14048
+ // golang.org/issue/64766
+ func TestTransportFailsOnInvalidHeadersAndTrailers(t *testing.T) {
+
+--- a/http2/server.go
++++ b/http2/server.go
+@@ -678,7 +678,8 @@
+ 	// immutable:
+ 	sc        *serverConn
+ 	id        uint32
+-	body      *pipe       // non-nil if expecting DATA frames
++	body      *pipe // non-nil if expecting DATA frames
++	reqBody   *requestBody
+ 	cw        closeWaiter // closed wait stream transitions to closed state
+ 	ctx       context.Context
+ 	cancelCtx func()
+@@ -1689,10 +1690,6 @@
+ 		}
+ 	}
+ 	if p := st.body; p != nil {
+-		// Return any buffered unread bytes worth of conn-level flow control.
+-		// See golang.org/issue/16481
+-		sc.sendWindowUpdate(nil, p.Len())
+-
+ 		p.CloseWithError(err)
+ 	}
+ 	if e, ok := err.(StreamError); ok {
+@@ -2044,7 +2041,7 @@
+ 	if st.reqTrailer != nil {
+ 		st.trailer = make(http.Header)
+ 	}
+-	st.body = req.Body.(*requestBody).pipe // may be nil
++	st.body = st.reqBody.pipe // may be nil
+ 	st.declBodyBytes = req.ContentLength
+ 
+ 	handler := sc.handler.ServeHTTP
+@@ -2067,7 +2064,7 @@
+ 		st.readDeadline = sc.srv.afterFunc(sc.hs.ReadTimeout, st.onReadTimeout)
+ 	}
+ 
+-	return sc.scheduleHandler(id, rw, req, handler)
++	return sc.scheduleHandler(st, rw, req, handler)
+ }
+ 
+ func (sc *serverConn) upgradeRequest(req *http.Request) {
+@@ -2231,7 +2228,7 @@
+ 		} else {
+ 			req.ContentLength = -1
+ 		}
+-		req.Body.(*requestBody).pipe = &pipe{
++		st.reqBody.pipe = &pipe{
+ 			b: &dataBuffer{expected: req.ContentLength},
+ 		}
+ 	}
+@@ -2294,7 +2291,7 @@
+ 		requestURI = rp.path
+ 	}
+ 
+-	body := &requestBody{
++	st.reqBody = &requestBody{
+ 		conn:          sc,
+ 		stream:        st,
+ 		needsContinue: needsContinue,
+@@ -2310,7 +2307,7 @@
+ 		ProtoMinor: 0,
+ 		TLS:        tlsState,
+ 		Host:       rp.authority,
+-		Body:       body,
++		Body:       st.reqBody,
+ 		Trailer:    trailer,
+ 	}
+ 	req = req.WithContext(st.ctx)
+@@ -2336,11 +2333,12 @@
+ 	rw       *responseWriter
+ 	req      *http.Request
+ 	handler  func(http.ResponseWriter, *http.Request)
++	body     *pipe
+ }
+ 
+ // scheduleHandler starts a handler goroutine,
+ // or schedules one to start as soon as an existing handler finishes.
+-func (sc *serverConn) scheduleHandler(streamID uint32, rw *responseWriter, req *http.Request, handler func(http.ResponseWriter, *http.Request)) error {
++func (sc *serverConn) scheduleHandler(st *stream, rw *responseWriter, req *http.Request, handler func(http.ResponseWriter, *http.Request)) error {
+ 	sc.serveG.check()
+ 	maxHandlers := sc.advMaxStreams
+ 	if sc.curHandlers < maxHandlers {
+@@ -2352,10 +2350,11 @@
+ 		return sc.countError("too_many_early_resets", ConnectionError(ErrCodeEnhanceYourCalm))
+ 	}
+ 	sc.unstartedHandlers = append(sc.unstartedHandlers, unstartedHandler{
+-		streamID: streamID,
++		streamID: st.id,
+ 		rw:       rw,
+ 		req:      req,
+ 		handler:  handler,
++		body:     st.body,
+ 	})
+ 	return nil
+ }
+@@ -2369,6 +2368,10 @@
+ 		u := sc.unstartedHandlers[i]
+ 		if sc.streams[u.streamID] == nil {
+ 			// This stream was reset before its goroutine had a chance to start.
++			if u.body != nil {
++				u.body.BreakWithError(errClosedBody)
++				sc.sendWindowUpdate(nil, u.body.Len())
++			}
+ 			continue
+ 		}
+ 		if sc.curHandlers >= maxHandlers {
+@@ -2391,6 +2394,12 @@
+ 	didPanic := true
+ 	defer func() {
+ 		rw.rws.stream.cancelCtx()
++		if b := rw.rws.stream.reqBody; b != nil {
++			// Closing the body refunds flow control credit for any unconsumed data.
++			// (reqBody is nil for Upgrade: h2c requests, but those do not use flow
++			// control for the request body.)
++			b.Close()
++		}
+ 		if req.MultipartForm != nil {
+ 			req.MultipartForm.RemoveAll()
+ 		}
+@@ -2489,7 +2498,7 @@
+ func (sc *serverConn) noteBodyRead(st *stream, n int) {
+ 	sc.serveG.check()
+ 	sc.sendWindowUpdate(nil, n) // conn-level
+-	if st.state != stateHalfClosedRemote && st.state != stateClosed {
++	if st != nil && st.state != stateHalfClosedRemote && st.state != stateClosed {
+ 		// Don't send this WINDOW_UPDATE if the stream is closed
+ 		// remotely.
+ 		sc.sendWindowUpdate(st, n)
+@@ -2537,6 +2546,9 @@
+ 	b.closeOnce.Do(func() {
+ 		if b.pipe != nil {
+ 			b.pipe.BreakWithError(errClosedBody)
++			if unread := b.pipe.Len(); unread > 0 {
++				b.conn.noteBodyReadFromHandler(nil, unread, errClosedBody)
++			}
+ 		}
+ 	})
+ 	return nil
+--- a/http2/server_test.go
++++ b/http2/server_test.go
+@@ -3645,6 +3645,171 @@
+ 	})
+ }
+ 
++func TestServerResetStreamUnreadBody(t *testing.T) {
++	const size = inflowMinRefresh // enough to trigger flow control return
++
++	// postHeaders opens stream id with a request body.
++	postHeaders := func(st *serverTester, id uint32) {
++		st.writeHeaders(HeadersFrameParam{
++			StreamID:      id,
++			BlockFragment: st.encodeHeader(":method", "POST"),
++			EndHeaders:    true,
++		})
++	}
++
++	t.Run("read_after_reset", func(t *testing.T) {
++		started := make(chan struct{})
++		readBody := make(chan struct{})
++		done := make(chan struct{})
++		st := newServerTester(t, func(w http.ResponseWriter, r *http.Request) {
++			defer close(done)
++			close(started)
++			<-readBody
++			io.ReadAll(r.Body)
++		})
++		defer st.Close()
++
++		st.greet()
++		postHeaders(st, 1)
++		<-started
++		st.writeData(1, false, make([]byte, size))
++		st.writeRSTStream(1, ErrCodeCancel)
++		st.sync()
++
++		// The handler reads the body after the stream has been reset.
++		close(readBody)
++		<-done
++		st.wantWindowUpdate(0, size)
++
++		// Handler exited; no second refund.
++		st.wantIdle()
++	})
++
++	t.Run("exit_without_reading", func(t *testing.T) {
++		started := make(chan struct{})
++		exit := make(chan struct{})
++		st := newServerTester(t, func(w http.ResponseWriter, r *http.Request) {
++			close(started)
++			<-exit
++		})
++		defer st.Close()
++
++		st.greet()
++		postHeaders(st, 1)
++		<-started
++		st.writeData(1, false, make([]byte, size))
++		st.writeRSTStream(1, ErrCodeCancel)
++		st.sync()
++
++		// The handler exits without reading the body. Flow control is returned on exit.
++		close(exit)
++		st.wantWindowUpdate(0, size)
++		st.wantIdle()
++	})
++
++	t.Run("read_after_handler_exit", func(t *testing.T) {
++		reqc := make(chan *http.Request, 1)
++		exit := make(chan struct{})
++		st := newServerTester(t, func(w http.ResponseWriter, r *http.Request) {
++			reqc <- r
++			<-exit
++		})
++		defer st.Close()
++
++		st.greet()
++		postHeaders(st, 1)
++		req := <-reqc
++		st.writeData(1, false, make([]byte, size))
++		st.sync()
++
++		// The handler exits without reading the body.
++		close(exit)
++
++		// Flow control is returned when the handler exits.
++		st.wantUnorderedFrames(
++			func(f *WindowUpdateFrame) bool {
++				return f.StreamID == 0 && f.Increment == size
++			},
++			func(f *HeadersFrame) bool {
++				return f.StreamID == 1 && f.StreamEnded()
++			},
++			func(f *RSTStreamFrame) bool {
++				return f.StreamID == 1 && f.ErrCode == ErrCodeNo
++			},
++		)
++
++		// Reading the body after the handler exits must not cause a double refund.
++		io.ReadAll(req.Body)
++		st.wantIdle()
++	})
++
++	t.Run("unstarted_handler", func(t *testing.T) {
++		started := make(chan struct{}, 2)
++		unblock := make(chan struct{})
++		st := newServerTester(t, func(w http.ResponseWriter, r *http.Request) {
++			started <- struct{}{}
++			<-unblock
++		}, func(s *Server) {
++			s.MaxConcurrentStreams = 1
++		})
++		defer st.Close()
++
++		st.greet()
++
++		// Stream 1 uses the single handler slot.
++		st.writeHeaders(HeadersFrameParam{
++			StreamID:      1,
++			BlockFragment: st.encodeHeader(),
++			EndStream:     true,
++			EndHeaders:    true,
++		})
++		<-started
++
++		// Reset stream 1 so the client can open another stream without
++		// exceeding the concurrent stream limit.
++		st.writeRSTStream(1, ErrCodeCancel)
++
++		// Stream 3 is queued in unstartedHandlers because the handler for
++		// stream 1 is still executing.
++		postHeaders(st, 3)
++		st.writeData(3, false, make([]byte, size))
++		st.writeRSTStream(3, ErrCodeCancel)
++		st.sync()
++		st.wantIdle()
++
++		// Stream 1 handler exits. Stream 3 is removed from unstartedHandlers
++		// and its flow control is returned.
++		close(unblock)
++		st.wantWindowUpdate(0, size)
++		st.wantIdle()
++	})
++
++	// Same thing as exit_without_reading, but some imaginary middleware
++	// replaced Request.Body first.
++	t.Run("middleware_replaces_body", func(t *testing.T) {
++		replaced := make(chan struct{})
++		exit := make(chan struct{})
++		st := newServerTester(t, func(w http.ResponseWriter, r *http.Request) {
++			// Wrap r.Body like some middleware might.
++			r.Body = http.MaxBytesReader(w, r.Body, 1000)
++			close(replaced)
++			<-exit
++		})
++		defer st.Close()
++
++		st.greet()
++		postHeaders(st, 1)
++		<-replaced
++		st.writeData(1, false, make([]byte, size))
++		st.writeRSTStream(1, ErrCodeCancel)
++		st.sync()
++
++		close(exit)
++		st.wantWindowUpdate(0, size)
++		st.wantIdle()
++	})
++}
++
+ func TestServerIdleTimeout(t *testing.T) {
+ 	if testing.Short() {
+ 		t.Skip("skipping in short mode")
+@@ -4105,9 +4270,21 @@
+ 		}
+ 	}
+ 
++	st.wantHeaders(wantHeader{
++		streamID:  1,
++		endStream: true,
++	})
++
+ 	// Writing data after the stream is reset immediately returns flow control credit.
+ 	st.writeData(1, false, content[windowSize/2:])
+-	st.wantWindowUpdate(0, windowSize/2)
++	st.wantUnorderedFrames(
++		func(f *WindowUpdateFrame) bool {
++			return f.StreamID == 0 && f.Increment == windowSize/2
++		},
++		func(f *RSTStreamFrame) bool {
++			return f.StreamID == 1 && f.ErrCode == ErrCodeStreamClosed
++		},
++	)
+ 
+ 	if err := <-errc; err != nil {
+ 		t.Error(err)
+
+--- a/http2/flow.go
++++ b/http2/flow.go
+@@ -10,6 +10,9 @@
+ // flow control window update.
+ const inflowMinRefresh = 4 << 10
+ 
++// maxFlowWindow is the maximum size of a flow control window.
++const maxFlowWindow = (1 << 31) - 1
++
+ // inflow accounts for an inbound flow control window.
+ // It tracks both the latest window sent to the peer (used for enforcement)
+ // and the accumulated unsent window.
+@@ -74,47 +77,102 @@
+ 	return true
+ }
+ 
+-// outflow is the outbound flow control window's size.
++// connOutflow is connection-level outbound flow control.
++type connOutflow struct {
++	initial int32 // SETTINGS_INITIAL_WINDOW_SIZE, changes with settings updates
++	n       int32 // connection-level flow control window
++	flowErr bool  // set when a flow control error is encountered
++}
++
++func (f *connOutflow) init() {
++	f.initial = initialWindowSize // initial stream window size
++	f.n = initialWindowSize       // current connection window size
++}
++
++func (f *connOutflow) changeInitialWindowSize(size int64) bool {
++	if size > maxFlowWindow {
++		f.flowErr = true
++		return false
++	}
++	f.initial = int32(size)
++	return true
++}
++
++func (f *connOutflow) add(n int32) bool {
++	sum := int64(f.n) + int64(n)
++	if sum > maxFlowWindow {
++		f.flowErr = true
++		return false
++	}
++	f.n += n
++	return true
++}
++
++// outflow is the stream-level outbound flow control window's size.
+ type outflow struct {
+ 	_ incomparable
+ 
+-	// n is the number of DATA bytes we're allowed to send.
+-	// An outflow is kept both on a conn and a per-stream.
+-	n int32
++	// delta is the difference between the stream's flow control window and
++	// the connection's initial window size (conn.initial).
++	//
++	// Another view is that delta is the number of flow control bytes provided to this
++	// stream in WINDOW_UPDATE frames, less the number of bytes sent on the stream.
++	delta int32
+ 
+ 	// conn points to the shared connection-level outflow that is
+-	// shared by all streams on that conn. It is nil for the outflow
+-	// that's on the conn directly.
+-	conn *outflow
++	// shared by all streams on that conn.
++	conn *connOutflow
+ }
+ 
+-func (f *outflow) setConnFlow(cf *outflow) { f.conn = cf }
+-
+-func (f *outflow) available() int32 {
+-	n := f.n
+-	if f.conn != nil && f.conn.n < n {
+-		n = f.conn.n
++func (f *outflow) available() (int32, bool) {
++	if f.conn == nil {
++		return maxFlowWindow, true // only happens in tests
+ 	}
+-	return n
++	if f.conn.flowErr {
++		// Block all sending once any stream observes a flow control error.
++		return 0, false
++	}
++	n := int64(f.conn.initial) + int64(f.delta)
++	if n > maxFlowWindow {
++		f.conn.flowErr = true
++		return 0, false
++	}
++	if int32(n) < f.conn.n {
++		return int32(n), true
++	}
++	return f.conn.n, true
+ }
+ 
+ func (f *outflow) take(n int32) {
+-	if n > f.available() {
++	if f.conn == nil {
++		return // only happens in tests
++	}
++	avail, _ := f.available()
++	if n > avail {
+ 		panic("internal error: took too much")
+ 	}
+-	f.n -= n
+-	if f.conn != nil {
+-		f.conn.n -= n
+-	}
++	f.delta -= n
++	f.conn.n -= n
+ }
+ 
+ // add adds n bytes (positive or negative) to the flow control window.
+ // It returns false if the sum would exceed 2^31-1.
+ func (f *outflow) add(n int32) bool {
+-	sum := f.n + n
+-	if (sum > n) == (f.n > 0) {
+-		f.n = sum
+-		return true
++	if f.conn == nil {
++		return true // only happens in tests
+ 	}
+-	return false
++	avail := int64(f.conn.initial) + int64(f.delta)
++	if avail > maxFlowWindow {
++		// An earlier change to the initial window pushed this stream over the limit.
++		// This is a connection-level flow control error.
++		f.conn.flowErr = true
++		return false
++	}
++	if avail+int64(n) > maxFlowWindow {
++		// This update would push the stream over the limit.
++		// This is a stream-level flow control error.
++		return false
++	}
++	f.delta += n
++	return true
+ }
+--- a/http2/flow_test.go
++++ b/http2/flow_test.go
+@@ -60,43 +60,42 @@
+ 
+ func TestOutFlow(t *testing.T) {
+ 	var st outflow
+-	var conn outflow
++	var conn connOutflow
++	st.conn = &conn
+ 	st.add(3)
+ 	conn.add(2)
+ 
+-	if got, want := st.available(), int32(3); got != want {
+-		t.Errorf("available = %d; want %d", got, want)
++	if got, ok := st.available(); !ok || got != 2 {
++		t.Errorf("available = %d, %v; want 2, true", got, ok)
+ 	}
+-	st.setConnFlow(&conn)
+-	if got, want := st.available(), int32(2); got != want {
+-		t.Errorf("after parent setup, available = %d; want %d", got, want)
+-	}
+ 
+ 	st.take(2)
+-	if got, want := conn.available(), int32(0); got != want {
++	if got, want := conn.n, int32(0); got != want {
+ 		t.Errorf("after taking 2, conn = %d; want %d", got, want)
+ 	}
+-	if got, want := st.available(), int32(0); got != want {
+-		t.Errorf("after taking 2, stream = %d; want %d", got, want)
++	if got, ok := st.available(); !ok || got != 0 {
++		t.Errorf("after taking 2, stream = %d, %v; want 0, true", got, ok)
+ 	}
+ }
+ 
+ func TestOutFlowAdd(t *testing.T) {
+ 	var f outflow
++	f.conn = &connOutflow{}
++	f.conn.add(1<<31 - 1)
+ 	if !f.add(1) {
+ 		t.Fatal("failed to add 1")
+ 	}
+ 	if !f.add(-1) {
+ 		t.Fatal("failed to add -1")
+ 	}
+-	if got, want := f.available(), int32(0); got != want {
+-		t.Fatalf("size = %d; want %d", got, want)
++	if got, ok := f.available(); !ok || got != 0 {
++		t.Fatalf("size = %d, %v; want 0, true", got, ok)
+ 	}
+ 	if !f.add(1<<31 - 1) {
+ 		t.Fatal("failed to add 2^31-1")
+ 	}
+-	if got, want := f.available(), int32(1<<31-1); got != want {
+-		t.Fatalf("size = %d; want %d", got, want)
++	if got, ok := f.available(); !ok || got != 1<<31-1 {
++		t.Fatalf("size = %d, %v; want %d, true", got, ok, 1<<31-1)
+ 	}
+ 	if f.add(1) {
+ 		t.Fatal("adding 1 to max shouldn't be allowed")
+@@ -105,6 +104,8 @@
+ 
+ func TestOutFlowAddOverflow(t *testing.T) {
+ 	var f outflow
++	f.conn = &connOutflow{}
++	f.conn.add(1<<31 - 1)
+ 	if !f.add(0) {
+ 		t.Fatal("failed to add 0")
+ 	}
+@@ -126,14 +127,14 @@
+ 	if !f.add(-3) {
+ 		t.Fatal("failed to add -3")
+ 	}
+-	if got, want := f.available(), int32(-2); got != want {
+-		t.Fatalf("size = %d; want %d", got, want)
++	if got, ok := f.available(); !ok || got != -2 {
++		t.Fatalf("size = %d, %v; want -2, true", got, ok)
+ 	}
+ 	if !f.add(1<<31 - 1) {
+ 		t.Fatal("failed to add 2^31-1")
+ 	}
+-	if got, want := f.available(), int32(1+-3+(1<<31-1)); got != want {
+-		t.Fatalf("size = %d; want %d", got, want)
++	if got, ok := f.available(); !ok || got != 1+-3+(1<<31-1) {
++		t.Fatalf("size = %d, %v; want %d, true", got, ok, 1+-3+(1<<31-1))
+ 	}
+ 
+ }
+--- a/http2/server.go
++++ b/http2/server.go
+@@ -457,7 +457,6 @@
+ 		doneServing:                 make(chan struct{}),
+ 		clientMaxStreams:            math.MaxUint32, // Section 6.5.2: "Initially, there is no limit to this value"
+ 		advMaxStreams:               s.maxConcurrentStreams(),
+-		initialStreamSendWindowSize: initialWindowSize,
+ 		maxFrameSize:                initialMaxFrameSize,
+ 		serveG:                      newGoroutineLock(),
+ 		pushEnabled:                 true,
+@@ -488,7 +487,7 @@
+ 	// These start at the RFC-specified defaults. If there is a higher
+ 	// configured value for inflow, that will be updated when we send a
+ 	// WINDOW_UPDATE shortly after sending SETTINGS.
+-	sc.flow.add(initialWindowSize)
++	sc.flow.init()
+ 	sc.inflow.init(initialWindowSize)
+ 	sc.hpackEncoder = hpack.NewEncoder(&sc.headerWriteBuf)
+ 	sc.hpackEncoder.SetMaxDynamicTableSizeLimit(s.maxEncoderHeaderTableSize())
+@@ -604,7 +603,7 @@
+ 	wroteFrameCh     chan frameWriteResult  // from writeFrameAsync -> serve, tickles more frame writes
+ 	bodyReadCh       chan bodyReadMsg       // from handlers -> serve
+ 	serveMsgCh       chan interface{}       // misc messages & code to send to / run on the serve loop
+-	flow             outflow                // conn-wide (not stream-specific) outbound flow control
++	flow             connOutflow            // conn-wide (not stream-specific) outbound flow control
+ 	inflow           inflow                 // conn-wide inbound flow control
+ 	tlsState         *tls.ConnectionState   // shared by all handlers, like net/http
+ 	remoteAddrStr    string
+@@ -627,7 +626,6 @@
+ 	maxPushPromiseID            uint32 // ID of the last push promise (even), or 0 if there have been no pushes
+ 	streams                     map[uint32]*stream
+ 	unstartedHandlers           []unstartedHandler
+-	initialStreamSendWindowSize int32
+ 	maxFrameSize                int32
+ 	peerMaxHeaderListSize       uint32            // zero means unknown (default)
+ 	canonHeader                 map[string]string // http2-lower-case -> Go-Canonical-Case
+@@ -1383,6 +1381,11 @@
+ 	}
+ 	sc.inFrameScheduleLoop = true
+ 	for !sc.writingFrameAsync {
++		if sc.flow.flowErr && (!sc.inGoAway || sc.goAwayCode == ErrCodeNo) {
++			sc.inGoAway = true
++			sc.needToSendGoAway = true
++			sc.goAwayCode = ErrCodeFlowControl
++		}
+ 		if sc.needToSendGoAway {
+ 			sc.needToSendGoAway = false
+ 			sc.startFrameWrite(FrameWriteRequest{
+@@ -1406,6 +1409,9 @@
+ 				sc.startFrameWrite(wr)
+ 				continue
+ 			}
++			if sc.flow.flowErr {
++				continue
++			}
+ 		}
+ 		if sc.needsFrameFlush {
+ 			sc.startFrameWrite(FrameWriteRequest{write: flushFrameWriter{}})
+@@ -1631,6 +1637,10 @@
+ 			return nil
+ 		}
+ 		if !st.flow.add(int32(f.Increment)) {
++			if st.flow.conn.flowErr {
++				// This is a lazily-detected connection-level flow control error.
++				return sc.countError("bad_flow", ConnectionError(ErrCodeFlowControl))
++			}
+ 			return sc.countError("bad_flow", streamError(f.StreamID, ErrCodeFlowControl))
+ 		}
+ 	default: // connection-level flow control
+@@ -1770,28 +1780,14 @@
+ 
+ func (sc *serverConn) processSettingInitialWindowSize(val uint32) error {
+ 	sc.serveG.check()
+-	// Note: val already validated to be within range by
+-	// processSetting's Valid call.
+-
+-	// "A SETTINGS frame can alter the initial flow control window
+-	// size for all current streams. When the value of
+-	// SETTINGS_INITIAL_WINDOW_SIZE changes, a receiver MUST
+-	// adjust the size of all stream flow control windows that it
+-	// maintains by the difference between the new value and the
+-	// old value."
+-	old := sc.initialStreamSendWindowSize
+-	sc.initialStreamSendWindowSize = int32(val)
+-	growth := int32(val) - old // may be negative
+-	for _, st := range sc.streams {
+-		if !st.flow.add(growth) {
+-			// 6.9.2 Initial Flow Control Window Size
+-			// "An endpoint MUST treat a change to
+-			// SETTINGS_INITIAL_WINDOW_SIZE that causes any flow
+-			// control window to exceed the maximum size as a
+-			// connection error (Section 5.4.1) of type
+-			// FLOW_CONTROL_ERROR."
+-			return sc.countError("setting_win_size", ConnectionError(ErrCodeFlowControl))
+-		}
++	if !sc.flow.changeInitialWindowSize(int64(val)) {
++		// 6.9.2 Initial Flow Control Window Size
++		// "An endpoint MUST treat a change to
++		// SETTINGS_INITIAL_WINDOW_SIZE that causes any flow
++		// control window to exceed the maximum size as a
++		// connection error (Section 5.4.1) of type
++		// FLOW_CONTROL_ERROR."
++		return sc.countError("setting_win_size", ConnectionError(ErrCodeFlowControl))
+ 	}
+ 	return nil
+ }
+@@ -2159,7 +2155,6 @@
+ 	}
+ 	st.cw.Init()
+ 	st.flow.conn = &sc.flow // link to conn-level counter
+-	st.flow.add(sc.initialStreamSendWindowSize)
+ 	st.inflow.init(sc.srv.initialStreamRecvWindowSize())
+ 	if sc.hs.WriteTimeout > 0 {
+ 		st.writeDeadline = sc.srv.afterFunc(sc.hs.WriteTimeout, st.onWriteTimeout)
+--- a/http2/server_test.go
++++ b/http2/server_test.go
+@@ -1323,6 +1323,145 @@
+ 		t.Fatal(err)
+ 	}
+ 	st.wantRSTStream(1, ErrCodeFlowControl)
++	// Connection is still alive, even if the stream has been reset.
++	st.writePing(false, [8]byte{})
++	st.wantFrameType(FramePing)
++}
++
++// "An endpoint MUST treat a change to SETTINGS_INITIAL_WINDOW_SIZE
++// that causes any flow-control window to exceed the maximum size as
++// a connection error (Section 5.4.1) of type FLOW_CONTROL_ERROR."
++// -- https://www.rfc-editor.org/rfc/rfc9113.html#section-6.9.2-7
++//
++// The server detects this condition lazily, when it next tries to write
++// to the affected stream, rather than iterating over all streams when
++// the setting changes.
++func TestServerSettingsFlowControlUpdateBeyondLimit(t *testing.T) {
++	inHandler := make(chan bool)
++	writeCh := make(chan bool)
++	st := newServerTester(t, func(w http.ResponseWriter, r *http.Request) {
++		w.(http.Flusher).Flush()
++		inHandler <- true
++		<-writeCh
++		w.Write([]byte("hello"))
++		w.(http.Flusher).Flush()
++	})
++	defer st.Close()
++	defer close(writeCh)
++	st.greet()
++	st.writeHeaders(HeadersFrameParam{
++		StreamID:      1,
++		BlockFragment: st.encodeHeader(":method", "POST"),
++		EndStream:     false, // keep it open
++		EndHeaders:    true,
++	})
++	<-inHandler
++	st.wantFrameType(FrameHeaders)
++
++	// Give this stream some additional flow control.
++	const windowIncrease = 1000
++	st.writeWindowUpdate(1, windowIncrease)
++	st.wantIdle()
++
++	// Adjust the initial flow control window. The stream is now over the limit.
++	const maxWindowSize = (1 << 31) - 1 // RFC 9113, 6.9.1
++	const maxInitialWindowSize = maxWindowSize - windowIncrease
++	st.writeSettings(Setting{SettingInitialWindowSize, maxInitialWindowSize + 1})
++	st.wantSettingsAck()
++
++	// We detect this condition lazily. Write something to the stream so we notice.
++	writeCh <- true
++	st.wantGoAway(1, ErrCodeFlowControl)
++}
++
++// Counterpart to TestServerSettingsFlowControlUpdateBeyondLimit:
++// A SETTINGS update which doesn't quite put a stream over the flow control limit.
++func TestServerSettingsFlowControlUpdateWithinLimit(t *testing.T) {
++	inHandler := make(chan bool)
++	writeCh := make(chan bool)
++	st := newServerTester(t, func(w http.ResponseWriter, r *http.Request) {
++		w.(http.Flusher).Flush()
++		inHandler <- true
++		<-writeCh
++		w.Write([]byte("hello"))
++		w.(http.Flusher).Flush()
++	})
++	defer st.Close()
++	defer close(writeCh)
++	st.greet()
++	st.writeHeaders(HeadersFrameParam{
++		StreamID:      1,
++		BlockFragment: st.encodeHeader(":method", "POST"),
++		EndStream:     false, // keep it open
++		EndHeaders:    true,
++	})
++	<-inHandler
++	st.wantFrameType(FrameHeaders)
++
++	// Give this stream some additional flow control.
++	const windowIncrease = 1000
++	st.writeWindowUpdate(1, windowIncrease)
++	st.wantIdle()
++
++	// Adjust the initial flow control window. The stream is just within the limit.
++	const maxWindowSize = (1 << 31) - 1 // RFC 9113, 6.9.1
++	const maxInitialWindowSize = maxWindowSize - windowIncrease
++	st.writeSettings(Setting{SettingInitialWindowSize, maxInitialWindowSize})
++	st.wantSettingsAck()
++
++	writeCh <- true
++	st.wantFrameType(FrameData)
++	st.wantIdle()
++}
++
++// Many changes to SETTINGS_INITIAL_WINDOW_SIZE must not iterate over the
++// open streams (CVE-2026-78669), and must still adjust the effective window
++// of existing streams by the difference between the old and new values.
++func TestServerSettingsInitialWindowSizeAdjustsOpenStreams(t *testing.T) {
++	inHandler := make(chan bool)
++	writeCh := make(chan bool)
++	st := newServerTester(t, func(w http.ResponseWriter, r *http.Request) {
++		w.(http.Flusher).Flush()
++		inHandler <- true
++		<-writeCh
++		w.Write(make([]byte, 100))
++		w.(http.Flusher).Flush()
++	})
++	defer st.Close()
++	defer close(writeCh)
++	st.greet()
++	st.writeHeaders(HeadersFrameParam{
++		StreamID:      1,
++		BlockFragment: st.encodeHeader(":method", "POST"),
++		EndStream:     false, // keep it open
++		EndHeaders:    true,
++	})
++	<-inHandler
++	st.wantFrameType(FrameHeaders)
++
++	// Repeatedly toggle the initial window; the net result is a window of 10.
++	for i := 0; i < 100; i++ {
++		st.writeSettings(Setting{SettingInitialWindowSize, 1 << 20})
++		st.wantSettingsAck()
++		st.writeSettings(Setting{SettingInitialWindowSize, 10})
++		st.wantSettingsAck()
++	}
++
++	writeCh <- true
++	st.wantData(wantData{
++		streamID:  1,
++		endStream: false,
++		size:      10,
++	})
++	st.wantIdle()
++
++	// Releasing more window lets the rest of the data through.
++	st.writeWindowUpdate(1, 1000)
++	st.wantData(wantData{
++		streamID:  1,
++		endStream: false,
++		size:      90,
++	})
+ }
+ 
+ // testServerPostUnblock sends a hanging POST with unsent data to handler,
+--- a/http2/transport.go
++++ b/http2/transport.go
+@@ -350,11 +350,11 @@
+ 	idleTimeout time.Duration // or 0 for never
+ 	idleTimer   timer
+ 
+-	mu              sync.Mutex // guards following
+-	cond            *sync.Cond // hold mu; broadcast on flow/closed changes
+-	flow            outflow    // our conn-level flow control quota (cs.outflow is per stream)
+-	inflow          inflow     // peer's conn-level flow control
+-	doNotReuse      bool       // whether conn is marked to not be reused for any future requests
++	mu              sync.Mutex  // guards following
++	cond            *sync.Cond  // hold mu; broadcast on flow/closed changes
++	flow            connOutflow // our conn-level flow control quota (cs.outflow is per stream)
++	inflow          inflow      // peer's conn-level flow control
++	doNotReuse      bool        // whether conn is marked to not be reused for any future requests
+ 	closing         bool
+ 	closed          bool
+ 	seenSettings    bool                     // true if we've seen a settings frame, false otherwise
+@@ -374,7 +374,6 @@
+ 	maxConcurrentStreams   uint32
+ 	peerMaxHeaderListSize  uint64
+ 	peerMaxHeaderTableSize uint32
+-	initialWindowSize      uint32
+ 
+ 	// reqHeaderMu is a 1-element semaphore channel controlling access to sending new requests.
+ 	// Write to reqHeaderMu to lock it, read from it to unlock.
+@@ -783,7 +782,6 @@
+ 		readerDone:            make(chan struct{}),
+ 		nextStreamID:          1,
+ 		maxFrameSize:          16 << 10,                    // spec default
+-		initialWindowSize:     65535,                       // spec default
+ 		maxConcurrentStreams:  initialMaxConcurrentStreams, // "infinite", per spec. Use a smaller value until we have received server settings.
+ 		peerMaxHeaderListSize: 0xffffffffffffffff,          // "infinite", per spec. Use 2^64-1 instead.
+ 		streams:               make(map[uint32]*clientStream),
+@@ -802,7 +800,7 @@
+ 	}
+ 
+ 	cc.cond = sync.NewCond(&cc.mu)
+-	cc.flow.add(int32(initialWindowSize))
++	cc.flow.init()
+ 
+ 	// TODO: adjust this writer size to account for frame size +
+ 	// MTU + crypto/tls record padding.
+@@ -1172,6 +1170,33 @@
+ 	return nil
+ }
+ 
++func (cc *ClientConn) goAwayAndClose(code ErrCode) {
++	cc.mu.Lock()
++	closed := cc.closed
++	cc.closing = true
++	cc.closed = true
++	cc.mu.Unlock()
++	if closed {
++		return
++	}
++	if f := cc.fr.countError; f != nil {
++		f(fmt.Sprintf("conn_close_error_%s", code.stringToken()))
++	}
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		cc.wmu.Lock()
++		cc.fr.WriteGoAway(0, code, nil)
++		cc.bw.Flush()
++		cc.wmu.Unlock()
++	}()
++	select {
++	case <-done:
++	case <-time.After(250 * time.Millisecond):
++	}
++	cc.closeForError(fmt.Errorf("http2: closing connection with %v", code))
++}
++
+ // closes the client connection immediately. In-flight requests are interrupted.
+ // err is sent to streams.
+ func (cc *ClientConn) closeForError(err error) {
+@@ -1638,7 +1663,9 @@
+ 	}
+ 	if err != nil {
+ 		cs.abortStream(err) // possibly redundant, but harmless
+-		if cs.sentHeaders {
++		if ce, ok := err.(ConnectionError); ok {
++			cc.goAwayAndClose(ErrCode(ce))
++		} else if cs.sentHeaders {
+ 			if se, ok := err.(StreamError); ok {
+ 				if se.Cause != errFromPeer {
+ 					cc.writeStreamReset(cs.ID, se.Code, err)
+@@ -1931,8 +1958,12 @@
+ 			return 0, errRequestCanceled
+ 		default:
+ 		}
+-		if a := cs.flow.available(); a > 0 {
+-			take := a
++		avail, ok := cs.flow.available()
++		if !ok {
++			return 0, ConnectionError(ErrCodeFlowControl)
++		}
++		if avail > 0 {
++			take := avail
+ 			if int(take) > maxBytes {
+ 
+ 				take = int32(maxBytes) // can't truncate int; take is int32
+@@ -2201,8 +2232,7 @@
+ 
+ // requires cc.mu be held.
+ func (cc *ClientConn) addStreamLocked(cs *clientStream) {
+-	cs.flow.add(int32(cc.initialWindowSize))
+-	cs.flow.setConnFlow(&cc.flow)
++	cs.flow.conn = &cc.flow
+ 	cs.inflow.init(transportDefaultStreamFlow)
+ 	cs.ID = cc.nextStreamID
+ 	cc.nextStreamID += 2
+@@ -2938,24 +2968,10 @@
+ 		case SettingMaxHeaderListSize:
+ 			cc.peerMaxHeaderListSize = uint64(s.Val)
+ 		case SettingInitialWindowSize:
+-			// Values above the maximum flow-control
+-			// window size of 2^31-1 MUST be treated as a
+-			// connection error (Section 5.4.1) of type
+-			// FLOW_CONTROL_ERROR.
+-			if s.Val > math.MaxInt32 {
++			if !cc.flow.changeInitialWindowSize(int64(s.Val)) {
+ 				return ConnectionError(ErrCodeFlowControl)
+ 			}
+-
+-			// Adjust flow control of currently-open
+-			// frames by the difference of the old initial
+-			// window size and this one.
+-			delta := int32(s.Val) - int32(cc.initialWindowSize)
+-			for _, cs := range cc.streams {
+-				cs.flow.add(delta)
+-			}
+ 			cc.cond.Broadcast()
+-
+-			cc.initialWindowSize = s.Val
+ 		case SettingHeaderTableSize:
+ 			cc.henc.SetMaxDynamicTableSize(s.Val)
+ 			cc.peerMaxHeaderTableSize = s.Val
+@@ -2992,21 +3008,21 @@
+ 	cc.mu.Lock()
+ 	defer cc.mu.Unlock()
+ 
+-	fl := &cc.flow
+-	if cs != nil {
+-		fl = &cs.flow
+-	}
+-	if !fl.add(int32(f.Increment)) {
+-		// For stream, the sender sends RST_STREAM with an error code of FLOW_CONTROL_ERROR
+-		if cs != nil {
+-			rl.endStreamError(cs, StreamError{
+-				StreamID: f.StreamID,
+-				Code:     ErrCodeFlowControl,
+-			})
+-			return nil
++	if cs == nil {
++		if !cc.flow.add(int32(f.Increment)) {
++			return ConnectionError(ErrCodeFlowControl)
+ 		}
+-
+-		return ConnectionError(ErrCodeFlowControl)
++	} else if !cs.flow.add(int32(f.Increment)) {
++		if cs.flow.conn.flowErr {
++			// This is a lazily-detected connection-level flow control error.
++			return ConnectionError(ErrCodeFlowControl)
++		}
++		// For stream, the sender sends RST_STREAM with an error code of FLOW_CONTROL_ERROR
++		rl.endStreamError(cs, StreamError{
++			StreamID: f.StreamID,
++			Code:     ErrCodeFlowControl,
++		})
++		return nil
+ 	}
+ 	cc.cond.Broadcast()
+ 	return nil
+--- a/http2/transport_test.go
++++ b/http2/transport_test.go
+@@ -1831,6 +1831,73 @@
+ 	return false
+ }
+ 
++// "An endpoint MUST treat a change to SETTINGS_INITIAL_WINDOW_SIZE
++// that causes any flow-control window to exceed the maximum size as
++// a connection error (Section 5.4.1) of type FLOW_CONTROL_ERROR."
++// -- https://www.rfc-editor.org/rfc/rfc9113.html#section-6.9.2-7
++//
++// The Transport detects this condition lazily, when it next tries to send
++// request body data on the affected stream.
++func TestTransportSettingsFlowControlUpdateBeyondLimit(t *testing.T) {
++	tc := newTestClientConn(t)
++	tc.greet()
++
++	body := tc.newRequestBody()
++	req, _ := http.NewRequest("POST", "https://dummy.tld/", body)
++	rt := tc.roundTrip(req)
++	tc.wantFrameType(FrameHeaders)
++
++	// Give this stream some additional flow control.
++	const windowIncrease = 1000
++	tc.writeWindowUpdate(rt.streamID(), windowIncrease)
++	tc.wantIdle()
++
++	// Adjust the initial flow control window. The stream is now over the limit.
++	const maxWindowSize = (1 << 31) - 1 // RFC 9113, 6.9.1
++	const maxInitialWindowSize = maxWindowSize - windowIncrease
++	tc.writeSettings(Setting{SettingInitialWindowSize, maxInitialWindowSize + 1})
++	tc.wantSettingsAck()
++
++	// We detect this condition lazily. Write something to the stream so we notice.
++	body.writeBytes(1)
++	body.closeWithError(io.EOF)
++
++	tc.wantGoAway(0, ErrCodeFlowControl)
++}
++
++// Counterpart to TestTransportSettingsFlowControlUpdateBeyondLimit:
++// A SETTINGS update which doesn't quite put a stream over the flow control limit.
++func TestTransportSettingsFlowControlUpdateWithinLimit(t *testing.T) {
++	tc := newTestClientConn(t)
++	tc.greet()
++
++	body := tc.newRequestBody()
++	req, _ := http.NewRequest("POST", "https://dummy.tld/", body)
++	rt := tc.roundTrip(req)
++	tc.wantFrameType(FrameHeaders)
++
++	// Give this stream some additional flow control.
++	const windowIncrease = 1000
++	tc.writeWindowUpdate(rt.streamID(), windowIncrease)
++	tc.wantIdle()
++
++	// Adjust the initial flow control window. The stream is just within the limit.
++	const maxWindowSize = (1 << 31) - 1 // RFC 9113, 6.9.1
++	const maxInitialWindowSize = maxWindowSize - windowIncrease
++	tc.writeSettings(Setting{SettingInitialWindowSize, maxInitialWindowSize})
++	tc.wantSettingsAck()
++
++	body.writeBytes(1)
++	body.closeWithError(io.EOF)
++	tc.wantData(wantData{
++		streamID:  1,
++		endStream: true,
++		size:      1,
++		multiple:  true,
++	})
++	tc.wantIdle()
++}
++
+ // Test that the http1 Transport.ResponseHeaderTimeout option and cancel is sent.
+ func TestTransportResponseHeaderTimeout_NoBody(t *testing.T) {
+ 	testTransportResponseHeaderTimeout(t, false)
+--- a/http2/writesched.go
++++ b/http2/writesched.go
+@@ -113,7 +113,11 @@
+ 	}
+ 
+ 	// Might need to split after applying limits.
+-	allowed := wr.stream.flow.available()
++	avail, ok := wr.stream.flow.available()
++	if !ok {
++		return empty, empty, 0
++	}
++	allowed := avail
+ 	if n < allowed {
+ 		allowed = n
+ 	}
+--- a/http2/writesched_test.go
++++ b/http2/writesched_test.go
+@@ -76,6 +76,7 @@
+ 		id: 1,
+ 		sc: &serverConn{maxFrameSize: 16},
+ 	}
++	st.flow.conn = &connOutflow{}
+ 	const size = 32
+ 	wr := FrameWriteRequest{&writeData{st.id, make([]byte, size), true}, st, make(chan error)}
+ 	if got, want := wr.DataSize(), size; got != want {
+@@ -113,6 +114,8 @@
+ 		id: 1,
+ 		sc: &serverConn{maxFrameSize: 16},
+ 	}
++	st.flow.conn = &connOutflow{}
++	st.flow.conn.add(maxFlowWindow) // conn-level flow is large
+ 	const size = 32
+ 	wr := FrameWriteRequest{&writeData{st.id, make([]byte, size), true}, st, make(chan error)}
+ 	if got, want := wr.DataSize(), size; got != want {
+--- a/http2/writesched_priority_test.go
++++ b/http2/writesched_priority_test.go
+@@ -436,8 +436,11 @@
+ 	ws.OpenStream(2, OpenStreamOptions{PusherID: 1})
+ 
+ 	sc := &serverConn{maxFrameSize: 16}
++	sc.flow.add(maxFlowWindow)
+ 	st1 := &stream{id: 1, sc: sc}
++	st1.flow.conn = &sc.flow
+ 	st2 := &stream{id: 2, sc: sc}
++	st2.flow.conn = &sc.flow
+ 
+ 	ws.Push(FrameWriteRequest{&writeData{1, make([]byte, 16), false}, st1, nil})
+ 	ws.Push(FrameWriteRequest{&writeData{2, make([]byte, 16), false}, st2, nil})
+@@ -468,8 +471,11 @@
+ 	ws.OpenStream(2, OpenStreamOptions{PusherID: 1})
+ 
+ 	sc := &serverConn{maxFrameSize: 4096}
++	sc.flow.add(maxFlowWindow)
+ 	st1 := &stream{id: 1, sc: sc}
++	st1.flow.conn = &sc.flow
+ 	st2 := &stream{id: 2, sc: sc}
++	st2.flow.conn = &sc.flow
+ 	st1.flow.add(4096)
+ 	st2.flow.add(4096)
+ 	ws.Push(FrameWriteRequest{&writeData{2, make([]byte, 4096), false}, st2, nil})
+@@ -521,8 +527,11 @@
+ 	ws.OpenStream(2, OpenStreamOptions{})
+ 
+ 	sc := &serverConn{maxFrameSize: 8}
++	sc.flow.add(maxFlowWindow)
+ 	st1 := &stream{id: 1, sc: sc}
++	st1.flow.conn = &sc.flow
+ 	st2 := &stream{id: 2, sc: sc}
++	st2.flow.conn = &sc.flow
+ 	st1.flow.add(40)
+ 	st2.flow.add(40)
+ 
+--- a/http2/writesched_roundrobin_test.go
++++ b/http2/writesched_roundrobin_test.go
+@@ -12,6 +12,7 @@
+ func TestRoundRobinScheduler(t *testing.T) {
+ 	const maxFrameSize = 16
+ 	sc := &serverConn{maxFrameSize: maxFrameSize}
++	sc.flow.add(maxFlowWindow)
+ 	ws := newRoundRobinWriteScheduler()
+ 	streams := make([]*stream, 4)
+ 	for i := range streams {
+@@ -20,6 +21,7 @@
+ 			id: streamID,
+ 			sc: sc,
+ 		}
++		streams[i].flow.conn = &sc.flow
+ 		streams[i].flow.add(1 << 20) // arbitrary large value
+ 		ws.OpenStream(streamID, OpenStreamOptions{})
+ 		wr := FrameWriteRequest{
+
+--- a/http2/server.go
++++ b/http2/server.go
+@@ -617,6 +617,9 @@
+ 	sawFirstSettings            bool // got the initial SETTINGS frame after the preface
+ 	needToSendSettingsAck       bool
+ 	unackedSettings             int    // how many SETTINGS have we sent without ACKs?
++	pendingEncoderTableSize     bool   // peer changed SETTINGS_HEADER_TABLE_SIZE; apply to hpackEncoder before the next frame write
++	encoderTableSizeMin         uint32 // smallest SETTINGS_HEADER_TABLE_SIZE since the last apply
++	encoderTableSize            uint32 // latest SETTINGS_HEADER_TABLE_SIZE
+ 	queuedControlFrames         int    // control frames in the writeSched queue
+ 	clientMaxStreams            uint32 // SETTINGS_MAX_CONCURRENT_STREAMS from client (our PUSH_PROMISE limit)
+ 	advMaxStreams               uint32 // our SETTINGS_MAX_CONCURRENT_STREAMS advertised the client
+@@ -1288,6 +1291,16 @@
+ 
+ 	sc.writingFrame = true
+ 	sc.needsFrameFlush = true
++	if sc.pendingEncoderTableSize {
++		// hpackEncoder may be in use by writeFrameAsync, so SETTINGS
++		// changes to it are deferred until no frame is being written.
++		// Replaying the smallest size before the latest one keeps the
++		// encoder's view identical to having applied every change
++		// (RFC 7541, Section 4.2).
++		sc.pendingEncoderTableSize = false
++		sc.hpackEncoder.SetMaxDynamicTableSize(sc.encoderTableSizeMin)
++		sc.hpackEncoder.SetMaxDynamicTableSize(sc.encoderTableSize)
++	}
+ 	if wr.write.staysWithinBuffer(sc.bw.Available()) {
+ 		sc.writingFrameAsync = false
+ 		err := wr.write.writeFrame(sc)
+@@ -1746,7 +1759,12 @@
+ 	}
+ 	switch s.ID {
+ 	case SettingHeaderTableSize:
+-		sc.hpackEncoder.SetMaxDynamicTableSize(s.Val)
++		// Applied by startFrameWrite; see comment there.
++		if !sc.pendingEncoderTableSize || s.Val < sc.encoderTableSizeMin {
++			sc.encoderTableSizeMin = s.Val
++		}
++		sc.encoderTableSize = s.Val
++		sc.pendingEncoderTableSize = true
+ 	case SettingEnablePush:
+ 		sc.pushEnabled = s.Val != 0
+ 	case SettingMaxConcurrentStreams:
+--- a/http2/server_test.go
++++ b/http2/server_test.go
+@@ -2535,6 +2535,61 @@
+ 	}
+ }
+ 
++// TestServer_HeaderTableSizeDuringWrite tests that a
++// SETTINGS_HEADER_TABLE_SIZE change from the client is not applied to the
++// server's HPACK encoder while a frame write, which may be using the encoder
++// on another goroutine, is in progress.
++func TestServer_HeaderTableSizeDuringWrite(t *testing.T) {
++	st := newServerTester(t, func(w http.ResponseWriter, r *http.Request) {})
++	defer st.Close()
++	st.greet()
++	enc := st.sc.hpackEncoder
++
++	// Leave the response HEADERS write for stream 1 in progress while the
++	// client changes SETTINGS_HEADER_TABLE_SIZE twice.
++	st.cc.(*synctestNetConn).SetReadBufferSize(0)
++	st.bodylessReq1()
++	st.sync()
++	st.writeSettings(Setting{SettingHeaderTableSize, 0})
++	st.writeSettings(Setting{SettingHeaderTableSize, 2048})
++	st.sync()
++	// Table size should not be changed immediately. To avoid concurrent use of
++	// the encoder, we apply the size change right before we use the encoder to
++	// write frames.
++	if got, want := enc.MaxDynamicTableSize(), uint32(initialHeaderTableSize); got != want {
++		t.Errorf("during frame write: encoder header table size = %d, want %d", got, want)
++	}
++	st.cc.(*synctestNetConn).SetReadBufferSize(math.MaxInt)
++	st.wantHeaders(wantHeader{streamID: 1, endStream: true})
++	st.wantSettingsAck()
++
++	st.writeHeaders(HeadersFrameParam{
++		StreamID:      3,
++		BlockFragment: st.encodeHeader(),
++		EndStream:     true,
++		EndHeaders:    true,
++	})
++	st.sync()
++	hf := readFrame[*HeadersFrame](t, st)
++	if hf.StreamID != 3 {
++		t.Fatalf("got HEADERS for stream %d, want stream 3", hf.StreamID)
++	}
++	// The response must signal both the smallest (0) and the final (2048)
++	// table size (RFC 7541, Section 4.2), just like an encoder that saw both
++	// size changes directly.
++	var want bytes.Buffer
++	wantEnc := hpack.NewEncoder(&want)
++	wantEnc.SetMaxDynamicTableSize(0)
++	wantEnc.SetMaxDynamicTableSize(2048)
++	wantEnc.WriteField(hpack.HeaderField{Name: ":status", Value: "200"})
++	if got := hf.HeaderBlockFragment(); !bytes.HasPrefix(got, want.Bytes()) {
++		t.Errorf("stream 3 header block = %x, want prefix %x", got, want.Bytes())
++	}
++	if got, want := enc.MaxDynamicTableSize(), uint32(2048); got != want {
++		t.Errorf("after frame write: encoder header table size = %d, want %d", got, want)
++	}
++}
++
+ // Issue 12843
+ func TestServerDoS_MaxHeaderListSize(t *testing.T) {
+ 	st := newServerTester(t, func(w http.ResponseWriter, r *http.Request) {})
+
+--- a/idna/punycode.go
++++ b/idna/punycode.go
+@@ -28,6 +28,10 @@
+ 	tmin        int32 = 1
+ )
+ 
++// maxPunycodeLen is the maximum number of runes allowed in a Punycode-encoded
++// or decoded label, preventing quadratic behavior on large inputs.
++const maxPunycodeLen = 256
++
+ func punyError(s string) error { return &labelError{s, "A3"} }
+ 
+ // decode decodes a string as specified in section 6.2.
+@@ -40,11 +44,20 @@
+ 		return "", punyError(encoded)
+ 	}
+ 	if pos == len(encoded) {
++		if utf8.RuneCountInString(encoded[:len(encoded)-1]) > maxPunycodeLen {
++			return "", punyError(encoded)
++		}
+ 		return encoded[:len(encoded)-1], nil
+ 	}
+-	output := make([]rune, 0, len(encoded))
++	// [64]rune is enough to hold any DNS-valid label, and will live on the stack.
++	// Longer, invalid labels may move the buffer to the heap on append.
++	var outputBuf [64]rune
++	output := outputBuf[:0]
+ 	if pos != 0 {
+ 		for _, r := range encoded[:pos-1] {
++			if len(output) >= maxPunycodeLen {
++				return "", punyError(encoded)
++			}
+ 			output = append(output, r)
+ 		}
+ 	}
+@@ -79,7 +92,7 @@
+ 				return "", punyError(encoded)
+ 			}
+ 		}
+-		if len(output) >= 1024 {
++		if len(output) >= maxPunycodeLen {
+ 			return "", punyError(encoded)
+ 		}
+ 		x := int32(len(output) + 1)
+@@ -103,11 +116,23 @@
+ // The "while h < length(input)" line in the specification becomes "for
+ // remaining != 0" in the Go code, because len(s) in Go is in bytes, not runes.
+ func encode(prefix, s string) (string, error) {
+-	output := make([]byte, len(prefix), len(prefix)+1+2*len(s))
++	outputCap := len(prefix) + 1 + 2*len(s)
++	if outputCap > maxPunycodeLen {
++		outputCap = maxPunycodeLen
++	}
++	output := make([]byte, len(prefix), outputCap)
+ 	copy(output, prefix)
+ 	delta, n, bias := int32(0), initialN, initialBias
+ 	b, remaining := int32(0), int32(0)
++	// [64]rune is enough to hold any DNS-valid label, and will live on the stack.
++	// Longer, invalid labels may move the buffer to the heap on append.
++	var inputBuf [64]rune
++	input := inputBuf[:0]
+ 	for _, r := range s {
++		if len(input) >= maxPunycodeLen {
++			return "", punyError(s)
++		}
++		input = append(input, r)
+ 		// UTS 46 revision 33: reject U+FFFD (REPLACEMENT CHARACTER) in
+ 		// punycode encoding (CVE-2026-39821).
+ 		if r == 0xfffd {
+@@ -127,7 +152,7 @@
+ 	overflow := false
+ 	for remaining != 0 {
+ 		m := int32(0x7fffffff)
+-		for _, r := range s {
++		for _, r := range input {
+ 			if m > r && r >= n {
+ 				m = r
+ 			}
+@@ -137,7 +162,7 @@
+ 			return "", punyError(s)
+ 		}
+ 		n = m
+-		for _, r := range s {
++		for _, r := range input {
+ 			if r < n {
+ 				delta++
+ 				if delta < 0 {
+--- a/idna/punycode_test.go
++++ b/idna/punycode_test.go
+@@ -196,3 +196,30 @@
+ 		}
+ 	}
+ }
++
++func TestPunycodeLengthLimit(t *testing.T) {
++	// Inputs at the limit are accepted and round-trip.
++	ok := strings.Repeat("\u00e9", maxPunycodeLen)
++	enc, err := encode("", ok)
++	if err != nil {
++		t.Fatalf("encode of %d runes: %v", maxPunycodeLen, err)
++	}
++	if got, err := decode(enc); err != nil || got != ok {
++		t.Errorf("decode(encode(%d runes)): got %d bytes, err %v", maxPunycodeLen, len(got), err)
++	}
++
++	// Inputs over the limit are rejected by both encode and decode.
++	long := strings.Repeat("\u00e9", maxPunycodeLen+1)
++	if _, err := encode("", long); err == nil {
++		t.Errorf("encode of %d non-ASCII runes: no error", maxPunycodeLen+1)
++	}
++	if _, err := encode("", strings.Repeat("x", maxPunycodeLen+1)); err == nil {
++		t.Errorf("encode of %d ASCII runes: no error", maxPunycodeLen+1)
++	}
++	if _, err := decode(strings.Repeat("x", maxPunycodeLen+1) + "-"); err == nil {
++		t.Errorf("decode of %d basic runes: no error", maxPunycodeLen+1)
++	}
++	if _, err := decode(strings.Repeat("x", maxPunycodeLen+1) + "-9a"); err == nil {
++		t.Errorf("decode of %d basic runes plus extended: no error", maxPunycodeLen+1)
++	}
++}
+
+--- a/http2/server.go
++++ b/http2/server.go
+@@ -2636,9 +2636,7 @@
+ 		rws.conn.logf("ignoring invalid trailer %q", k)
+ 		return
+ 	}
+-	if !strSliceContains(rws.trailers, k) {
+-		rws.trailers = append(rws.trailers, k)
+-	}
++	rws.trailers = append(rws.trailers, k)
+ }
+ 
+ // writeChunk writes chunks from the bufio.Writer. But because
+@@ -2729,7 +2727,7 @@
+ 
+ 	// only send trailers if they have actually been defined by the
+ 	// server handler.
+-	hasNonemptyTrailers := rws.hasNonemptyTrailers()
++	hasNonemptyTrailers := rws.handlerDone && rws.hasNonemptyTrailers()
+ 	endStream := rws.handlerDone && !hasNonemptyTrailers
+ 	if len(p) > 0 || endStream {
+ 		// only send a 0 byte DATA frame if we're ending the stream.
+@@ -2738,7 +2736,20 @@
+ 		}
+ 	}
+ 
+-	if rws.handlerDone && hasNonemptyTrailers {
++	if hasNonemptyTrailers {
++		if len(rws.trailers) > 1 {
++			sorter := sorterPool.Get().(*sorter)
++			sorter.SortStrings(rws.trailers)
++			sorterPool.Put(sorter)
++			// Remove duplicates from the sorted list.
++			compact := rws.trailers[:1]
++			for _, t := range rws.trailers[1:] {
++				if t != compact[len(compact)-1] {
++					compact = append(compact, t)
++				}
++			}
++			rws.trailers = compact
++		}
+ 		err = rws.conn.writeHeaders(rws.stream, &writeResHeaders{
+ 			streamID:  rws.stream.id,
+ 			h:         rws.handlerHeader,
+@@ -2794,12 +2805,6 @@
+ 		trailerKey := strings.TrimPrefix(k, TrailerPrefix)
+ 		rws.declareTrailer(trailerKey)
+ 		rws.handlerHeader[http.CanonicalHeaderKey(trailerKey)] = vv
+-	}
+-
+-	if len(rws.trailers) > 1 {
+-		sorter := sorterPool.Get().(*sorter)
+-		sorter.SortStrings(rws.trailers)
+-		sorterPool.Put(sorter)
+ 	}
+ }
+ 
+--- /dev/null
++++ b/http2/server_trailer_dedup_test.go
+@@ -0,0 +1,48 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package http2
++
++import (
++	"io"
++	"net/http"
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// Duplicate declared trailers (including ones promoted from the
++// "Trailer:" prefix) must be sent exactly once.
++func TestServerWritesDuplicateTrailersOnce(t *testing.T) {
++	ts := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Trailer", strings.Repeat("Dup-Trailer, ", 100)+"Other-Trailer")
++		w.Header().Add("Trailer", "Dup-Trailer")
++		w.Header().Set("Dup-Trailer", "v1")
++		w.Header().Set("Other-Trailer", "v2")
++		w.Header().Set(http.TrailerPrefix+"Dup-Trailer", "v1")
++		w.Header().Set(http.TrailerPrefix+"Prefixed", "v3")
++	})
++
++	tr := &Transport{TLSClientConfig: tlsConfigInsecure}
++	defer tr.CloseIdleConnections()
++
++	cl := &http.Client{Transport: tr}
++	resp, err := cl.Get(ts.URL)
++	if err != nil {
++		t.Fatal(err)
++	}
++	io.Copy(io.Discard, resp.Body)
++	resp.Body.Close()
++
++	want := http.Header{
++		"Dup-Trailer":   []string{"v1"},
++		"Other-Trailer": []string{"v2"},
++		"Prefixed":      []string{"v3"},
++	}
++	for k, v := range want {
++		if got := resp.Trailer[k]; !reflect.DeepEqual(got, v) {
++			t.Errorf("trailer %v = %q, want %q", k, got, v)
++		}
++	}
++}
