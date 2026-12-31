@@ -1,6 +1,6 @@
-# sqlite : 3.45.3-r30074
+# sqlite : 3.45.3-r30075
 
-This patch is based on sqlite version 3.45.3-r30074, which is available at:
+This patch is based on sqlite version 3.45.3-r30075, which is available at:
 unknown
 
 ## Affected CVEs:
@@ -12,6 +12,8 @@ unknown
 - CVE-2026-119373
 - CVE-2026-119374
 - CVE-2026-119379
+- CVE-2026-154739
+- CVE-2026-154740
 
 ## How to Apply:
 1. Obtain the APKBUILD file and source code: `apk source sqlite`
