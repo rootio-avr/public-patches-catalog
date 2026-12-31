@@ -1,9 +1,10 @@
-# clamav : 1.4.3+dfsg-1~deb11u1.aikido.1
+# clamav : 0.103.10+dfsg-0+deb11u1.aikido.2
 
-This patch is based on clamav version 1.4.3+dfsg-1~deb11u1.aikido.1, which is available at:
-https://sources.debian.org/src/clamav/1.4.3+dfsg-1~deb11u1/
+This patch is based on clamav version 0.103.10+dfsg-0+deb11u1.aikido.2, which is available at:
+https://sources.debian.org/src/clamav/0.103.10+dfsg-0+deb11u1/
 
 ## Affected CVEs:
+- CVE-2026-20213
 - CVE-2026-20347
 - CVE-2026-20348
 - CVE-2026-20215
@@ -12,6 +13,8 @@ https://sources.debian.org/src/clamav/1.4.3+dfsg-1~deb11u1/
 - CVE-2026-20345
 - CVE-2026-20217
 - CVE-2026-20243
+- CVE-2026-20339
+- CVE-2026-20214
 
 ## How to Apply:
 1. Obtain the source package: `apt source clamav`
