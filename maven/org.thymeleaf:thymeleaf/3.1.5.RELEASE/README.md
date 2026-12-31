@@ -7,6 +7,11 @@ unknown
 - GHSA-6xr7-8ph3-q2g2
 - GHSA-mvwv-34qr-qx5x
 - CVE-2026-136410
+- GHSA-72mg-r9f7-3xq2
+- GHSA-9rqj-fvv9-x6c3
+- GHSA-wpg5-hvfx-6v8w
+- GHSA-hqm7-fm64-hrp8
+- GHSA-x44x-cfph-22qc
 
 ## How to Apply:
 1. Clone or download the source code for org.thymeleaf:thymeleaf
