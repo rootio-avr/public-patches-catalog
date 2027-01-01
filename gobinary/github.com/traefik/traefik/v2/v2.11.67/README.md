@@ -5,6 +5,7 @@ unknown
 
 ## Affected CVEs:
 - CVE-2026-71327
+- CVE-2026-25949
 
 ## How to Apply:
 1. Clone or download the source code for github.com/traefik/traefik/v2
