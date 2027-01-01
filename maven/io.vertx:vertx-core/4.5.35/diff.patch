@@ -1,0 +1,215 @@
+--- a/src/main/java/io/vertx/core/http/impl/Http1xUpgradeToH2CHandler.java
++++ b/src/main/java/io/vertx/core/http/impl/Http1xUpgradeToH2CHandler.java
+@@ -13,9 +13,9 @@ package io.vertx.core.http.impl;
+ 
+ import io.netty.buffer.ByteBuf;
+ import io.netty.buffer.Unpooled;
++import io.netty.channel.ChannelDuplexHandler;
+ import io.netty.channel.ChannelHandler;
+ import io.netty.channel.ChannelHandlerContext;
+-import io.netty.channel.ChannelInboundHandlerAdapter;
+ import io.netty.channel.ChannelPipeline;
+ import io.netty.handler.codec.http.*;
+ import io.netty.handler.codec.http2.*;
+@@ -30,13 +30,16 @@ import static io.netty.handler.codec.http.HttpResponseStatus.BAD_REQUEST;
+ import static io.netty.handler.codec.http.HttpResponseStatus.SWITCHING_PROTOCOLS;
+ import static io.netty.handler.codec.http.HttpVersion.HTTP_1_1;
+ 
+-public class Http1xUpgradeToH2CHandler extends ChannelInboundHandlerAdapter {
++public class Http1xUpgradeToH2CHandler extends ChannelDuplexHandler {
+ 
+   private final HttpServerWorker initializer;
+   private final SslChannelProvider sslChannelProvider;
+   private VertxHttp2ConnectionHandler<Http2ServerConnection> handler;
+   private final boolean isCompressionSupported;
+   private final boolean isDecompressionSupported;
++  private ChannelHandlerContext chctx;
++  private boolean paused;
++  private boolean closed;
+ 
+   Http1xUpgradeToH2CHandler(HttpServerWorker initializer, SslChannelProvider sslChannelProvider, boolean isCompressionSupported, boolean isDecompressionSupported) {
+     this.initializer = initializer;
+@@ -130,6 +133,9 @@ public class Http1xUpgradeToH2CHandler extends ChannelInboundHandlerAdapter {
+           HttpContent content = (HttpContent) msg;
+           ByteBuf buf = VertxHandler.safeBuffer(content.content());
+           boolean end = msg instanceof LastHttpContent;
++          if (!end && !closed) {
++            pause();
++          }
+           ctx.fireChannelRead(new DefaultHttp2DataFrame(buf, end, 0));
+           if (end) {
+             ChannelPipeline pipeline = ctx.pipeline();
+@@ -150,6 +156,40 @@ public class Http1xUpgradeToH2CHandler extends ChannelInboundHandlerAdapter {
+     }
+   }
+ 
++  private void pause() {
++    paused = true;
++    chctx.channel().config().setAutoRead(false);
++  }
++
++  void resume() {
++    if (paused) {
++      paused = false;
++      chctx.channel().config().setAutoRead(true);
++    }
++  }
++
++  void closed() {
++    closed = true;
++    resume();
++  }
++
++  @Override
++  public void handlerAdded(ChannelHandlerContext ctx) {
++    chctx = ctx;
++  }
++
++  @Override
++  public void handlerRemoved(ChannelHandlerContext ctx) {
++    resume();
++  }
++
++  @Override
++  public void read(ChannelHandlerContext ctx) {
++    if (!paused) {
++      ctx.read();
++    }
++  }
++
+   @Override
+   public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
+     if (evt instanceof IdleStateEvent && ((IdleStateEvent) evt).state() == IdleState.ALL_IDLE) {
+--- a/src/main/java/io/vertx/core/http/impl/VertxHttp2ConnectionHandler.java
++++ b/src/main/java/io/vertx/core/http/impl/VertxHttp2ConnectionHandler.java
+@@ -92,6 +92,12 @@ class VertxHttp2ConnectionHandler<C extends Http2ConnectionBase> extends Http2Co
+ 
+       @Override
+       public void onStreamClosed(Http2Stream stream) {
++        if (stream.id() == 1) {
++          Http1xUpgradeToH2CHandler upgrade = chctx.pipeline().get(Http1xUpgradeToH2CHandler.class);
++          if (upgrade != null) {
++            upgrade.closed();
++          }
++        }
+         connection.onStreamClosed(stream);
+       }
+ 
+@@ -282,6 +288,13 @@ class VertxHttp2ConnectionHandler<C extends Http2ConnectionBase> extends Http2Co
+     }
+   }
+ 
++  void consumeUpgradeBody() {
++    Http1xUpgradeToH2CHandler upgrade = chctx.pipeline().get(Http1xUpgradeToH2CHandler.class);
++    if (upgrade != null) {
++      upgrade.resume();
++    }
++  }
++
+   void writeFrame(Http2Stream stream, byte type, short flags, ByteBuf payload) {
+     encoder().writeFrame(chctx, type, stream.id(), new Http2Flags(flags), payload, chctx.newPromise());
+     checkFlush();
+--- a/src/main/java/io/vertx/core/http/impl/VertxHttp2Stream.java
++++ b/src/main/java/io/vertx/core/http/impl/VertxHttp2Stream.java
+@@ -68,9 +68,11 @@ abstract class VertxHttp2Stream<C extends Http2ConnectionBase> {
+         int len = data.length();
+         conn.getContext().emit(null, v -> {
+           if (stream.state().remoteSideOpen()) {
++            conn.consumeCredits(this.stream, len);
++          } else if (stream.id() == 1 && conn.handler.upgraded) {
+             // Handle the HTTP upgrade case
+             // buffers are received by HTTP/1 and not accounted by HTTP/2
+-            conn.consumeCredits(this.stream, len);
++            conn.handler.consumeUpgradeBody();
+           }
+         });
+         handleData(data);
+--- a/src/test/java/io/vertx/core/http/Http2ServerTest.java
++++ b/src/test/java/io/vertx/core/http/Http2ServerTest.java
+@@ -60,6 +60,7 @@ import io.vertx.core.Vertx;
+ import io.vertx.core.buffer.Buffer;
+ import io.vertx.core.http.impl.Http1xOrH2CHandler;
+ import io.vertx.core.http.impl.HttpUtils;
++import io.vertx.core.net.NetSocket;
+ import io.vertx.core.impl.Utils;
+ import io.vertx.core.impl.future.PromiseInternal;
+ import io.vertx.core.streams.ReadStream;
+@@ -2854,6 +2855,49 @@ public class Http2ServerTest extends Http2TestBase {
+     await();
+   }
+ 
++  @Test
++  public void testUpgradeToClearTextPausedRequest() throws Exception {
++    server.close();
++    server = vertx.createHttpServer(serverOptions.setHost(DEFAULT_HTTP_HOST).setPort(DEFAULT_HTTP_PORT).setUseAlpn(false).setSsl(false));
++    AtomicReference<Context> context = new AtomicReference<>();
++    Promise<HttpServerRequest> request = Promise.promise();
++    server.requestHandler(req -> {
++      req.pause();
++      context.set(Vertx.currentContext());
++      request.complete(req);
++    });
++    startServer(testAddress);
++    NetSocket so = Future.await(vertx.createNetClient().connect(testAddress));
++    so.handler(buff -> {});
++    Future.await(so.write("PUT / HTTP/1.1\r\n" +
++      "Host: " + DEFAULT_HTTP_HOST + ":" + DEFAULT_HTTP_PORT + "\r\n" +
++      "Upgrade: h2c\r\n" +
++      "Connection: Upgrade, HTTP2-Settings\r\n" +
++      "HTTP2-Settings: " + HttpUtils.encodeSettings(new io.vertx.core.http.Http2Settings()) + "\r\n" +
++      "Transfer-Encoding: chunked\r\n" +
++      "\r\n"));
++    Buffer chunk = Buffer.buffer(Integer.toHexString(64 * 1024) + "\r\n" + TestUtils.randomAlphaString(64 * 1024) + "\r\n");
++    Future<Void> written = null;
++    for (int i = 0; i < 512; i++) {
++      written = so.write(chunk);
++    }
++    try {
++      Future.await(written, 1, TimeUnit.SECONDS);
++    } catch (Exception ignore) {
++    }
++    long buffered = 0;
++    if (request.future().isComplete()) {
++      HttpServerRequest req = request.future().result();
++      buffered = Future.await(Future.<Long>future(p -> context.get().runOnContext(v1 -> {
++        AtomicLong received = new AtomicLong();
++        req.handler(buff -> received.addAndGet(buff.length()));
++        req.resume();
++        context.get().runOnContext(v2 -> p.complete(received.get()));
++      })));
++    }
++    assertTrue("The paused request buffered " + buffered + " bytes", buffered < 4 * 1024 * 1024);
++  }
++
+   @Test
+   public void testIdleTimeout() throws Exception {
+     waitFor(5);
+--- a/pom.xml
++++ b/pom.xml
+@@ -61,7 +61,7 @@
+       <dependency>
+         <groupId>io.vertx</groupId>
+         <artifactId>vertx-dependencies</artifactId>
+-        <version>${project.version}</version>
++        <version>4.5.35</version>
+         <type>pom</type>
+         <scope>import</scope>
+       </dependency>
+@@ -340,6 +340,17 @@
+       </plugins>
+     </pluginManagement>
+     <plugins>
++
++      <plugin>
++        <groupId>org.apache.maven.plugins</groupId>
++        <artifactId>maven-source-plugin</artifactId>
++        <executions>
++          <execution>
++            <id>attach-sources</id>
++            <phase>none</phase>
++          </execution>
++        </executions>
++      </plugin>
+ 
+       <plugin>
+         <artifactId>maven-compiler-plugin</artifactId>
