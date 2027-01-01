@@ -6,6 +6,7 @@ unknown
 ## Affected CVEs:
 - AIKIDO-2026-748560
 - AIKIDO-2026-137610
+- AIKIDO-2026-889170
 
 ## How to Apply:
 1. Clone or download the source code for org.springframework.integration:spring-integration
