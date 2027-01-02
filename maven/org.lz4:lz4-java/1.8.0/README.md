@@ -6,6 +6,7 @@ unknown
 ## Affected CVEs:
 - CVE-2025-66566
 - CVE-2025-12183
+- CVE-2026-106451
 
 ## How to Apply:
 1. Clone or download the source code for org.lz4:lz4-java
