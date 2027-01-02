@@ -1,6 +1,6 @@
-# curl : 8.5.0-r00076
+# curl : 8.5.0-r00077
 
-This patch is based on curl version 8.5.0-r00076, which is available at:
+This patch is based on curl version 8.5.0-r00077, which is available at:
 unknown
 
 ## Affected CVEs:
@@ -36,6 +36,11 @@ unknown
 - CVE-2026-86410
 - CVE-2026-107928
 - CVE-2026-87863
+- CVE-2026-124334
+- CVE-2026-115528
+- CVE-2026-124332
+- CVE-2026-111951
+- CVE-2026-125700
 
 ## How to Apply:
 1. Obtain the APKBUILD file and source code: `apk source curl`
