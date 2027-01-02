@@ -6,6 +6,7 @@ unknown
 ## Affected CVEs:
 - CVE-2026-63209
 - CVE-2026-116591
+- AIKIDO-2026-288845
 
 ## How to Apply:
 1. Clone or download the source code for github.com/klauspost/compress
