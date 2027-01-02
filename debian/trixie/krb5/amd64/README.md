@@ -1,6 +1,6 @@
-# krb5 : 1.21.3-5+deb13u2.aikido.8
+# krb5 : 1.21.3-5+deb13u2.aikido.9
 
-This patch is based on krb5 version 1.21.3-5+deb13u2.aikido.8, which is available at:
+This patch is based on krb5 version 1.21.3-5+deb13u2.aikido.9, which is available at:
 https://sources.debian.org/src/krb5/1.21.3-5+deb13u2/
 
 ## Affected CVEs:
@@ -8,6 +8,7 @@ https://sources.debian.org/src/krb5/1.21.3-5+deb13u2/
 - CVE-2026-144713
 - CVE-2026-144714
 - CVE-2026-137717
+- CVE-2026-144715
 
 ## How to Apply:
 1. Obtain the source package: `apt source krb5`
