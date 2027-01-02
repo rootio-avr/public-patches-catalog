@@ -7,6 +7,7 @@ unknown
 - GHSA-3w6p-2j3q-9pfx
 - GHSA-jj57-9jvc-83pj
 - GHSA-vcj6-jq49-2h62
+- GHSA-hpxj-cq36-h85j
 
 ## How to Apply:
 1. Clone or download the source code for asyncssh
