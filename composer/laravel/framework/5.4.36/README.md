@@ -4,6 +4,7 @@ This patch is based on laravel/framework version 5.4.36, which is available at:
 unknown
 
 ## Affected CVEs:
+- CVE-2017-16894
 - CVE-2018-15133
 - CVE-2020-19316
 - CVE-2020-24941
