@@ -1,0 +1,1259 @@
+--- a/internal/delta/reader.go
++++ b/internal/delta/reader.go
+@@ -69,7 +69,9 @@
+ 	copy(rc.state[:], buffer[j:rc.delta])
+ 	copy(rc.state[rc.delta-j:], buffer[:j])
+ 
+-	return n, nil
++	// Pass on io.EOF, otherwise a caller expecting more data reads nothing
++	// forever
++	return n, err //nolint:wrapcheck
+ }
+ 
+ // NewReader returns a new Delta io.ReadCloser.
+@@ -84,6 +86,6 @@
+ 
+ 	return &readCloser{
+ 		rc:    readers[0],
+-		delta: int(p[0] + 1),
++		delta: int(p[0]) + 1,
+ 	}, nil
+ }
+--- /dev/null
++++ b/internal/delta/reader_internal_test.go
+@@ -0,0 +1,39 @@
++package delta
++
++import (
++	"bytes"
++	"io"
++	"testing"
++)
++
++func TestReadEOF(t *testing.T) {
++	t.Parallel()
++
++	rc, err := NewReader([]byte{0}, 0, []io.ReadCloser{io.NopCloser(bytes.NewReader([]byte{1, 1, 1}))})
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	// Would loop forever if io.EOF was swallowed
++	b, err := io.ReadAll(rc)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	if !bytes.Equal(b, []byte{1, 2, 3}) {
++		t.Fatalf("unexpected output %v", b)
++	}
++}
++
++func TestNewReaderMaxDelta(t *testing.T) {
++	t.Parallel()
++
++	rc, err := NewReader([]byte{255}, 0, []io.ReadCloser{io.NopCloser(bytes.NewReader(nil))})
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	if d := rc.(*readCloser).delta; d != 256 { //nolint:forcetypeassert
++		t.Fatalf("delta = %d, want 256", d)
++	}
++}
+--- a/reader.go
++++ b/reader.go
+@@ -443,6 +443,10 @@
+ 		if streamsInfo, err = readStreamsInfo(br); err != nil {
+ 			return err
+ 		}
++
++		if err = streamsInfo.checkPackRange(uint64(z.end - z.start)); err != nil { //nolint:gosec
++			return err
++		}
+ 	default:
+ 		return errUnexpectedID
+ 	}
+@@ -465,6 +469,12 @@
+ 			return errOneHeaderStream
+ 		}
+ 
++		// A compressed header can declare almost any size in very
++		// little space, so cap it
++		if streamsInfo.unpackInfo.folder[0].unpackSize() > maxHeaderSize {
++			return errHeaderTooLarge
++		}
++
+ 		var (
+ 			fr        *folderReadCloser
+ 			crc       uint32
+@@ -483,7 +493,9 @@
+ 			err = errors.Join(err, fr.Close())
+ 		}()
+ 
+-		if header, err = readEncodedHeader(util.ByteReadCloser(fr)); err != nil {
++		// Not every decoder stops at the declared size, so bound it here
++		lr := io.NopCloser(io.LimitReader(fr, int64(streamsInfo.unpackInfo.folder[0].unpackSize()))) //nolint:gosec
++		if header, err = readEncodedHeader(util.ByteReadCloser(lr)); err != nil {
+ 			return &ReadError{
+ 				Encrypted: fr.hasEncryption,
+ 				Err:       err,
+@@ -493,6 +505,10 @@
+ 		if crc != 0 && !util.CRC32Equal(fr.Checksum(), crc) {
+ 			return errChecksum
+ 		}
++	}
++
++	if err = header.streamsInfo.checkPackRange(uint64(z.end - z.start)); err != nil { //nolint:gosec
++		return err
+ 	}
+ 
+ 	z.si = header.streamsInfo
+--- a/struct.go
++++ b/struct.go
+@@ -212,7 +212,7 @@
+ 
+ func (si *streamsInfo) FileFolderAndSize(file int) (int, uint64, uint32) {
+ 	var (
+-		folder  int
++		folder         = file // Without substreams, each folder is one file
+ 		streams uint64 = 1
+ 		crc     uint32
+ 	)
+@@ -237,7 +237,7 @@
+ 			crc = si.unpackInfo.digest[folder]
+ 		}
+ 
+-		return folder, si.unpackInfo.folder[folder].size[len(si.unpackInfo.folder[folder].coder)-1], crc
++		return folder, si.unpackInfo.folder[folder].unpackSize(), crc
+ 	}
+ 
+ 	return folder, si.subStreamsInfo.size[file], crc
+--- a/types.go
++++ b/types.go
+@@ -7,7 +7,9 @@
+ 	"errors"
+ 	"fmt"
+ 	"io"
++	"math"
+ 	"math/bits"
++	"slices"
+ 	"time"
+ 
+ 	"github.com/bodgit/sevenzip/internal/util"
+@@ -50,8 +52,66 @@
+ 	errUnexpectedID           = errors.New("sevenzip: unexpected id")
+ 	errMissingUnpackInfo      = errors.New("sevenzip: missing unpack info")
+ 	errWrongNumberOfFilenames = errors.New("sevenzip: wrong number of filenames")
++	errUint64NonZero          = errors.New("sevenzip: uint64 value must be non-zero")
++	errUint64TooLarge         = errors.New("sevenzip: uint64 value too large")
++	errInvalidBindPair        = errors.New("sevenzip: invalid bind pair")
++	errStreamMismatch         = errors.New("sevenzip: number of files and streams do not match")
++	errMissingSubStreamSizes  = errors.New("sevenzip: missing substream sizes")
++	errSubStreamSizes         = errors.New("sevenzip: substream sizes exceed folder size")
++	errInvalidPackedStream    = errors.New("sevenzip: invalid packed stream")
++	errMissingPackInfo        = errors.New("sevenzip: missing pack info")
++	errPackStreamMismatch     = errors.New("sevenzip: number of folder and pack streams do not match")
++	errPackRange              = errors.New("sevenzip: pack streams exceed archive")
++	errTooManyCoders          = errors.New("sevenzip: too many coders in folder")
++	errTooManyCoderStreams    = errors.New("sevenzip: too many coder streams in folder")
++	errTooManyFiles           = errors.New("sevenzip: too many files")
++	errTooManyFolders         = errors.New("sevenzip: too many folders")
++	errTooManyStreams         = errors.New("sevenzip: too many streams")
++	errTooManyPackStreams     = errors.New("sevenzip: too many packed streams")
++	errHeaderTooLarge         = errors.New("sevenzip: header too large")
++	errCoderPropertiesSize    = errors.New("sevenzip: coder properties too large")
+ )
+ 
++const (
++	// maxCoders and maxCoderStreams are the limits 7-Zip places on the
++	// number of coders, and their streams, in a folder.
++	maxCoders       = 64
++	maxCoderStreams = 64
++
++	// maxCoderProperties is the most property bytes a coder can have.
++	maxCoderProperties = 1 << 10
++
++	// maxFiles is the most files an archive can have. A compressed header
++	// can describe a vast number of files in very little space, so the
++	// count needs a hard limit. Each folder and each stream holds at least
++	// one file, so they share the same limit.
++	maxFiles   = 1 << 20
++	maxFolders = maxFiles
++	maxStreams = maxFiles
++
++	// maxPackStreams allows for BCJ2, which needs four packed streams for
++	// each folder.
++	maxPackStreams = 4 * maxFolders
++
++	// maxHeaderSize is the largest an encoded header can be once decoded.
++	maxHeaderSize = 1 << 28
++)
++
++func checkUint64(v uint64, nonZero bool) error {
++	if nonZero && v == 0 {
++		return errUint64NonZero
++	}
++
++	// Ensure the value does not exceed math.MaxInt to prevent conversion
++	// panics when passed to make() on 32-bit architectures, and limit it
++	// to math.MaxUint32 to prevent allocation panics on 64-bit ones.
++	if v > uint64(math.MaxInt) || v > math.MaxUint32 {
++		return errUint64TooLarge
++	}
++
++	return nil
++}
++
+ func readUint64(r io.ByteReader) (uint64, error) {
+ 	b, err := r.ReadByte()
+ 	if err != nil {
+@@ -77,11 +137,32 @@
+ 	return v, nil
+ }
+ 
++// readUint64Bounded is for values that are ultimately used as the length
++// argument of a slice.
++func readUint64Bounded(r io.ByteReader, nonZero bool) (uint64, error) {
++	v, err := readUint64(r)
++	if err != nil {
++		return 0, err
++	}
++
++	if err := checkUint64(v, nonZero); err != nil {
++		return 0, err
++	}
++
++	return v, nil
++}
++
+ func readBool(r io.ByteReader, count uint64) ([]bool, error) {
+-	defined := make([]bool, count)
++	if err := checkUint64(count, true); err != nil {
++		return nil, err
++	}
+ 
++	// Limit the initial capacity so invalid high counts can't force a huge
++	// allocation, the slice grows with the data actually read.
++	defined := make([]bool, 0, min(count, 1024))
++
+ 	var b, mask byte
+-	for i := range defined {
++	for i := uint64(0); i < count; i++ {
+ 		if mask == 0 {
+ 			var err error
+ 
+@@ -93,14 +174,21 @@
+ 			mask = 0x80
+ 		}
+ 
+-		defined[i] = (b & mask) != 0
++		defined = append(defined, (b&mask) != 0)
+ 		mask >>= 1
+ 	}
+ 
+ 	return defined, nil
+ }
+ 
++// readOptionalBool reads a vector of count booleans which may be replaced by a
++// single byte marking them all as true, in which case nil is returned rather
++// than allocating count booleans that aren't backed by any data.
+ func readOptionalBool(r io.ByteReader, count uint64) ([]bool, error) {
++	if err := checkUint64(count, true); err != nil {
++		return nil, err
++	}
++
+ 	all, err := r.ReadByte()
+ 	if err != nil {
+ 		return nil, fmt.Errorf("readOptionalBool: ReadByte error: %w", err)
+@@ -110,43 +198,50 @@
+ 		return readBool(r, count)
+ 	}
+ 
+-	defined := make([]bool, count)
+-	for i := range defined {
+-		defined[i] = true
+-	}
+-
+-	return defined, nil
++	return nil, nil
+ }
+ 
+ func readSizes(r io.ByteReader, count uint64) ([]uint64, error) {
+-	sizes := make([]uint64, count)
++	if err := checkUint64(count, true); err != nil {
++		return nil, err
++	}
+ 
++	sizes := make([]uint64, 0, min(count, 1024))
++
+ 	for i := uint64(0); i < count; i++ {
+ 		size, err := readUint64(r)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+ 
+-		sizes[i] = size
++		sizes = append(sizes, size)
+ 	}
+ 
+ 	return sizes, nil
+ }
+ 
+ func readCRC(r util.Reader, count uint64) ([]uint32, error) {
++	if err := checkUint64(count, true); err != nil {
++		return nil, err
++	}
++
+ 	defined, err := readOptionalBool(r, count)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 
+-	crcs := make([]uint32, count)
++	crcs := make([]uint32, 0, min(count, 1024))
+ 
+-	for i := range defined {
+-		if defined[i] {
+-			if err := binary.Read(r, binary.LittleEndian, &crcs[i]); err != nil {
++	for i := uint64(0); i < count; i++ {
++		var crc uint32
++
++		if defined == nil || defined[i] {
++			if err := binary.Read(r, binary.LittleEndian, &crc); err != nil {
+ 				return nil, fmt.Errorf("readCRC: Read error: %w", err)
+ 			}
+ 		}
++
++		crcs = append(crcs, crc)
+ 	}
+ 
+ 	return crcs, nil
+@@ -163,11 +258,15 @@
+ 		return nil, err
+ 	}
+ 
+-	p.streams, err = readUint64(r)
++	p.streams, err = readUint64Bounded(r, true)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 
++	if p.streams > maxPackStreams {
++		return nil, errTooManyPackStreams
++	}
++
+ 	id, err := r.ReadByte()
+ 	if err != nil {
+ 		return nil, fmt.Errorf("readPackInfo: ReadByte error: %w", err)
+@@ -212,21 +311,17 @@
+ 	}
+ 
+ 	c.id = make([]byte, v&0xf)
+-	if n, err := r.Read(c.id); err != nil || n != int(v&0xf) {
+-		if err != nil {
+-			return nil, fmt.Errorf("readCoder: Read error: %w", err)
+-		}
+-
+-		return nil, errIncompleteRead
++	if _, err := io.ReadFull(r, c.id); err != nil {
++		return nil, fmt.Errorf("readCoder: ReadFull error: %w", err)
+ 	}
+ 
+ 	if v&0x10 != 0 {
+-		c.in, err = readUint64(r)
++		c.in, err = readUint64Bounded(r, true)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+ 
+-		c.out, err = readUint64(r)
++		c.out, err = readUint64Bounded(r, true)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -235,63 +330,84 @@
+ 	}
+ 
+ 	if v&0x20 != 0 {
+-		size, err := readUint64(r)
++		size, err := readUint64Bounded(r, true)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+ 
+-		c.properties = make([]byte, size)
+-		if n, err := r.Read(c.properties); err != nil || uint64(n) != size { //nolint:gosec
+-			if err != nil {
+-				return nil, fmt.Errorf("readCoder: Read error: %w", err)
+-			}
++		if size > maxCoderProperties {
++			return nil, errCoderPropertiesSize
++		}
+ 
+-			return nil, errIncompleteRead
++		c.properties = make([]byte, size)
++		if _, err := io.ReadFull(r, c.properties); err != nil {
++			return nil, fmt.Errorf("readCoder: ReadFull error: %w", err)
+ 		}
+ 	}
+ 
+ 	return c, nil
+ }
+ 
+-//nolint:cyclop
++//nolint:cyclop,funlen,gocognit
+ func readFolder(r util.Reader) (*folder, error) {
+ 	f := new(folder)
+ 
+-	coders, err := readUint64(r)
++	coders, err := readUint64Bounded(r, true)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 
+-	f.coder = make([]*coder, coders)
++	if coders > maxCoders {
++		return nil, errTooManyCoders
++	}
+ 
++	f.coder = make([]*coder, 0, coders)
++
+ 	for i := uint64(0); i < coders; i++ {
+-		if f.coder[i], err = readCoder(r); err != nil {
++		c, err := readCoder(r)
++		if err != nil {
+ 			return nil, err
+ 		}
+ 
+-		f.in += f.coder[i].in
+-		f.out += f.coder[i].out
++		f.coder = append(f.coder, c)
++
++		f.in += c.in
++		f.out += c.out
++
++		// Each coder has at most maxCoderStreams streams so this can't
++		// overflow. The stream counts size several slices, so limit them
++		if f.in > maxCoderStreams || f.out > maxCoderStreams {
++			return nil, errTooManyCoderStreams
++		}
+ 	}
+ 
++	if f.in < f.out {
++		return nil, errInvalidBindPair
++	}
++
+ 	bindPairs := f.out - 1
+ 
+-	f.bindPair = make([]*bindPair, bindPairs)
++	f.bindPair = make([]*bindPair, 0, bindPairs)
+ 
+ 	for i := uint64(0); i < bindPairs; i++ {
+-		in, err := readUint64(r)
++		in, err := readUint64Bounded(r, false)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+ 
+-		out, err := readUint64(r)
++		out, err := readUint64Bounded(r, false)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+ 
+-		f.bindPair[i] = &bindPair{
++		if in >= f.in || out >= f.out {
++			return nil, errInvalidBindPair
++		}
++
++		f.bindPair = append(f.bindPair, &bindPair{
+ 			in:  in,
+ 			out: out,
+-		}
++		})
+ 	}
+ 
+ 	f.packedStreams = f.in - bindPairs
+@@ -312,6 +428,14 @@
+ 		}
+ 	}
+ 
++	// Each packed stream must be an input, and there must be exactly the
++	// expected number of them otherwise the pack sizes will be misread
++	if uint64(len(f.packed)) != f.packedStreams || slices.ContainsFunc(f.packed, func(i uint64) bool {
++		return i >= f.in
++	}) {
++		return nil, errInvalidPackedStream
++	}
++
+ 	return f, nil
+ }
+ 
+@@ -327,11 +451,15 @@
+ 		return nil, errUnexpectedID
+ 	}
+ 
+-	folders, err := readUint64(r)
++	folders, err := readUint64Bounded(r, true)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 
++	if folders > maxFolders {
++		return nil, errTooManyFolders
++	}
++
+ 	external, err := r.ReadByte()
+ 	if err != nil {
+ 		return nil, fmt.Errorf("readUnpackInfo: ReadByte error: %w", err)
+@@ -351,12 +479,15 @@
+ 		return nil, errors.New("sevenzip: TODO readUnpackInfo external") //nolint:goerr113
+ 	}
+ 
+-	u.folder = make([]*folder, folders)
++	u.folder = make([]*folder, 0, min(folders, 1024))
+ 
+ 	for i := uint64(0); i < folders; i++ {
+-		if u.folder[i], err = readFolder(r); err != nil {
++		f, err := readFolder(r)
++		if err != nil {
+ 			return nil, err
+ 		}
++
++		u.folder = append(u.folder, f)
+ 	}
+ 
+ 	if id, err := r.ReadByte(); err != nil || id != idCodersUnpackSize {
+@@ -373,6 +504,10 @@
+ 			total += c.out
+ 		}
+ 
++		if err := checkUint64(total, true); err != nil {
++			return nil, err
++		}
++
+ 		f.size = make([]uint64, total)
+ 		for i := range f.size {
+ 			if f.size[i], err = readUint64(r); err != nil {
+@@ -404,6 +539,38 @@
+ 	return u, nil
+ }
+ 
++// readSubStreamSizes appends the sizes of the n streams in a folder of the
++// given size to sizes. Only the first n-1 sizes are stored, the last is
++// whatever remains of the folder.
++func readSubStreamSizes(r util.Reader, sizes []uint64, n, folderSize uint64) ([]uint64, error) {
++	if n == 0 {
++		return sizes, nil
++	}
++
++	var total uint64
++
++	for i := uint64(0); i < n-1; i++ {
++		size, err := readUint64(r)
++		if err != nil {
++			return nil, err
++		}
++
++		// Check the total doesn't overflow
++		if total+size < total {
++			return nil, errSubStreamSizes
++		}
++
++		total += size
++		sizes = append(sizes, size)
++	}
++
++	if total > folderSize {
++		return nil, errSubStreamSizes
++	}
++
++	return append(sizes, folderSize-total), nil
++}
++
+ //nolint:cyclop,funlen
+ func readSubStreamsInfo(r util.Reader, folder []*folder) (*subStreamsInfo, error) {
+ 	s := new(subStreamsInfo)
+@@ -431,30 +598,29 @@
+ 		}
+ 	}
+ 
+-	// Count the files in each stream
++	// Count the files in each stream, checking each value first so the
++	// total can't overflow
+ 	files := uint64(0)
+ 	for _, v := range s.streams {
++		if v > maxStreams-files {
++			return nil, errTooManyStreams
++		}
++
+ 		files += v
+ 	}
+ 
++	// Sizes are required if any folder has more than one stream
++	if id != idSize && slices.ContainsFunc(s.streams, func(v uint64) bool { return v > 1 }) {
++		return nil, errMissingSubStreamSizes
++	}
++
+ 	if id == idSize {
+-		s.size = make([]uint64, files)
+-		k := 0
++		s.size = make([]uint64, 0, min(files, 1024))
+ 
+ 		for i := range s.streams {
+-			total := uint64(0)
+-
+-			for j := uint64(1); j < s.streams[i]; j++ {
+-				if s.size[k], err = readUint64(r); err != nil {
+-					return nil, err
+-				}
+-
+-				total += s.size[k]
+-				k++
++			if s.size, err = readSubStreamSizes(r, s.size, s.streams[i], folder[i].unpackSize()); err != nil {
++				return nil, err
+ 			}
+-
+-			s.size[k] = folder[i].unpackSize() - total
+-			k++
+ 		}
+ 
+ 		id, err = r.ReadByte()
+@@ -531,10 +697,67 @@
+ 		return nil, errUnexpectedID
+ 	}
+ 
++	if err := s.checkPackStreams(); err != nil {
++		return nil, err
++	}
++
+ 	return s, nil
+ }
+ 
++// checkPackStreams ensures there is exactly one pack stream with a size for
++// each packed stream across all of the folders.
++func (si *streamsInfo) checkPackStreams() error {
++	if si.unpackInfo == nil {
++		return nil
++	}
++
++	var streams uint64
++	for _, f := range si.unpackInfo.folder {
++		streams += f.packedStreams
++	}
++
++	if si.packInfo == nil || si.packInfo.size == nil {
++		return errMissingPackInfo
++	}
++
++	if streams != uint64(len(si.packInfo.size)) {
++		return errPackStreamMismatch
++	}
++
++	return nil
++}
++
++// checkPackRange ensures the pack streams lie within the given number of bytes
++// between the start header and the header, as 7-Zip does. Otherwise the
++// declared sizes aren't backed by any data.
++func (si *streamsInfo) checkPackRange(limit uint64) error {
++	if si == nil || si.packInfo == nil {
++		return nil
++	}
++
++	if si.packInfo.position > limit {
++		return errPackRange
++	}
++
++	// Subtract rather than add so a large size can't overflow
++	limit -= si.packInfo.position
++
++	for _, size := range si.packInfo.size {
++		if size > limit {
++			return errPackRange
++		}
++
++		limit -= size
++	}
++
++	return nil
++}
++
+ func readTimes(r util.Reader, count uint64) ([]time.Time, error) {
++	if err := checkUint64(count, true); err != nil {
++		return nil, err
++	}
++
+ 	defined, err := readOptionalBool(r, count)
+ 	if err != nil {
+ 		return nil, err
+@@ -559,17 +782,21 @@
+ 		return nil, errors.New("sevenzip: TODO readTimes external") //nolint:goerr113
+ 	}
+ 
+-	times := make([]time.Time, count)
++	times := make([]time.Time, 0, min(count, 1024))
+ 
+-	for i := range defined {
+-		if defined[i] {
++	for i := uint64(0); i < count; i++ {
++		var t time.Time
++
++		if defined == nil || defined[i] {
+ 			var ft windows.Filetime
+ 			if err := binary.Read(r, binary.LittleEndian, &ft); err != nil {
+ 				return nil, fmt.Errorf("readTimes: Read error: %w", err)
+ 			}
+ 
+-			times[i] = time.Unix(0, ft.Nanoseconds()).UTC()
++			t = time.Unix(0, ft.Nanoseconds()).UTC()
+ 		}
++
++		times = append(times, t)
+ 	}
+ 
+ 	return times, nil
+@@ -592,6 +819,14 @@
+ }
+ 
+ func readNames(r util.Reader, count, length uint64) ([]string, error) {
++	if err := checkUint64(count, true); err != nil {
++		return nil, err
++	}
++
++	if length == 0 {
++		return nil, errWrongNumberOfFilenames
++	}
++
+ 	external, err := r.ReadByte()
+ 	if err != nil {
+ 		return nil, fmt.Errorf("readNames: ReadByte error: %w", err)
+@@ -615,7 +850,7 @@
+ 	scanner := bufio.NewScanner(transform.NewReader(io.LimitReader(r, int64(length-1)), utf16le.NewDecoder())) //nolint:gosec,lll
+ 	scanner.Split(splitNull)
+ 
+-	names, i := make([]string, 0, count), uint64(0)
++	names, i := make([]string, 0, min(count, 1024)), uint64(0)
+ 	for scanner.Scan() {
+ 		names = append(names, scanner.Text())
+ 		i++
+@@ -633,6 +868,10 @@
+ }
+ 
+ func readAttributes(r util.Reader, count uint64) ([]uint32, error) {
++	if err := checkUint64(count, true); err != nil {
++		return nil, err
++	}
++
+ 	defined, err := readOptionalBool(r, count)
+ 	if err != nil {
+ 		return nil, err
+@@ -657,31 +896,46 @@
+ 		return nil, errors.New("sevenzip: TODO readAttributes external") //nolint:goerr113
+ 	}
+ 
+-	attributes := make([]uint32, count)
++	attributes := make([]uint32, 0, min(count, 1024))
+ 
+-	for i := range defined {
+-		if defined[i] {
+-			if err := binary.Read(r, binary.LittleEndian, &attributes[i]); err != nil {
++	for i := uint64(0); i < count; i++ {
++		var a uint32
++
++		if defined == nil || defined[i] {
++			if err := binary.Read(r, binary.LittleEndian, &a); err != nil {
+ 				return nil, fmt.Errorf("readAttributes: Read error: %w", err)
+ 			}
+ 		}
++
++		attributes = append(attributes, a)
+ 	}
+ 
+ 	return attributes, nil
+ }
+ 
++// readFilesInfo reads the file properties for the given number of streams,
++// one for each file that isn't empty.
++//
+ //nolint:cyclop,funlen,gocognit,gocyclo
+-func readFilesInfo(r util.Reader) (*filesInfo, error) {
+-	f := new(filesInfo)
+-
+-	files, err := readUint64(r)
++func readFilesInfo(r util.Reader, streams uint64) (*filesInfo, error) {
++	files, err := readUint64Bounded(r, true)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 
+-	f.file = make([]FileHeader, files)
++	if files > maxFiles {
++		return nil, errTooManyFiles
++	}
+ 
+-	var emptyStreams uint64
++	// The number of files isn't backed by any data so the files can't be
++	// allocated until the properties have been read and the number checked
++	var (
++		emptyStream, emptyFile      []bool
++		emptyStreams                uint64
++		created, accessed, modified []time.Time
++		names                       []string
++		attributes                  []uint32
++	)
+ 
+ 	for {
+ 		property, err := r.ReadByte()
+@@ -700,80 +954,51 @@
+ 
+ 		switch property {
+ 		case idEmptyStream:
+-			empty, err := readBool(r, files)
+-			if err != nil {
++			if emptyStream, err = readBool(r, files); err != nil {
+ 				return nil, err
+ 			}
+ 
+-			for i := range f.file {
+-				f.file[i].isEmptyStream = empty[i]
++			emptyStreams = 0
+ 
+-				if empty[i] {
++			for _, empty := range emptyStream {
++				if empty {
+ 					emptyStreams++
+ 				}
+ 			}
++
++			// Any empty files were for the previous empty streams
++			emptyFile = nil
+ 		case idEmptyFile:
+-			empty, err := readBool(r, emptyStreams)
+-			if err != nil {
++			if emptyFile, err = readBool(r, emptyStreams); err != nil {
+ 				return nil, err
+ 			}
+-
+-			j := 0
+-
+-			for i := range f.file {
+-				if f.file[i].isEmptyStream {
+-					f.file[i].isEmptyFile = empty[j]
+-					j++
+-				}
+-			}
+ 		case idCTime:
+-			times, err := readTimes(r, files)
+-			if err != nil {
++			if created, err = readTimes(r, files); err != nil {
+ 				return nil, err
+ 			}
+-
+-			for i, t := range times {
+-				f.file[i].Created = t
+-			}
+ 		case idATime:
+-			times, err := readTimes(r, files)
+-			if err != nil {
++			if accessed, err = readTimes(r, files); err != nil {
+ 				return nil, err
+ 			}
+-
+-			for i, t := range times {
+-				f.file[i].Accessed = t
+-			}
+ 		case idMTime:
+-			times, err := readTimes(r, files)
+-			if err != nil {
++			if modified, err = readTimes(r, files); err != nil {
+ 				return nil, err
+ 			}
+-
+-			for i, t := range times {
+-				f.file[i].Modified = t
+-			}
+ 		case idName:
+-			names, err := readNames(r, files, length)
+-			if err != nil {
++			if names, err = readNames(r, files, length); err != nil {
+ 				return nil, err
+ 			}
+-
+-			for i, n := range names {
+-				f.file[i].Name = n
+-			}
+ 		case idWinAttributes:
+-			attributes, err := readAttributes(r, files)
+-			if err != nil {
++			if attributes, err = readAttributes(r, files); err != nil {
+ 				return nil, err
+ 			}
+-
+-			for i, a := range attributes {
+-				f.file[i].Attributes = a
+-			}
+ 		case idStartPos:
+ 			return nil, errors.New("sevenzip: TODO idStartPos") //nolint:goerr113
+ 		case idDummy:
++			if err := checkUint64(length, false); err != nil {
++				return nil, err
++			}
++
+ 			if _, err := io.CopyN(io.Discard, r, int64(length)); err != nil { //nolint:gosec
+ 				return nil, fmt.Errorf("readFilesInfo: CopyN error: %w", err)
+ 			}
+@@ -782,6 +1007,50 @@
+ 		}
+ 	}
+ 
++	// As 7-Zip does, ensure there is exactly one stream for each file
++	// that isn't empty, so they can be safely mapped to each other
++	if files-emptyStreams != streams {
++		return nil, errStreamMismatch
++	}
++
++	f := &filesInfo{file: make([]FileHeader, files)}
++
++	j := 0
++
++	for i := range f.file {
++		fh := &f.file[i]
++
++		if emptyStream != nil && emptyStream[i] {
++			fh.isEmptyStream = true
++
++			if emptyFile != nil {
++				fh.isEmptyFile = emptyFile[j]
++			}
++
++			j++
++		}
++
++		if created != nil {
++			fh.Created = created[i]
++		}
++
++		if accessed != nil {
++			fh.Accessed = accessed[i]
++		}
++
++		if modified != nil {
++			fh.Modified = modified[i]
++		}
++
++		if names != nil {
++			fh.Name = names[i]
++		}
++
++		if attributes != nil {
++			fh.Attributes = attributes[i]
++		}
++	}
++
+ 	return f, nil
+ }
+ 
+@@ -826,7 +1095,7 @@
+ 	}
+ 
+ 	if id == idFilesInfo {
+-		if h.filesInfo, err = readFilesInfo(r); err != nil {
++		if h.filesInfo, err = readFilesInfo(r, h.streamsInfo.streams()); err != nil {
+ 			return nil, err
+ 		}
+ 
+@@ -856,6 +1125,25 @@
+ 	}
+ 
+ 	return h, nil
++}
++
++// streams returns the number of streams across all of the folders.
++func (si *streamsInfo) streams() uint64 {
++	switch {
++	case si == nil || si.unpackInfo == nil:
++		return 0
++	case si.subStreamsInfo != nil:
++		var streams uint64
++
++		for _, n := range si.subStreamsInfo.streams {
++			streams += n
++		}
++
++		return streams
++	default:
++		// Without substreams, each folder is a single stream
++		return uint64(len(si.unpackInfo.folder))
++	}
+ }
+ 
+ func readEncodedHeader(r util.Reader) (*header, error) {
+--- /dev/null
++++ b/types_internal_test.go
+@@ -0,0 +1,60 @@
++package sevenzip
++
++import (
++	"bytes"
++	"math"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestReadCoderPropertiesTooLarge(t *testing.T) {
++	t.Parallel()
++
++	// One byte id, properties present, declared as 2000 bytes
++	_, err := readCoder(bytes.NewReader([]byte{0x21, 0x00, 0x87, 0xd0}))
++	require.ErrorIs(t, err, errCoderPropertiesSize)
++}
++
++func TestReadFolderTooManyCoders(t *testing.T) {
++	t.Parallel()
++
++	// 65 coders declared
++	_, err := readFolder(bytes.NewReader([]byte{0x41}))
++	require.ErrorIs(t, err, errTooManyCoders)
++}
++
++func TestReadSizesBoundedAllocation(t *testing.T) {
++	t.Parallel()
++
++	// A huge count with no backing data must fail without allocating it
++	_, err := readSizes(bytes.NewReader(nil), math.MaxUint32)
++	require.Error(t, err)
++
++	_, err = readSizes(bytes.NewReader(nil), math.MaxUint32+1)
++	require.ErrorIs(t, err, errUint64TooLarge)
++
++	_, err = readBool(bytes.NewReader(nil), math.MaxUint64)
++	require.ErrorIs(t, err, errUint64TooLarge)
++}
++
++func TestReadOptionalBoolAllDefined(t *testing.T) {
++	t.Parallel()
++
++	defined, err := readOptionalBool(bytes.NewReader([]byte{0x01}), math.MaxUint32)
++	require.NoError(t, err)
++	require.Nil(t, defined)
++}
++
++func TestCheckPackRange(t *testing.T) {
++	t.Parallel()
++
++	si := &streamsInfo{packInfo: &packInfo{position: 4, size: []uint64{10, 20}}}
++
++	require.NoError(t, si.checkPackRange(34))
++	require.ErrorIs(t, si.checkPackRange(33), errPackRange)
++	require.ErrorIs(t, si.checkPackRange(3), errPackRange)
++
++	si.packInfo.size = []uint64{math.MaxUint64, 2}
++	require.ErrorIs(t, si.checkPackRange(100), errPackRange)
++}
+
+--- a/types.go
++++ b/types.go
+@@ -1109,10 +1109,14 @@
+ 		return nil, errUnexpectedID
+ 	}
+ 
+-	if h.streamsInfo == nil || h.filesInfo == nil {
++	if h.filesInfo == nil {
+ 		return h, nil
+ 	}
+ 
++	if err := h.checkStreams(); err != nil {
++		return nil, err
++	}
++
+ 	j := 0
+ 
+ 	for i := range h.filesInfo.file {
+@@ -1145,7 +1149,38 @@
+ 		return uint64(len(si.unpackInfo.folder))
+ 	}
+ }
++
++// checkStreams ensures there is exactly one stream for each file that isn't
++// empty, so they can be safely mapped to each other.
++func (h *header) checkStreams() error {
++	var files uint64
+ 
++	for i := range h.filesInfo.file {
++		if !h.filesInfo.file[i].isEmptyStream {
++			files++
++		}
++	}
++
++	var streams uint64
++
++	switch si := h.streamsInfo; {
++	case si == nil || si.unpackInfo == nil:
++	case si.subStreamsInfo != nil:
++		for _, n := range si.subStreamsInfo.streams {
++			streams += n
++		}
++	default:
++		// Without substreams, each folder is a single stream
++		streams = uint64(len(si.unpackInfo.folder))
++	}
++
++	if files != streams {
++		return errStreamMismatch
++	}
++
++	return nil
++}
++
+ func readEncodedHeader(r util.Reader) (*header, error) {
+ 	if id, err := r.ReadByte(); err != nil || id != idHeader {
+ 		if err != nil {
+--- a/types_internal_test.go
++++ b/types_internal_test.go
+@@ -1,10 +1,13 @@
+ package sevenzip
+ 
+ import (
++	"bufio"
+ 	"bytes"
+ 	"math"
++	"slices"
+ 	"testing"
+ 
++	"github.com/stretchr/testify/assert"
+ 	"github.com/stretchr/testify/require"
+ )
+ 
+@@ -58,3 +61,129 @@
+ 	si.packInfo.size = []uint64{math.MaxUint64, 2}
+ 	require.ErrorIs(t, si.checkPackRange(100), errPackRange)
+ }
++
++//nolint:gochecknoglobals
++var (
++	// One packed stream of 10 bytes.
++	testPackInfo1 = []byte{idPackInfo, 0x00, 0x01, idSize, 0x0a, idEnd}
++	// One folder with a single copy coder, unpacking to 10 bytes.
++	testUnpackInfo1 = []byte{
++		idUnpackInfo, idFolder, 0x01, 0x00,
++		0x01, 0x01, 0x00,
++		idCodersUnpackSize, 0x0a, idEnd,
++	}
++	// Two packed streams of 10 and 20 bytes.
++	testPackInfo2 = []byte{idPackInfo, 0x00, 0x02, idSize, 0x0a, 0x14, idEnd}
++	// Two folders, each with a single copy coder, unpacking to 10 and 20
++	// bytes respectively.
++	testUnpackInfo2 = []byte{
++		idUnpackInfo, idFolder, 0x02, 0x00,
++		0x01, 0x01, 0x00,
++		0x01, 0x01, 0x00,
++		idCodersUnpackSize, 0x0a, 0x14, idEnd,
++	}
++)
++
++func testHeader(streamsInfo []byte, files byte) []byte {
++	var h []byte
++
++	if streamsInfo != nil {
++		h = slices.Concat([]byte{idMainStreamsInfo}, streamsInfo, []byte{idEnd})
++	}
++
++	return slices.Concat(h, []byte{idFilesInfo, files, idEnd, idEnd})
++}
++
++//nolint:funlen
++func TestReadHeader(t *testing.T) {
++	t.Parallel()
++
++	tables := []struct {
++		name    string
++		header  []byte
++		sizes   []uint64
++		wantErr error
++	}{
++		{
++			name:   "one file per folder without substreams",
++			header: testHeader(slices.Concat(testPackInfo2, testUnpackInfo2), 2),
++			sizes:  []uint64{10, 20},
++		},
++		{
++			name: "two files in one folder",
++			header: testHeader(slices.Concat(testPackInfo1, testUnpackInfo1, []byte{
++				idSubStreamsInfo, idNumUnpackStream, 0x02, idSize, 0x04, idEnd,
++			}), 2),
++			sizes: []uint64{4, 6},
++		},
++		{
++			name:    "files without streams info",
++			header:  testHeader(nil, 1),
++			wantErr: errStreamMismatch,
++		},
++		{
++			name:    "files without unpack info",
++			header:  testHeader([]byte{}, 1),
++			wantErr: errStreamMismatch,
++		},
++		{
++			name:    "more files than folders",
++			header:  testHeader(slices.Concat(testPackInfo1, testUnpackInfo1), 2),
++			wantErr: errStreamMismatch,
++		},
++		{
++			name:    "fewer files than folders",
++			header:  testHeader(slices.Concat(testPackInfo2, testUnpackInfo2), 1),
++			wantErr: errStreamMismatch,
++		},
++		{
++			name: "more files than substreams",
++			header: testHeader(slices.Concat(testPackInfo1, testUnpackInfo1, []byte{
++				idSubStreamsInfo, idNumUnpackStream, 0x02, idSize, 0x04, idEnd,
++			}), 3),
++			wantErr: errStreamMismatch,
++		},
++		{
++			name: "substreams without sizes",
++			header: testHeader(slices.Concat(testPackInfo1, testUnpackInfo1, []byte{
++				idSubStreamsInfo, idNumUnpackStream, 0x02, idEnd,
++			}), 2),
++			wantErr: errMissingSubStreamSizes,
++		},
++	}
++
++	for _, table := range tables {
++		t.Run(table.name, func(t *testing.T) {
++			t.Parallel()
++
++			h, err := readHeader(bufio.NewReader(bytes.NewReader(table.header)))
++
++			if table.wantErr != nil {
++				assert.ErrorIs(t, err, table.wantErr)
++
++				return
++			}
++
++			require.NoError(t, err)
++
++			sizes := make([]uint64, 0, len(h.filesInfo.file))
++			for _, f := range h.filesInfo.file {
++				sizes = append(sizes, f.UncompressedSize)
++			}
++
++			assert.Equal(t, table.sizes, sizes)
++		})
++	}
++}
++
++// TestNewReaderIssue491 is the reproducer from
++// https://github.com/bodgit/sevenzip/issues/491, a header declaring files
++// with streams but with no unpack info to describe them.
++func TestNewReaderIssue491(t *testing.T) {
++	t.Parallel()
++
++	data := []byte("7z\xbc\xaf'\x1c00\xb8\xe7\xedw\x10\x00\x00\x00\x00\x00\x00\x00j\x00\x00\x00\x00\x00\x00\x00\xa3\x15\xc6V0000000000000000\x01\x04\x00\x05\xa40\x00\x00") //nolint:lll
++
++	_, err := NewReader(bytes.NewReader(data), int64(len(data)))
++	assert.ErrorIs(t, err, errStreamMismatch)
++}
