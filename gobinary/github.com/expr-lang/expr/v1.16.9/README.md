@@ -6,6 +6,11 @@ unknown
 ## Affected CVEs:
 - CVE-2025-29786
 - CVE-2025-68156
+- GHSA-pj78-4pr5-4q5m
+- GHSA-8pm7-wwxq-hrcc
+- GHSA-h628-946v-x25j
+- GHSA-m95f-6x3r-j79p
+- GHSA-3xjf-xpfw-crr5
 
 ## How to Apply:
 1. Clone or download the source code for github.com/expr-lang/expr
