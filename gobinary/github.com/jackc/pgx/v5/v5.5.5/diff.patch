@@ -198,3 +198,130 @@
  func ExampleConn_SendBatch() {
  	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
  	defer cancel()
+
+--- a/pgconn/config.go
++++ b/pgconn/config.go
+@@ -675,17 +675,31 @@
+ 				certs[i] = cert
+ 			}
+ 
+-			// Leave DNSName empty to skip hostname verification.
++			// Leave DNSName empty to skip hostname verification when roots are configured.
+ 			opts := x509.VerifyOptions{
+ 				Roots:         tlsConfig.RootCAs,
+ 				Intermediates: x509.NewCertPool(),
+ 			}
++			// Without roots the chain is verified against the system roots.
++			// Anyone can get a certificate from a system-trusted CA for a
++			// host they control, so the host name must be verified too.
++			// RootCAs is read here because it may be assigned after ParseConfig.
++			if opts.Roots == nil {
++				opts.DNSName = tlsConfig.ServerName
++				if opts.DNSName == "" {
++					opts.DNSName = host
++				}
++			}
+ 			// Skip the first cert because it's the leaf. All others
+ 			// are intermediates.
+ 			for _, cert := range certs[1:] {
+ 				opts.Intermediates.AddCert(cert)
+ 			}
+ 			_, err := certs[0].Verify(opts)
++			var hostnameErr x509.HostnameError
++			if errors.As(err, &hostnameErr) {
++				return fmt.Errorf("sslmode=verify-ca without a root certificate uses the system roots and verifies the host name: %w", err)
++			}
+ 			return err
+ 		}
+ 	case "verify-full":
+--- /dev/null
++++ b/pgconn/config_verify_ca_test.go
+@@ -0,0 +1,88 @@
++package pgconn
++
++import (
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/tls"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/pem"
++	"math/big"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"runtime"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++)
++
++// https://github.com/jackc/pgx/security/advisories/GHSA-w722-7wvf-5whx
++func TestParseConfigVerifyCAWithoutRootsVerifiesHostName(t *testing.T) {
++	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" || runtime.GOOS == "ios" {
++		t.Skipf("SSL_CERT_FILE does not replace the system roots on %s", runtime.GOOS)
++	}
++
++	const childEnv = "PGX_TEST_VERIFY_CA_SYSTEM_ROOTS"
++	if os.Getenv(childEnv) == "" {
++		// Go loads the system roots once per process. Run the checks in a child process whose only system root is
++		// the test certificate.
++		dir := t.TempDir()
++		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++		require.NoError(t, err)
++		tmpl := &x509.Certificate{
++			SerialNumber:          big.NewInt(1),
++			Subject:               pkix.Name{CommonName: "db.example"},
++			DNSNames:              []string{"db.example"},
++			NotBefore:             time.Now().Add(-time.Hour),
++			NotAfter:              time.Now().Add(time.Hour),
++			KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
++			ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
++			BasicConstraintsValid: true,
++			IsCA:                  true,
++		}
++		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
++		require.NoError(t, err)
++		rootFile := filepath.Join(dir, "roots.pem")
++		require.NoError(t, os.WriteFile(rootFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600))
++
++		cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
++		cmd.Env = append(os.Environ(), childEnv+"=1", "SSL_CERT_FILE="+rootFile, "SSL_CERT_DIR="+dir, "HOME="+dir)
++		out, err := cmd.CombinedOutput()
++		require.NoError(t, err, string(out))
++		require.Contains(t, string(out), "--- PASS: "+t.Name())
++		return
++	}
++
++	rootFile := os.Getenv("SSL_CERT_FILE")
++	certPEM, err := os.ReadFile(rootFile)
++	require.NoError(t, err)
++	block, _ := pem.Decode(certPEM)
++	require.NotNil(t, block)
++
++	verify := func(connString string, modify func(*tls.Config)) error {
++		config, err := ParseConfig(connString)
++		require.NoError(t, err)
++		require.True(t, config.TLSConfig.InsecureSkipVerify)
++		require.NotNil(t, config.TLSConfig.VerifyPeerCertificate)
++		if modify != nil {
++			modify(config.TLSConfig)
++		}
++		return config.TLSConfig.VerifyPeerCertificate([][]byte{block.Bytes}, nil)
++	}
++
++	// With only the system roots, the certificate must match the host name.
++	err = verify("host=other.example user=test sslmode=verify-ca", nil)
++	var hostnameErr x509.HostnameError
++	require.ErrorAs(t, err, &hostnameErr)
++	require.ErrorContains(t, err, "sslmode=verify-ca without a root certificate")
++	require.NoError(t, verify("host=db.example user=test sslmode=verify-ca", nil))
++
++	// With configured roots, verify-ca ignores the host name.
++	require.NoError(t, verify("host=other.example user=test sslmode=verify-ca sslrootcert="+rootFile, nil))
++	pool := x509.NewCertPool()
++	require.True(t, pool.AppendCertsFromPEM(certPEM))
++	require.NoError(t, verify("host=other.example user=test sslmode=verify-ca", func(c *tls.Config) { c.RootCAs = pool }))
++}

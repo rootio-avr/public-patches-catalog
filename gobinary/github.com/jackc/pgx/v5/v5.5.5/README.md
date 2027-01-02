@@ -6,6 +6,7 @@ unknown
 ## Affected CVEs:
 - CVE-2026-33816
 - GHSA-j38q-h3ph-jjpq
+- GHSA-w722-7wvf-5whx
 
 ## How to Apply:
 1. Clone or download the source code for github.com/jackc/pgx/v5
